@@ -54,6 +54,7 @@
 主要分野在读取路径：Mooncake / MemCache 每次 RPC 查询权威（实现简单，中心承担 QPS 压力）；lake 推送镜像 + 误判回查（热路径零 RPC，实现复杂度高）。
 
 vLLM-Ascend 走同类星型：引擎内的 connector 把 block save/put 到 Mooncake 池；sleep 不改变权威，只释放 NPU。
+
 共同瓶颈：中心单机内存需容纳全量元数据。Mooncake 的 1024 shard leader 与 lake CP 同构；TensorCast 以高低基数分治回避（见 B）。
 
 ### B. 分片租约（TensorCast 高基数）

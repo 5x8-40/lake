@@ -19,7 +19,7 @@
 - 把 `Netloader` 的 HCCL P2P 加载接到 level 2 wake 后触发；
 - 在 sleep 前增加 sleep-safe 的 KV drain hook；
 - 三种形态共享本机 Mooncake 的连接器配置；
-- ACL 图/HCCL 组常驻带来的 host 内存预算。
+- ACL 图/HCCL 组常驻带来的 NPU 显存占用（sleeping 形态仍占一部分卡）。
 
 不采用：
 
@@ -34,7 +34,7 @@
 - <https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/sleep_mode.html>
 - `3rdparty/vllm-ascend/vllm_ascend/device_allocator/sleep_mode_backend.py::CaMemBackend`
 - `3rdparty/vllm-ascend/vllm_ascend/device_allocator/camem.py::CaMemAllocator`
-- `3rdparty/vllm-ascend/vllm_ascend/worker/worker.py::Worker.sleep` / `wake_up`
+- `3rdparty/vllm-ascend/vllm_ascend/worker/worker.py::NPUWorker.sleep` / `wake_up`
 
 已核实：
 
@@ -48,14 +48,15 @@
 |---|---|---|---|
 | 模型权重 | 移到 host DRAM | 部分移到 host DRAM（仅非参数 weights 池分配）；其余丢弃 | 同 `level=2` |
 | KV cache（NPU） | 丢弃 | 丢弃 | 丢弃 |
-| runtime 池 | 移到 host DRAM | 移到 host DRAM | 移到 host DRAM |
-| cudagraph 池 | 移到 host DRAM | 移到 host DRAM | 移到 host DRAM |
 | ACL graph workspace | 保留在 NPU | 保留在 NPU | 丢弃 |
 | ACL graph params | 保留在 NPU | 保留在 NPU | 丢弃 |
 | HCCL 组 | 保留 | 保留 | 丢弃 |
 | Mooncake segment（host DRAM） | 保留 | 保留 | 保留 |
 | Mooncake client 与心跳 | 保留 | 保留 | 保留 |
-| 显存 buffer 注册 | 丢弃 | 丢弃 | 丢弃 |
+
+`runtime` 和 `cudagraph` 两个 tag 在 Ascend 侧没有对应分配，传进 `sleep` 时是空的：`NPUWorker` 覆盖了 `_init_workspace_and_model_runner`，不走 runtime 池；`CaMemAllocator.cudagraph_pool` 直接 `raise NotImplementedError`。
+
+`worker.py::sleep` 还会调 `global_te.unregister_buffer()` 注销 Mooncake 传输的内存注册。不影响已存数据，只是这个引擎暂时不能当 RDMA 的源或目标，`wake_up` 时 `reregister_buffer()` 恢复。
 
 依据：`camem.py`、`sleep_mode_backend.py`、`sleep_mem_optimized.py`、`worker.py`。
 
@@ -73,7 +74,7 @@
 - D DP8：8 个 DP rank；
 - 混部 DP2TP4：2 个 DP 组 × 4 个 TP rank。
 
-同一时间只有一个形态 active；另外两个进程还在，但 NPU 资源已释放。
+同一时间只有一个形态 active；另外两个进程还在，NPU 显存大部分已释放，但 ACL graph workspace/params 和 HCCL 组仍占一部分（见 §1.1、§6.2）。
 
 ```text
 P 引擎       (sleep)  ─┐
@@ -134,8 +135,9 @@ P TP8、D DP8、混部 DP2TP4 都可以按相同 rank 直接收。
 当前差距：
 
 - `Netloader` 的入口是 `--load-format=netloader`，在引擎启动时加载；
-- 本方案要在 level 2 sleep 后 `wake?tags=weights` 再触发；
-- 需要把 Netloader 的 send/recv 接到 wake 后的加载路径，并补 donor 选择/控制面。
+- 本方案要在 level 2 sleep 后 `POST /wake_up?tags=weights` 再触发；
+- level 2 的回填入口 `NPUWorker.reload_weights` → `inplace.reload_weights` 只有两种加载源，`weights_iterator`（内核格式）和 `weights_path`（走 `get_model_loader(...).get_all_weights`），都不走 HCCL；而 `P2PLoad.load(model)` 是直接 `recv` 到已有参数张量。所以要在这里加第三种源。
+- 补 donor 选择。
 
 不需要重新造传输。
 
@@ -153,9 +155,9 @@ P TP8、D DP8、混部 DP2TP4 都可以按相同 rank 直接收。
 - donor 和目标同模型、同 revision；
 - 同 TP/DP/layout；
 - donor 节点 alive，且不被 sleep；
-- 目标先 `wake?tags=weights`；
+- 目标先 `POST /wake_up?tags=weights`；
 - 所有 rank 拉完并 barrier；
-- 再 `wake?tags=kv_cache`。
+- 再 `POST /wake_up?tags=kv_cache`。
 
 如果 donor 不可用，才降级。注意 level 2 不会在 host 保留完整权重：
 
@@ -200,10 +202,10 @@ vLLM-Ascend 已有同类部署：
 3. 等在途 step 完成；正常路径下最后一个 step 的 `wait_for_save` 会 join 保存队列（无 timeout，不能当容错屏障）
 4. 走 sleep-safe drain（引擎/connector 小改），确认队列清空
 5. 源形态 sleep，释放 8 卡
-6. 目标形态 wake?tags=weights
+6. 目标形态 `POST /wake_up?tags=weights`
 7. 目标 8 个 rank 从远端同形态 donor 做 Netloader/HCCL P2P
 8. 所有 rank barrier
-9. 目标形态 wake?tags=kv_cache
+9. 目标形态 `POST /wake_up?tags=kv_cache`
 10. 目标形态确认 Mooncake KV 可读
 11. 路由切到目标形态
 ```
@@ -212,8 +214,8 @@ vLLM-Ascend 已有同类部署：
 
 - `wait_for_save` 不是控制面 API；只能在 step 边界等它完成；
 - `wait_for_save` 无 timeout；SDK 卡住会阻塞引擎，不能把它当可靠屏障；
-- `drain_queued_saves` 当前只被 `disconnect_kv_transfer_peers()` 调用；后者不是 sleep 路径；
-- 需要改引擎/connector：在 `Worker.sleep` 或 sleep RPC 里，释放 NPU 前调用 connector 的 drain，**不要复用 disconnect**；
+- `drain_queued_saves` 当前只被 `disconnect_kv_transfer_peers()` 调用，而后者在生产路径没有调用者（只有 UT），`sleep()` 完全不调 drain；
+- 需要改引擎/connector：在 `NPUWorker.sleep` 或 sleep RPC 里，释放 NPU 前调用 connector 的 drain，**不要复用 disconnect**（它会连 `disconnect_all_peers` 把对端断掉）；
 - drain 失败必须 `raise`，不能继续 `unregister_buffer` / `suspend`；
 - 这是一个小改动，不是阻塞方案：`drain_queued_saves` 已有超时和失败语义，只差 sleep 路径调用；
 - 只有源形态 sleep 后，目标形态才能占满 8 卡；
@@ -237,9 +239,8 @@ level 2 只把 `_discardable_parameters` 返回的参数指针改为丢弃；**�
 
 - `sleep_mode_extra_cleanup=false`（默认）：不清 ACL graph workspace，不重置 graph params；
 - `sleep_mode_extra_cleanup=true`：清 workspace，wake 后重新 capture；
-- `cudagraph` / `runtime` 在 sleep 时 D2H 到 host，不占 NPU；
-- HCCL group 在 `sleep_mode_extra_cleanup=false` 时保留，不等于占 NPU；
-- sleeping 形态占的是 host 内存，不是 NPU。
+- ACL graph 的显存走 torch 的 graph pool，不经过 `CaMemAllocator`，`sleep` 碰不到它，所以默认一直占 NPU；
+- HCCL group 在 `sleep_mode_extra_cleanup=false` 时保留，同样占 NPU。
 
 保留图的前提：
 
@@ -256,6 +257,7 @@ level 2 只把 `_discardable_parameters` 返回的参数指针改为丢弃；**�
 5. 三个本地进程不退出；否则进程内 Mooncake segment 消失。
 6. 控制面负责摘流、sleep-safe drain、sleep/wake、权重 P2P、KV 恢复、路由切换。
 7. sleep 路径已经接上 drain；drain 失败时不释放 NPU。
+8. `weight_nz_mode=0`。`NPUWorker.wake_up` 开头就检查，非 0 直接 raise。
 
 ## 8. 不做的事
 
@@ -286,10 +288,10 @@ level 2 只把 `_discardable_parameters` 返回的参数指针改为丢弃；**�
 
 1. 同一台 8 卡机器上三形态可以逐个初始化并 sleep，只有一个 active。
 2. 源形态 sleep 后，进程内 Mooncake connector/segment 仍在。
-3. 源形态已保存的完整 block，目标 wake 后能命中；用 `batch_is_exist` / `batch_get_replica_desc` 核验，不只靠请求成功。
+3. 源形态已保存的完整 block，目标 wake 后能命中；用 `batch_is_exist` / `batch_get_key_info` 核验，不只靠请求成功。
 4. level 2 + `sleep_mode_extra_cleanup=false` 下 ACL 图和 HCCL 组保留。
 5. 目标从远端同形态 donor 通过 Netloader/HCCL P2P 加载权重，所有 rank 一把完成。
 6. 同形态 donor 的 TP/DP/layout 不匹配时拒绝加载，不静默错位。
-7. sleeping 形态不保留完整权重；非参数 weights 池分配和 runtime/cudagraph 仍占 host。
+7. sleeping 形态不保留完整权重；非参数 weights 池分配仍占 host，ACL 图和 HCCL 组仍占 NPU。
 8. sleep 前 drain 失败时，源形态不进入 sleep；路由不把流量打回该可疑源，按故障恢复处理。
 9. 路由不会把请求发给 sleeping 形态。
