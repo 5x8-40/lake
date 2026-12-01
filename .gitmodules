@@ -52,3 +52,6 @@
 [submodule "3rdparty/vllm-ascend"]
 	path = 3rdparty/vllm-ascend
 	url = https://github.com/vllm-project/vllm-ascend.git
+[submodule "3rdparty/tair-kvcache"]
+	path = 3rdparty/tair-kvcache
+	url = https://github.com/alibaba/tair-kvcache.git
