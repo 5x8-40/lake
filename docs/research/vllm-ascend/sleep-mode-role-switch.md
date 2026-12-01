@@ -12,6 +12,7 @@
 3. 目标形态 wake，从**另一台机器上的同形态实例**通过 Netloader/HCCL rank-to-rank 拉权重。
 4. 目标形态再 wake KV，从本机 Mooncake 池读。
 5. `level=2` + `sleep_mode_extra_cleanup=false`：大部分 weights 丢弃（非参数 weights 池分配仍 D2H 备份），ACL 图和 HCCL 组保留。
+6. sleep 带 `reset_connector=false`。默认值会清空整个 Mooncake 池。
 
 需要工程补齐：
 
@@ -38,9 +39,10 @@
 
 已核实：
 
-- `CaMemBackend.suspend` 的 offload tags 是 `("weights", "runtime", "cudagraph")`；
+- `CaMemBackend.suspend` 的 offload tags 是 `("weights", "runtime", "cudagraph")`，但 Ascend 侧只分配 `weights` 和 `kv_cache`，前两者为空；
 - 只处理 NPU memory pool，不 unmount Mooncake connector/segment，不释放进程 host DRAM；
-- 进程不退出时，Mooncake connector/segment 仍在进程内。
+- 进程不退出时，Mooncake connector/segment 仍在进程内；
+- `sleep` 调 `global_te.unregister_buffer()` 注销 Mooncake 传输的内存注册，不影响已存数据，`wake_up` 时恢复。
 
 ### 1.1 三种配置下的资源去向
 
@@ -54,9 +56,7 @@
 | Mooncake segment（host DRAM） | 保留 | 保留 | 保留 |
 | Mooncake client 与心跳 | 保留 | 保留 | 保留 |
 
-`runtime` 和 `cudagraph` 两个 tag 在 Ascend 侧没有对应分配，传进 `sleep` 时是空的：`NPUWorker` 覆盖了 `_init_workspace_and_model_runner`，不走 runtime 池；`CaMemAllocator.cudagraph_pool` 直接 `raise NotImplementedError`。
-
-`worker.py::sleep` 还会调 `global_te.unregister_buffer()` 注销 Mooncake 传输的内存注册。不影响已存数据，只是这个引擎暂时不能当 RDMA 的源或目标，`wake_up` 时 `reregister_buffer()` 恢复。
+`runtime` 和 `cudagraph` 没有对应分配：`NPUWorker` 覆盖了 `_init_workspace_and_model_runner`，不走 runtime 池；`CaMemAllocator.cudagraph_pool` 直接 `raise NotImplementedError`。
 
 依据：`camem.py`、`sleep_mode_backend.py`、`sleep_mem_optimized.py`、`worker.py`。
 
@@ -136,19 +136,13 @@ P TP8、D DP8、混部 DP2TP4 都可以按相同 rank 直接收。
 
 - `Netloader` 的入口是 `--load-format=netloader`，在引擎启动时加载；
 - 本方案要在 level 2 sleep 后 `POST /wake_up?tags=weights` 再触发；
-- level 2 的回填入口 `NPUWorker.reload_weights` → `inplace.reload_weights` 只有两种加载源，`weights_iterator`（内核格式）和 `weights_path`（走 `get_model_loader(...).get_all_weights`），都不走 HCCL；而 `P2PLoad.load(model)` 是直接 `recv` 到已有参数张量。所以要在这里加第三种源。
+- level 2 的回填入口 `NPUWorker.reload_weights` → `inplace.reload_weights` 只有两种加载源，`weights_iterator`（内核格式）和 `weights_path`（走 `get_model_loader(...).get_all_weights`），都不走 HCCL；而 `P2PLoad.load(model)` 是直接 `recv` 到已有参数张量。需要在这里加第三种源；
 - 补 donor 选择。
-
-不需要重新造传输。
 
 其他路径：
 
 - `weight_transfer_config` 是 trainer → worker 的权重更新，不是 P/D 引擎之间的 donor 协议；
 - `RFork` 是 seed 加载，sleep mode 下被 bypass。
-
-结论：
-
-> **Ascend 有同形态 P2P 权重加载，核心就是 Netloader；缺的是把它接到 level 2 wake，而不是缺传输。**
 
 ### 3.4 前提
 
@@ -159,12 +153,7 @@ P TP8、D DP8、混部 DP2TP4 都可以按相同 rank 直接收。
 - 所有 rank 拉完并 barrier；
 - 再 `POST /wake_up?tags=kv_cache`。
 
-如果 donor 不可用，才降级。注意 level 2 不会在 host 保留完整权重：
-
-- 默认从本地盘/3FS 加载，只做 fallback；
-- 如果要 host 完整权重 + H2D，必须额外常驻一份 host 副本，这会抵消 level 2 省 host 的意义，需要单独算代价。
-
-不要把本地盘当主路径，也不要把 host 副本当成 level 2 的免费 fallback。
+donor 不可用时从本地盘/3FS 加载，只做 fallback。level 2 不会在 host 保留完整权重；要 host 副本 + H2D 得额外常驻一份，省 host 的意义就没有了。
 
 ## 4. KV：三个引擎连同一个本机 Mooncake 池
 
@@ -192,6 +181,8 @@ vLLM-Ascend 已有同类部署：
 - 目标形态 wake KV 后从同一个池读；
 - 形态间 TP/DP layout 不同时，由 connector 做 rank 映射。
 
+配置上还需要哈希一致：`prefix_caching_hash_algo` 默认 `sha256`，可复现；非加密哈希且未设 `PYTHONHASHSEED` 时，vLLM 会随机生成 `NONE_HASH` 种子，block hash 跨进程不可复现。
+
 术语上不使用 SGLang HiCache 的 `write_through`：`AscendStoreConnector` 没有这个配置项。这里准确说法是 **block 完成后 save/put 到池**。
 
 ## 5. 切换流程
@@ -217,7 +208,6 @@ vLLM-Ascend 已有同类部署：
 - `drain_queued_saves` 当前只被 `disconnect_kv_transfer_peers()` 调用，而后者在生产路径没有调用者（只有 UT），`sleep()` 完全不调 drain；
 - 需要改引擎/connector：在 `NPUWorker.sleep` 或 sleep RPC 里，释放 NPU 前调用 connector 的 drain，**不要复用 disconnect**（它会连 `disconnect_all_peers` 把对端断掉）；
 - drain 失败必须 `raise`，不能继续 `unregister_buffer` / `suspend`；
-- 这是一个小改动，不是阻塞方案：`drain_queued_saves` 已有超时和失败语义，只差 sleep 路径调用；
 - 只有源形态 sleep 后，目标形态才能占满 8 卡；
 - 目标权重拉完前不能接流量；
 - 源形态的 Mooncake connector/segment 在 sleep 期间保留。
@@ -225,15 +215,21 @@ vLLM-Ascend 已有同类部署：
 drain 失败/超时：切换失败，源形态不进入 sleep。
 不承诺回切源形态——源保存链路已经可疑，不能把流量打回该实例；按故障恢复流程处理。
 
+### 5.1 sleep 必须带 `reset_connector=false`
+
+`EngineCore.sleep` 默认 `reset_connector=True`，会一路走到 `AscendStoreConnector.reset_cache` → `pool_scheduler.reset_store` → `remove_all(force=True)`，把整个 Mooncake 池清空。这与「KV 留在池里给目标形态读」冲突。
+
+另一种结果是 sleep 失败：`reset_store` 在还有 in-flight save 被跟踪时返回 `False`，`_reset_caches` 抛 `RuntimeError("Failed to reset the KV connector cache.")`。
+
+上游对该参数的说明是「只有 `wake_up` 前权重不变才设 False」。本方案里权重从同模型同 revision 的 donor 回填，KV 仍然有效，符合这个条件。所以用 `/sleep?level=2&reset_connector=false`。
+
 ## 6. level 2、ACL 图与 HCCL
 
 ### 6.1 为什么 level 2
 
-level 1 会把 weights offload 到 host。D DP8 每个 DP rank 持完整权重，所以 level 1 的 D 形态会在 host 放 **8 份完整权重**，不是一份；这是选 level 2 的主要量化理由。
+level 1 会把 weights offload 到 host。D DP8 每个 DP rank 持完整权重，所以 level 1 的 D 形态会在 host 放 8 份完整权重。选 level 2 主要为了避开这一项。
 
-level 2 只把 `_discardable_parameters` 返回的参数指针改为丢弃；**非参数的 weights 池分配（如 quantization scale）仍会 D2H 备份**。所以准确说法是“**大部分 weights 丢弃，非参数 weights 池分配仍备份到 host**”，不是“所有 weights 都不在 host”。
-
-注意：level 1 也会 discard KV；选 level 2 不是因为“KV 卸载需要 level 2”，而是因为**避免 D DP8 在 host 放 8 份完整权重**。
+level 2 只丢弃参数 allocation；非参数的 weights 池分配（如 quantization scale）仍 D2H 备份到 host。这两个 level 都丢弃 KV。
 
 ### 6.2 ACL 图和 HCCL
 
