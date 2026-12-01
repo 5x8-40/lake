@@ -49,7 +49,7 @@
 
 ## 3. 四类归纳
 
-### A. 中心权威星型（lake / Mooncake / MemCache / TensorCast 低基数 / Tair KVCM）
+### A. 中心权威星型（lake / Mooncake / MemCache / TensorCast 低基数 / Tair KVCM / vLLM-Ascend）
 
 共同特征：单一中心维护"什么在哪"，节点贡献内存或存字节，数据面绕过中心直传。Tair KVCM 的 `MetaIndexer` 是 Instance 级位置/状态权威，KVCM 自己维护两阶段写与配额；这与 lake 的 CP 权威同形，但 Tair 的复用边界停在 Instance。
 主要分野在读取路径：Mooncake / MemCache 每次 RPC 查询权威（实现简单，中心承担 QPS 压力）；lake 推送镜像 + 误判回查（热路径零 RPC，实现复杂度高）。
