@@ -13,6 +13,7 @@
 4. 目标形态再 wake KV，从本机 Mooncake 池读。
 5. `level=2` + `sleep_mode_extra_cleanup=false`：大部分 weights 丢弃（非参数 weights 池分配仍 D2H 备份），ACL 图和 HCCL 组保留。
 6. sleep 带 `reset_connector=false`。默认值会清空整个 Mooncake 池。
+7. 控制面用 `/sleep`、`/wake_up` 驱动，这两个端点只在 `VLLM_SERVER_DEV_MODE=1` 时注册。
 
 需要工程补齐：
 
@@ -162,7 +163,7 @@ donor 不可用时从本地盘/3FS 加载，只做 fallback。level 2 不会在 
 - 同一个 master 地址、tenant/namespace；
 - 同一个模型、revision、block size、hash seed；
 - 每个引擎有自己的 client/segment，不是共享同一段物理 DRAM；
-- sleeping 引擎的 segment 留在进程内；
+- sleeping 引擎的 segment 留在进程内。master 靠 client 自己的心跳线程判活（`StorageHeartbeatThreadMain` 每 1s `Ping`，master 侧 `DEFAULT_CLIENT_LIVE_TTL_SEC=10`），该线程在 `MountSegment` 时启动，sleep 不影响，所以 sleeping 实例不会被当成离群清掉；
 - 形态间 TP/DP layout 不同，由 connector 做 rank 映射。
 
 vLLM-Ascend 已有同类部署：
@@ -211,6 +212,7 @@ vLLM-Ascend 已有同类部署：
 - 只有源形态 sleep 后，目标形态才能占满 8 卡；
 - 目标权重拉完前不能接流量；
 - 源形态的 Mooncake connector/segment 在 sleep 期间保留。
+- `/sleep`、`/wake_up` 只在 `VLLM_SERVER_DEV_MODE=1` 注册（`register_vllm_dev_api_routers`），不加就 404。
 
 drain 失败/超时：切换失败，源形态不进入 sleep。
 不承诺回切源形态——源保存链路已经可疑，不能把流量打回该实例；按故障恢复流程处理。
@@ -253,7 +255,7 @@ level 2 只丢弃参数 allocation；非参数的 weights 池分配（如 quanti
 5. 三个本地进程不退出；否则进程内 Mooncake segment 消失。
 6. 控制面负责摘流、sleep-safe drain、sleep/wake、权重 P2P、KV 恢复、路由切换。
 7. sleep 路径已经接上 drain；drain 失败时不释放 NPU。
-8. `weight_nz_mode=0`。`NPUWorker.wake_up` 开头就检查，非 0 直接 raise。
+8. `weight_nz_mode=0`。`NPUWorker.wake_up` 开头就检查，非 0 直接 raise。开 `rl_config.enabled=true` 会自动覆写成 0，同时设 `VLLM_SERVER_DEV_MODE=1`；不经过 rl_config 时两者都要自己给。
 
 ## 8. 不做的事
 
