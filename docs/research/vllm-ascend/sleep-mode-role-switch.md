@@ -40,7 +40,7 @@
 
 已核实：
 
-- `CaMemBackend.suspend` 的 offload tags 是 `("weights", "runtime", "cudagraph")`，但 Ascend 侧只分配 `weights` 和 `kv_cache`，前两者为空；
+- `CaMemBackend.suspend` 的 offload tags 是 `("weights", "runtime", "cudagraph")`，但 Ascend 侧只分配 `weights` 和 `kv_cache`，`runtime` 和 `cudagraph` 为空；
 - 只处理 NPU memory pool，不 unmount Mooncake connector/segment，不释放进程 host DRAM；
 - 进程不退出时，Mooncake connector/segment 仍在进程内；
 - `sleep` 调 `global_te.unregister_buffer()` 注销 Mooncake 传输的内存注册，不影响已存数据，`wake_up` 时恢复。
@@ -235,10 +235,15 @@ level 2 只丢弃参数 allocation；非参数的 weights 池分配（如 quanti
 
 ### 6.2 ACL 图和 HCCL
 
-- `sleep_mode_extra_cleanup=false`（默认）：不清 ACL graph workspace，不重置 graph params；
-- `sleep_mode_extra_cleanup=true`：清 workspace，wake 后重新 capture；
-- ACL graph 的显存走 torch 的 graph pool，不经过 `CaMemAllocator`，`sleep` 碰不到它，所以默认一直占 NPU；
-- HCCL group 在 `sleep_mode_extra_cleanup=false` 时保留，同样占 NPU。
+两者都占 HBM，不在 `CaMemAllocator` 池里，`sleep` 默认释放不到：
+
+| 内容 | `sleep_mode_extra_cleanup=false`（默认） | `=true` |
+|---|---|---|
+| ACL graph workspace（attention 临时缓冲） | 留在 HBM | 置 None 释放 |
+| ACL graph params（events / handles / attn_params） | 留在 HBM | 清空 |
+| HCCL 组（通信器缓冲、通信域） | 留在 HBM | `destroy_process_group` |
+
+`sleep_mem_optimized.py::SleepWakeupManager.sleep` 用 `torch.npu.mem_get_info()` 前后差值度量释放量，日志是 "released HCCL and attention workspace memory: %.3f GiB"，测的就是显存。
 
 保留图的前提：
 
