@@ -191,20 +191,7 @@ P TP8、D DP8、混部 DP2TP4 都可以按相同 rank 直接收。
 - 每个引擎有自己的 client/segment，不是共享同一段物理 DRAM；
 - sleeping 引擎的 segment 留在进程内；master 侧的 client 存活判定靠 client 自己的心跳线程（`client_service.cpp::StorageHeartbeatThreadMain` 每 1s `Ping`，`DEFAULT_CLIENT_LIVE_TTL_SEC=10`），该线程在 `MountSegment` 时启动、不受 sleep 影响，所以 sleeping 实例不会被判死、segment 不会被当作离群清理。
 
-### 4.1 三形态的 TP/DP 不同，池里的 key 为什么还对得上
-
-`PoolKey` 的字段是 `model_name / head_or_tp_rank / dcp_rank / pp_rank / kv_cache_group_id / cache_role / cache_family / chunk_hash`（`metadata.py::KeyMetadata.to_string`）。三形态在这几个字段上的取值：
-
-- 若模型是 MLA（`model_type` 落在 vLLM `is_deepseek_mla` 列表里，如 `deepseek_v3` / `deepseek_v32` / `glm4_moe_lite` / `kimi_k2` 等，见 `model_arch_config_convertor.py::is_deepseek_mla`），`pool_worker.py::_init_key_head_config` 把 `num_kv_head` 置为 1；
-- 于是 `put_step = tp_size // 1 = tp_size`，`head_or_tp_rank = tp_rank // put_step = 0`——**TP8、TP4、TP1 全是 0**；
-- `put_step` 只决定本 rank 负责写哪些 block（`kv_transfer.py::_tp_replicas` 按 `candidate_index % put_step` 分片），不进 key；
-- DP rank 也不进 key。
-
-所以 P TP8 / 混部 DP2TP4 / D DP8 TP1 写出的 key 完全一致，同一 hash 的块在池里只有一份完整内容，任何形态任何 rank 都能直读。
-
-字节层面也对得上：MLA 的 latent KV（`kv_lora_rank + qk_rope_head_dim`）不做 TP 切分，`pool_worker.py::get_group_tp_size` 对 MLA 返回 `min(tp_size, 1) = 1`，即整块归单 rank，`_expand_lookup_keys_by_rank` 也只展开到 `head_or_tp_rank=0`。P 的 rank3 写进去的块，D 的 rank0 读出来是同一份字节，不需要重排。
-
-这是本方案能选三种任意 TP 形态共池的前提。若模型不是 MLA，KV head 按 TP 切分，就要靠 `prefill_tp_size` / `decode_tp_size` 打开 TP mismatch 的子 key 拆分（`metadata.py::infer_tp_mismatch_info`），限制是非 MLA、非 hybrid layout、`num_kv_heads >= max(local_tp, peer_tp)` 且能整除；不满足就只能同 TP 形态之间共享。这条路径本方案不用，但需要写清楚前提是 MLA。
+形态间 TP/DP 不同不影响共池：池按 `chunk_hash` 组织对象，形态差异由 connector 在 key 和地址两侧处理。详见下面 PD-Colocated 多实例的既有做法。
 
 vLLM-Ascend 已有同类部署：
 
@@ -301,20 +288,19 @@ W_active + K_active + G_active + G_sleep1 + G_sleep2 ≤ C
 ## 7. 成立条件
 
 1. 三个形态同模型、同 revision；同形态 donor 同 TP/DP/layout。
-2. 模型是 MLA（KV 不按 TP 切分），否则三形态跨 TP 共池需要另走 TP mismatch 子 key 路径，见 §4.1。
-3. 三形态共用本机 8 卡、同一个 Mooncake master/逻辑池；同一时间一个 active，显存账满足 §6.3。
-4. 源形态先 sleep，目标才能 wake。
-5. 远端同形态 donor 保持 alive。
-6. 三个本地进程不退出；否则进程内 Mooncake segment 消失。
-7. 控制面负责摘流、sleep-safe drain、sleep/wake、权重 P2P、KV 恢复、路由切换。
-8. `weight_nz_mode=0`。`NPUWorker.wake_up` 开头就检查这一项，非 0 直接 raise（`worker.py::wake_up`），理由是 NZ 布局在 RL/换权重场景会有精度问题。开 `rl_config.enabled=true` 会自动把 `weight_nz_mode` 覆写成 0（`ascend_config.py::RlConfig.apply`），同时顺手 `_disable_expandable_segments()` 并设 `VLLM_SERVER_DEV_MODE=1`——`/sleep`、`/wake_up`、`/is_sleeping` 路由只在 `envs.VLLM_SERVER_DEV_MODE` 为真时注册（`launchers/api_server/routers.py`）。所以「开 `rl_config.enabled`」一次解决三件事：NZ 关掉、allocator 的 expandable_segments 去掉、控制端点打开。这也正好匹配 Netloader 的 `transfer_processed_layout`（ND 路径）。
+2. 三形态共用本机 8 卡、同一个 Mooncake master/逻辑池；同一时间一个 active，显存账满足 §6.3。
+3. 源形态先 sleep，目标才能 wake。
+4. 远端同形态 donor 保持 alive。
+5. 三个本地进程不退出；否则进程内 Mooncake segment 消失。
+6. 控制面负责摘流、sleep-safe drain、sleep/wake、权重 P2P、KV 恢复、路由切换。
+7. `weight_nz_mode=0`。`NPUWorker.wake_up` 开头就检查这一项，非 0 直接 raise（`worker.py::wake_up`），理由是 NZ 布局在 RL/换权重场景会有精度问题。开 `rl_config.enabled=true` 会自动把 `weight_nz_mode` 覆写成 0（`ascend_config.py::RlConfig.apply`），同时顺手 `_disable_expandable_segments()` 并设 `VLLM_SERVER_DEV_MODE=1`——`/sleep`、`/wake_up`、`/is_sleeping` 路由只在 `envs.VLLM_SERVER_DEV_MODE` 为真时注册（`launchers/api_server/routers.py`）。所以「开 `rl_config.enabled`」一次解决三件事：NZ 关掉、allocator 的 expandable_segments 去掉、控制端点打开。这也正好匹配 Netloader 的 `transfer_processed_layout`（ND 路径）。
 
 注意 `sleep_mode_extra_cleanup` 的判断是 `rl_config.enabled and rl_config.sleep_mode_extra_cleanup`（`worker.py::sleep`），所以 §6.3 里「打开 extra cleanup」也隐含要求 `rl_config.enabled=true`。
 
 ## 8. 不做的事
 
 - 不做本机 engine→engine 权重 D2D：三形态不能同时占卡，源形态必须先 sleep；
-- 不做任意 P/D 跨形态权重加载：`num_kv_head`/TP layout 不同，Netloader 的 `(device_id, model_path, tp, pp)` 校验也过不去；
+- 不做任意 P/D 跨形态权重加载：TP layout 不同，Netloader 的 `(device_id, model_path, tp, pp)` 校验也过不去；
 - 不把本地盘作为权重主路径；
 - 不把 `weight_transfer_config` 当成 P/D donor 协议；
 - 不让 kvcm 实现引擎内部 sleep/wake；
