@@ -1278,15 +1278,17 @@ flowchart LR
 ```mermaid
 flowchart LR
     S0["client-0 的 DRAM<br/>A B C D"]
-    S0 -->|"A、C 走链路 X"| B1["client-1 seg<br/>buffer(protocol=X)"]
-    S0 -->|"B、D 走链路 Y"| B2["client-1 seg<br/>buffer(protocol=Y)"]
-    B1 --> R["client-1 的 DRAM"]
-    B2 --> R
+    S0 -->|"A、C 走链路 X"| B1["client-1 seg<br/>buffer(protocol=X)<br/>地址区间 [a1, a2)"]
+    S0 -->|"B、D 走链路 Y"| B2["client-1 seg<br/>buffer(protocol=Y)<br/>地址区间 [b1, b2)（与上一段不重叠）"]
 ```
 
-目标只有一个 client，但它的 segment 里同时注册了两种 protocol 的 buffer，所以一批传输里不同 block 的数据按目标地址落点分到了两条链路。
+目标只有一个 client，但它的 segment 里注册了两段**地址不重叠**的 buffer，分别在不同 protocol 上。AC 的数据落在 X 那段、BD 落在 Y 那段——**写进去就在那里，没有「先写 buffer 再搬进 DRAM」这一跳，buffer 就是目标内存**。
 
-**这个能力的前提是「一个 segment 能注册多 protocol 的 buffer」**——`encodeSegmentDesc` 里每个 buffer 带自己的 `protocol` 字段（`transfer_metadata.cpp:472`），segment 的 `protocol` 字段是逗号分隔的列表。传输时 `selectTransport` 按 `target_offset` 落在哪个 buffer 选对应 transport。
+**这个能力的前提是「一个 segment 能注册多 protocol 的 buffer」**。`SegmentDesc` 在内存里 `protocol` 是逗号分隔字符串（`selectTransport` 用 `find(',')` 判断，`multi_transport.cpp:764`），编码成 JSON 时是数组（`transfer_metadata.cpp:501` 的 `protocolJSON`）；每个 buffer 带自己的 `protocol` 字段（`:472`）。
+
+**前提二**：调用方要把 AC 和 BD 拆成不同 `TransferRequest`，因为 `selectTransport` 是「选一条」不是「切一刀」——一个 request 只路由到一条 transport。
+
+**注意**：同一段地址重复注册多个 protocol 时，`selectTransport` 按固定优先级只留一条（`hylink` 5 > `hip`/`maca`/`musa`/`shm` 4 > `cxl` 3 > `rdma` 2 > `tcp` 1），**不会**把 AC 和 BD 拆开。要拆分必须靠地址不重叠的两段 buffer。
 
 昇腾上做不到：多协议白名单（`transfer_metadata.cpp:526-534`）不含 `ascend`/`ub`，组合会直接报 `Unsupported multi-protocol combination`。
 
@@ -1354,15 +1356,17 @@ master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269
 
 ### 5.2 切片的实现机制
 
-切片要求「一个目标 client，两条链路」。Mooncake 里的做法是**同一个 segment 注册多个 protocol 的 buffer**：
+切片要求「一个目标 client，两条链路」。Mooncake 里的做法是**同一个 segment 注册多段地址不重叠、protocol 不同的 buffer**：
 
 - `SegmentDesc.buffers` 是 buffer 列表，每个 buffer 带自己的 `protocol` 字段（`transfer_metadata.cpp:472` 的 `bufferJSON["protocol"] = buffer.protocol`）；
-- segment 的 `protocol` 字段是逗号分隔的列表，如 `"rdma,hip"`；
-- 传输时 `MultiTransport::selectTransport`（`multi_transport.cpp:735`）按每个 `TransferRequest` 的 `target_offset` 落在哪个 buffer 的地址区间，选那个 buffer 的 protocol 对应 transport。多个 buffer 覆盖同一地址时按固定优先级取（`hylink` 5 > `hip`/`maca`/`musa`/`shm` 4 > `cxl` 3 > `rdma` 2 > `tcp` 1）。
+- 内存里 `SegmentDesc.protocol` 是逗号分隔字符串（`"rdma,hip"`），`selectTransport` 用 `find(',')` 判断是否多协议（`multi_transport.cpp:764`）；编码成 JSON 时是数组（`transfer_metadata.cpp:501` 的 `protocolJSON`）；
+- 传输时 `MultiTransport::selectTransport`（`multi_transport.cpp:735`）按每个 `TransferRequest` 的 `target_offset` 落在哪个 buffer 的地址区间，选那个 buffer 的 protocol 对应 transport。
 
-所以「ABCD 都发往 client-1，但 AC 走 X、BD 走 Y」的物理实现是：client-1 的 segment 里有两段 buffer，一段注册在 protocol X、一段注册在 protocol Y；AC 的数据目标地址落在 X 那段的区间，BD 落在 Y 那段。
+所以「ABCD 都发往 client-1，但 AC 走 X、BD 走 Y」的物理实现是：client-1 的 segment 里有两段地址不重叠的 buffer，一段注册在 protocol X、一段在 protocol Y；AC 的数据目标地址落在 X 那段，BD 落在 Y 那段。**写进去就在那里，buffer 就是目标内存**，没有后续搬运。
 
 **前提**：调用方要把 AC 和 BD 拆成不同的 `TransferRequest`，因为 `selectTransport` 是「选一条」不是「切一刀」——一个 request 只路由到一条 transport，跨 buffer 的 request 不会被内部切开。
+
+同一段地址重复注册多个 protocol 时，`selectTransport` 按固定优先级只留一条（`hylink` 5 > `hip`/`maca`/`musa`/`shm` 4 > `cxl` 3 > `rdma` 2 > `tcp` 1），**不会**按 block 拆开。所以切片必须靠地址不重叠的多段 buffer。
 
 这条分支在 `#ifdef ENABLE_MULTI_PROTOCOL` 里，默认 **OFF**（`mooncake-common/common.cmake:195`）。
 
