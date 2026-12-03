@@ -1247,8 +1247,8 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 
 ### 两个不同的场景
 
-1. **打散**：引擎已经把 KV 写到某个 client 的 DRAM 了，kvcm 把不同 block 搬到不同地方。目标是**多个位置**，链路可以相同。
-2. **切片**：同一段前缀（ABCD）发到**另一个 client**，一个目标位置，但传输中 AC 走链路 X、BD 走链路 Y。
+1. **打散**：引擎已经把 KV 写到某个 client 的 DRAM 了，kvcm 把不同 block 搬到不同 client。目标是**多个 client**。
+2. **切片**：同一段前缀（ABCD）发到**一个** client，但传输中 AC 走链路 X、BD 走链路 Y。
 
 关键差别：打散的目标是多个 client，切片的目标是一个 client；切片的分流发生在**目标 segment 内部的 buffer** 上。
 
@@ -1257,12 +1257,12 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 | 源 | 引擎已写好的 DRAM | 引擎已写好的 DRAM |
 | 目标 | 多个 client（多个 seg） | **一个 client**（一个 seg） |
 | 分流依据 | 选哪个 seg | 数据落在 seg 内哪个 buffer |
-| 链路可否不同 | 可以，但不是必须 | 必须不同，否则没有意义 |
+| 跟 protocol 的关系 | 无关（client 各自配了什么就是什么） | 直接依赖（必须多 protocol buffer） |
 | 昇腾能做吗 | 能 | 不能（白名单不含 ascend/ub） |
 
 ### 例子：前缀 ABCD
 
-**打散**：引擎把 ABCD 写到了 client-0 的 DRAM，kvcm 把 A、C 搬到 client-1、B、D 搬到 client-2。两个目标、两条路径，或者同一条路径都行。
+**打散**：引擎把 ABCD 写到了 client-0 的 DRAM，kvcm 把 A、C 搬到 client-1、B、D 搬到 client-2。两个目标 client，读时两路并发。
 
 ```mermaid
 flowchart LR
@@ -1307,7 +1307,7 @@ flowchart LR
 
 **同一 key 的多副本不会同时被读。** `FindFirstCompleteReplica` / `SelectBestReplica` 都是单选。
 
-#### 写侧已支持 per-key 落点
+#### 写侧已支持 per-key 目标
 
 `Client::Copy(key, targets)` → `CreateCopyTask(key, targets)`，`targets` 是 seg 名列表。kvcm 的 `create_copy_task(key, targets)`（`backends/mooncake/client.py:192`）逐 key 提交，每个 key 各自给 targets。
 
@@ -1318,31 +1318,32 @@ flowchart LR
 #### 打散的收益边界
 
 - 加载时间取各源的最大值，不是求和；前提是各源带宽接近、目标端能吃下多路；
-- 落点数超过目标端接收能力后不再加速；
-- protocol 决定传输**类型**，不是**网卡**。两个落点都用 `ascend` 时可能各有独立网卡；只有实际共用一条物理链路时，链路才是瓶颈；
+- 目的 client 数超过目标端接收能力后不再加速；
 - 池容量：`move` 打散不增加副本总数（源删、目标增，总数不变）；`copy` 打散会增加（每 key 多一份），按 copy 的代价算。
+
+#### 打散跟 protocol 无关
+
+打散只决定「哪个 block 去哪个 client」，不涉及链路的挑选。每个 client 的 protocol 是它在 `MountSegment` 时确定的属性，分配决策不需要看它。
+
+链路的差别是打散的**副作用**而非目的：不同 client 可能配了不同 protocol，于是打散之后读的时候自然走了不同链路。但即使所有 client 都是 `ascend`，打散依然有效——收益来自多源并发，不是多链路。
 
 #### 打散计划要带的输入
 
 | 输入 | 从哪来 | 用途 |
 |---|---|---|
 | 前缀展开的 key 列表 | `keys_for_tokens` | 待分配的对象 |
-| 候选落点 | `InstanceDirectory` | 可选落点集合 |
-| 每落点剩余容量 | `query_segment`（copy 前已有准入检查） | 避免超卖 |
-| 每落点 protocol | 各实例启动配置 | 落点分属不同链路时作为分配依据 |
-| 每链路当前负载 | kvcm 看不到 | 只能从传输耗时反推或外部注入权重 |
+| 候选目的 client | `InstanceDirectory` | 可选集合 |
+| 每个 client 的剩余容量 | `query_segment`（copy 前已有准入检查） | 避免超卖 |
 
-最后一行是缺口：kvcm 只通过池的 RPC 拿容量事实，看不到 NIC 计数器或 TE 的传输队列。替代只有两个：从传输耗时反推（copy/promote 的 `_record_operation`），或由管理面注入链路权重。
+kvcm 看不到每链路当前负载：它只通过池的 RPC 拿容量事实，看不到 NIC 计数器或 TE 的传输队列。要按链路均衡就得从传输耗时反推（copy/promote 的 `_record_operation`），或由管理面注入权重——但那已经超出「打散」的范畴。
 
-#### 只能用已挂载的落点
+#### 打散只能落在已挂载的 client 上
 
-protocol 在 `MountSegment` 时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` 子对象 / 顶层），运行期不变。所以打散只能在**已挂载的落点**之间分配 key；想用某条空闲链路，前提是那条链路上已有 client 挂着。
+目的 client 必须在池里挂过 segment，否则 `CreateCopyTask` 会因 `target_segment_not_mounted` 拒绝。已挂载集合由 `InstanceDirectory` 登记。
 
 **一个 client 只提供一个可寻址名字。** 物理上 client 能挂多个 seg：`setup`（`real_client.cpp:1078`）和 `mountSegment`（`:1698`）都按 `GetTransportRegistrationLimit` 的 `split_limit` 拆块，每块各调一次 `MountSegmentAndGetId`。但 `segment.name = local_hostname_` 是硬编码（`client_service.cpp:3870`），而 `local_hostname` 在构造时定为 `host:port`（`real_client.cpp:955`、`:986`），进程内不变。
 
 master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269`），后挂覆盖前面的，`ReindexSegmentNameAfterRemoval`（`:505`）会在移除时把索引改指另一个同名块。状态检查（`IsSegmentAllocatable`、`GetClientIdBySegmentName`）只看这一个 id；但分配不走这张表——`allocation_strategy.h::allocateSingle` 取出该 name 下的全部 allocator 再挑一块，所以同名多块的容量是加在一起的。
-
-结论：一个 client 一条 protocol 配置，多链路要多个 client。
 
 补充：拆块只在 `split_limit` 有值时发生——`GetTransportRegistrationLimit` 只对 `ub`（`max_seg_size`）和 `efa`/`cxi`（`max_mr_size`）返回值，其余返回 `nullopt` 不拆。`ascend` 不走这个拆分，但 `ascend` + `ascend_agent_mode` 会另设 `split_limit`。
 
@@ -1350,7 +1351,7 @@ master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269
 
 **落点计划**。现在 `build_plan(keys, targets)`（`engines/vllm/keys.py:397`）按 `head_or_tp_rank` 分组，rank i 的 key → `targets[i]`，同一 rank 的所有 block 只能去同一个 seg。要按 key 打散需要多一个分组维度，输出 `[(key, seg)]`。
 
-**实例段登记**。`InstanceDirectory`（`instances.py:21`，`locate` 在 `:42`）现在一个实例登记一组 seg（`register` 拒绝重复登记）。打散需要 `locate` 能返回候选落点集合，并带上各落点的 protocol。
+**实例段登记**。`InstanceDirectory`（`instances.py:21`，`locate` 在 `:42`）现在一个实例登记一组 seg（`register` 拒绝重复登记）。打散需要能取到多个候选 client 各自的 seg。
 
 `--instance-segs` 的格式 `实例=seg0,seg1` 表达的是 rank 顺序，不表达分片，需相应扩展。
 
