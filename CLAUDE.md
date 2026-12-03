@@ -192,7 +192,7 @@ SLO 数值是 draft（待 P7 校准），但**约束关系是硬的**：TTFT/ITL
 - 提交信息中文,开头用 `docs(P0):` / `feat:` / `fix:` / `ci:` 等前缀,结尾附 `Co-Authored-By: Claude <noreply@anthropic.com>`。
 - 推送:`git push github <branch>`(HTTPS,凭据由 git credential 管理)。
 - 用户尚未配置全局 git 身份,仓库本地配置为 `witcher` / `witcher@users.noreply.github.com`,提交时用 `git -c commit.gpgsign=false commit`。
-- PR/issue/流水线操作用 `gh` CLI(账号 `5x8-40`):`gh pr create` / `gh issue list` / `gh run list`;合并由用户决定,不自行合并。
+- PR/issue/流水线操作由用户自行处理;合并由用户决定,不自行合并。
 - CI:GitHub Actions 为主(`.github/workflows/build.yml` + `p3.yml` + `pages.yml`),门禁与 `.gitlab-ci.yml` 对齐；`.gitlab-ci.yml` 保留不改。CMX 计算器静态页 `https://5x8-40.github.io/lake/`,由 `pages.yml` 在 main 推到 `gh-pages`。`.gitcode/workflows/` 为历史遗留。
 
 ## 原型运行
