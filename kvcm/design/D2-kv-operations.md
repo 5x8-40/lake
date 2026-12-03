@@ -1402,18 +1402,23 @@ MemCache 这条：`LayerPoolKey`（`layerwise/metadata.py:17`）带 `layer_id`�
 
 ### 5.3 运行期能不能改链路
 
-不能。三条路都堵死：
+不能。三条路都堵死，逐条说为什么：
 
-- `TransferRequest::transport_hint`（`transport.h:73`）注释写明 **TENT only**，classic TE 忽略；
-- `mp_submitTransfer` 能按调用方指定的 proto 选（`multi_transport.cpp:323` → `mp_selectTransport`），但 **store 走的是 `submitTransfer`**，不是 `mp_` 那条（`mooncake-store/src/` 零引用）；
-- store 的 `submitTransfer` → `selectTransport` 只看**目标 segment 声明的 protocol**（`multi_transport.cpp:755`），这个字段在 `MountSegment` 时定。
+**`TransferRequest::transport_hint`**（`transport.h:73`）。字段存在，注释写明 **TENT only**，classic TE 忽略。TENT 是 Mooncake 的另一套传输引擎，store 默认不走它。所以昇腾上用不上。
 
-要换链路只能重启进程、换 `ASCEND_GLOBAL_RESOURCE_CONFIG`，或换目标 seg。
+**`mp_submitTransfer`**（`multi_transport.cpp:323`）。它能按调用方指定的 proto 选 transport，走 `mp_selectTransport`。但 **store 走的是 `submitTransfer`**，不是 `mp_` 那条——`mooncake-store/src/` 里零引用 `mp_submitTransfer`。要用得改 store 的提交路径。
+
+**`selectTransport`**（`multi_transport.cpp:755`）。store 实际走这条，它只看**目标 segment 声明的 protocol**，而这个字段在 `MountSegment` 时定、运行期不变。
+
+要换链路只能重启进程、换 `ASCEND_GLOBAL_RESOURCE_CONFIG`，或换一个不同 protocol 的目标 seg。
+
+**而且即使打通了也没必要。** 链路在**放置**时就已经确定：想让某段 KV 走某条链路，让它落到对应 protocol 的 seg 上就行，这就是打散在做的事。运行期再按请求指定一遍，等于把放置决策从控制面挪到数据面，反而绕开了 kvcm 的容量和去向管理。
 
 ### 不做
 
 - 同一 client 的 segment 内按 block 分链路（切片需要多 protocol buffer，昇腾白名单不含 `ascend`/`ub`）；
 - 用 Mooncake layerwise 的 block_key 分链路（对象是整叠层，读侧 session 锁单副本）；
 - 运行时切换某个 client 的链路（协议在 `MountSegment` 时定）；
-- 按请求指定链路（store 读路径不走 `mp_submitTransfer`，`transport_hint` 只对 TENT 生效）；
+- 按请求指定链路（store 读路径不走 `mp_submitTransfer`，`transport_hint` 只对 TENT 生效；且放置时已决定，无需运行期再指定）；
+- 由 kvcm 按 offset 指定链路（kvcm 只发 `(key, targets)`，切片是 store 内部行为：`ExecuteReplicaTransfer` 自己调 `split_into_slices`，不受调用方控制）；
 - 跨介质打散（copy/move 只在 DRAM seg 之间，SSD/DFS 不参与）。
