@@ -10,7 +10,7 @@
   - §3 demote / promote：停保活 → 满 lease TTL → admin 确认盘副本
   - 协议：`SubmitIntent` 仍是前缀 × 目标；执行走 `PromoteFlow(target=)`。move / pin / demote / remove 无独立 intent
   - §4 retain / release：副本挂在谁身上；无保留身份注册
-  - §5 打散：把同一前缀的 key 拆到多个落点，读侧多源并发；与链路选择是两件事  - 未决（summary）：P3 源前缀增长；P9 copy 取消
+  - §5 打散与链路：按 key 打散、按层分链路、同 key 多副本三条路；落点是可编程的  - 未决（summary）：P3 源前缀增长；P9 copy 取消
 - **版本基线**：mooncake **v0.3.13.post1**（master / client 同版本）
 - 版本锚点
   - **v0.3.13.post1**：目标 + 真机冒烟
@@ -1242,13 +1242,18 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 - **kvcm 的 remove 只做全局删，不支持 target**：`BatchRemove` 按 key 删全部副本；`BatchReplicaClear` 需要 key 的 client_id（kvcm 一般不是写入者）且 active lease 会 skip，不能作为 kvcm 的按 target 删除通道。target 级删除要等池侧新增按 seg 删除的 RPC，不在 remove 上开参数。
 - **收尾责任**：remove 后 kvcm 清自己台账 + 索引条目同步清（池副本删除事件通道缺失，D1 F10/F14；llm-d 幽灵条目同坑）
 
-## §5 打散：一个前缀拆到多个落点
+## §5 打散与链路
 
 ### 要解决的问题
 
-单前缀从单一落点加载，带宽受那一个 client 的出口限制；前缀越长加载越慢，TTFT 被拖住。把同一前缀的 key 拆到多个落点后，一次加载可以多源并发。
+单前缀从单一落点加载，带宽受那一个 client 的出口限制；前缀越长加载越慢，TTFT 被拖住。把前缀拆到多个落点后，一次加载可以多源并发。
 
-打散与副本复制是两件事：打散是**不同 key 去不同地方**，副本复制是**同一 key 存多份**。打散不增加同一 key 的副本数。
+这里有两件独立的事：
+
+- **打散**：按 key 把前缀拆到多个落点，提并行度；
+- **链路**：决定某段数据走哪张网。
+
+两者的交叉点是落点——落点是可编程的，所以可以只要并行、只要多链路，或者两者都要。
 
 ### 读侧已支持多源
 
@@ -1275,20 +1280,20 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 
 链路解决的是**走哪张网**：由 segment 声明的 protocol 决定（`selectTransport` 读 `target_segment_desc->protocol`，`multi_transport.cpp:755`）。
 
-两者交叉，不相等：
+落点是可编程的，但分法不止一种：
 
-| | 落点用同一 protocol | 落点用不同 protocol |
+| 分配粒度 | 做法 | 效果 |
 |---|---|---|
-| **打散** | 多源并发，共用一条链路；带宽上限仍在链路 | 多源并发 + 多链路并行 |
-| **不打散** | 单落点单链路 | 不成立（单落点就一个 protocol） |
+| 按 key 分（打散） | 不同 key 落不同 seg | 多源并发；落点 protocol 不同则同时多链路 |
+| 按 key 内片段分 | 开 layerwise 时同一 block 每层是独立对象（`LayerPoolKey` 带 `layer_id`），可按层分组落不同 seg | 前缀不打散、总量不变，但传输分摊到多条链路 |
+| 同一 key 多副本 | `CreateCopyTask(key, targets)` 一次复制到多个 seg | 副本分散在不同 protocol 的 seg 上，但**读只选一个副本**，做不到一次读分摊多链路 |
 
-所以：
+所以「打散」和「链路」能自由组合：
 
-- 打散可以不涉及链路——奇偶 block 分到两台都用 `ascend` 的机器，收益只来自并行；
-- 要多链路并行，必须打散 + 落点带不同 protocol，缺一不可；
-- 也可以只选链路不打散：整个前缀放一个落点，链路由该落点的 protocol 定。
-
-打散计划需要知道落点的 protocol，是因为要决定「怎么分才能用上想用的链路集合」；protocol 本身不是打散的目的。
+- 打散 + 同 protocol：只提并行度，链路仍是瓶颈；
+- 打散 + 不同 protocol：并行度 + 多链路；
+- 不打散 + 按层分到不同 protocol：只提多链路，前缀仍是完整一份；
+- 不打散 + 单落点：单链路。
 
 ### 链路怎么控
 
@@ -1299,6 +1304,11 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 - `TransferRequest::transport_hint` 字段存在（`transport.h:73`），注释写明 **TENT only**，classic TE 忽略。
 
 protocol 在 `MountSegment` 时定，运行期不变。
+
+写侧可以指定落点，两条路：
+
+- kvcm 的 `CreateCopyTask(key, targets)`，`targets` 直接给 seg 名列表；
+- 引擎自己 `put` 时的 `ReplicateConfig.preferred_segments`（`replica.h:114`），master 的 `Allocate` 优先从这些 seg 分配（`master_service.cpp:4716-4755`）。
 
 **一个 client 的多个 seg 共用一个名字。** 物理上 client 可以挂多个 seg：`setup`（`real_client.cpp:1118`）和 `mountSegment`（`:1706`）都按 `GetTransportRegistrationLimit` 的 `split_limit` 拆块，每块各调一次 `MountSegmentAndGetId`。但 `MountSegmentAndGetId` 里 `segment.name = local_hostname_` 是硬编码（`client_service.cpp:3870`），而 `local_hostname` 在构造时定为 `host:port`（`real_client.cpp:955`、`:986`），进程内不变。所以同 client 的所有块共用一个 name。
 
@@ -1334,11 +1344,9 @@ protocol 在 client 启动时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` �
 
 ### kvcm 要改的两处
 
-**落点计划**。现在 `build_plan(keys, targets)`（`engines/vllm/keys.py:397`）按 `head_or_tp_rank` 分组，rank i 的 key → `targets[i]`，同一 rank 的所有 block 只能去同一个 seg。打散需要多一个维度（block 序号取模等），输出 `[(key, seg)]`。
+**落点计划**。现在 `build_plan(keys, targets)`（`engines/vllm/keys.py:397`）按 `head_or_tp_rank` 分组，rank i 的 key → `targets[i]`，同一 rank 的所有 block 只能去同一个 seg。若要按 key 打散或按层分链路，需要多一个分组维度，输出 `[(key, seg)]`。
 
-分配时若要用上不同链路，就把落点按 protocol 分组后分配；不关心链路时按容量/负载均衡即可。
-
-**实例段登记**。`InstanceDirectory`（`instances.py:42`）现在一个实例登记一组 seg（`register` 拒绝重复登记），`locate` 返回「该实例 rank 有序的 seg 列表」。打散需要 `locate` 能返回带 protocol 标签的候选落点集合。
+**实例段登记**。`InstanceDirectory`（`instances.py:42`）现在一个实例登记一组 seg（`register` 拒绝重复登记），`locate` 返回「该实例 rank 有序的 seg 列表」。打散需要 `locate` 能返回候选落点集合，并带上各落点的 protocol（要控链路时用）。
 
 `--instance-segs` 的格式 `实例=seg0,seg1` 表达的是 rank 顺序，不表达分片和链路，需相应扩展。
 
@@ -1347,11 +1355,12 @@ protocol 在 client 启动时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` �
 - 加载时间是各源传输时间的最大值，不是求和；前提是各源出口带宽接近、目标端能同时吃下多路；
 - 落点数超过目标端接收能力后不再加速；
 - 若落点共用一条链路，并行度上来但链路仍是瓶颈；
+- 按层分到不同链路时，同一 block 的各层来自不同落点，读侧能否真正并行取决于各层的传输是否独立发起（`batch_get_into_multi_buffers` 逐 key 提交，layer key 是不同 key，所以能）；
 - 打散可能增加副本总数（原本只有一份时），占用池容量，需与配额和驱逐策略一起看。
 
 ### 不做
 
-- 同一 key 并行多副本读取（选哪个副本是单选的，改它属于 Mooncake 侧）；
+- 同一 key 一次读分摊多链路（读只选一个副本，改它属于 Mooncake 侧）；
 - 运行时切换某个 client 的链路（协议在 `MountSegment` 时定）；
 - 按请求指定链路（store 读路径不走 `mp_submitTransfer`，`transport_hint` 只对 TENT 生效）；
 - 跨介质打散（copy/move 只在 DRAM seg 之间，SSD/DFS 不参与）。
