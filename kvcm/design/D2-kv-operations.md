@@ -10,7 +10,7 @@
   - §3 demote / promote：停保活 → 满 lease TTL → admin 确认盘副本
   - 协议：`SubmitIntent` 仍是前缀 × 目标；执行走 `PromoteFlow(target=)`。move / pin / demote / remove 无独立 intent
   - §4 retain / release：副本挂在谁身上；无保留身份注册
-  - §5 打散：把同一前缀的 key 拆到多个落点，落点带链路属性，读侧多源并发  - 未决（summary）：P3 源前缀增长；P9 copy 取消
+  - §5 打散：把同一前缀的 key 拆到多个落点，读侧多源并发；与链路选择是两件事  - 未决（summary）：P3 源前缀增长；P9 copy 取消
 - **版本基线**：mooncake **v0.3.13.post1**（master / client 同版本）
 - 版本锚点
   - **v0.3.13.post1**：目标 + 真机冒烟
@@ -1269,19 +1269,36 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 
 「key 0 去 segA、key 1 去 segB」在提交层已经支持，不需要改 Mooncake。move 同理（`create_move_task(key, source, target)`）。
 
-### 打散即选链路
+### 打散与链路是两件事
 
-打散的落点不是「随便一个 seg」，而是**带 protocol 的落点**。链路由落点决定：`MultiTransport::selectTransport` 读 `target_segment_desc->protocol`，按 protocol 选 transport（`multi_transport.cpp:755`）。
+打散解决的是**并行度**：同一前缀的 key 分到多个落点，引擎一次加载从多处同时拉，突破单个 client 的出口带宽。
 
-所以打散计划要做的事是：给定前缀的 N 个 key 和一组候选落点，其中每个落点带自己的 protocol，决定哪些 key 去哪个落点——这同时也是决定哪些 key 走哪条链路。
+链路解决的是**走哪张网**：由 segment 声明的 protocol 决定（`selectTransport` 读 `target_segment_desc->protocol`，`multi_transport.cpp:755`）。
 
-**链路的唯一控制点就是 segment 的 protocol。** 读路径上没有任何按请求指定链路的入口：
+两者交叉，不相等：
+
+| | 落点用同一 protocol | 落点用不同 protocol |
+|---|---|---|
+| **打散** | 多源并发，共用一条链路；带宽上限仍在链路 | 多源并发 + 多链路并行 |
+| **不打散** | 单落点单链路 | 不成立（单落点就一个 protocol） |
+
+所以：
+
+- 打散可以不涉及链路——奇偶 block 分到两台都用 `ascend` 的机器，收益只来自并行；
+- 要多链路并行，必须打散 + 落点带不同 protocol，缺一不可；
+- 也可以只选链路不打散：整个前缀放一个落点，链路由该落点的 protocol 定。
+
+打散计划需要知道落点的 protocol，是因为要决定「怎么分才能用上想用的链路集合」；protocol 本身不是打散的目的。
+
+### 链路怎么控
+
+**唯一控制点是 segment 的 protocol**，读路径没有按请求指定链路的入口：
 
 - `TransferSubmitter::submitTransfer` 调 `engine_.submitTransfer(batch_id, requests)`（`transfer_task.cpp:1232`），走 `MultiTransport::submitTransfer` → `selectTransport`，只看目标 segment 声明的 protocol；
 - `mp_submitTransfer` 能按调用方指定的 proto 选 transport（`multi_transport.cpp:323` → `mp_selectTransport`），但 **store 侧完全不用它**（`mooncake-store/src/` 里零引用）；
 - `TransferRequest::transport_hint` 字段存在（`transport.h:73`），注释写明 **TENT only**，classic TE 忽略。
 
-所以想控制某段 KV 走哪条链路，只能让它落在声明了该 protocol 的 segment 上。
+protocol 在 `MountSegment` 时定，运行期不变。
 
 **一个 client 的多个 seg 共用一个名字。** 物理上 client 可以挂多个 seg：`setup`（`real_client.cpp:1118`）和 `mountSegment`（`:1706`）都按 `GetTransportRegistrationLimit` 的 `split_limit` 拆块，每块各调一次 `MountSegmentAndGetId`。但 `MountSegmentAndGetId` 里 `segment.name = local_hostname_` 是硬编码（`client_service.cpp:3870`），而 `local_hostname` 在构造时定为 `host:port`（`real_client.cpp:955`、`:986`），进程内不变。所以同 client 的所有块共用一个 name。
 
@@ -1289,7 +1306,7 @@ master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269
 
 后果：**按 name 寻址只能看到其中一个块**。`IsSegmentAllocatable(name)`、`GetClientIdBySegmentName(name)` 都走这张表。
 
-所以对打散而言：一个 client 只提供一个可寻址名字，也就只有一条链路配置。同一节点要多条链路，得靠多个 client（多个进程/实例），不能靠一个实例挂多个 seg。
+所以对链路而言：一个 client 只提供一个可寻址名字，也就只有一条链路配置。同一节点要多条链路，得靠多个 client（多个进程/实例），不能靠一个实例挂多个 seg。
 
 补充：拆块只在 `split_limit` 有值时发生——`GetTransportRegistrationLimit` 只对 `ub`（`max_seg_size`）和 `efa`/`cxi`（`max_mr_size`）返回值，其余协议返回 `nullopt` 不拆。`ascend` 不在列表里，所以昇腾默认一个 client 一个 seg。
 
@@ -1298,15 +1315,16 @@ master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269
 | 输入 | 从哪来 | 用途 |
 |---|---|---|
 | 前缀展开的 key 列表 | `keys_for_tokens` | 待分配的对象 |
-| 候选落点及其 protocol | `InstanceDirectory` + 各实例启动配置 | **决定链路**（唯一控制点） |
+| 候选落点 | `InstanceDirectory` | 可选落点集合 |
 | 每落点剩余容量 | `query_segment`（copy 前已有准入检查） | 避免超卖 |
+| 每落点 protocol（要控链路时才需要） | 各实例启动配置 | 让分配用上想用的链路 |
 | 每链路当前负载 | kvcm 看不到 | 只能从传输耗时反推或外部注入权重 |
 
 最后一行是缺口：kvcm 只通过池的 RPC 拿容量事实，看不到 NIC 计数器或 TE 的传输队列。可用的替代只有两个：从传输耗时反推（copy/promote 的 `_record_operation`），或由管理面注入链路权重。
 
 注意 `SetRemoteReplicaScorer`（`replica_selection.h:65`）**不是**控制链路的手段：它决定同一 key 有多个远程副本时读哪一个，而打散后每个 key 只有一个副本，不经过这条路径。
 
-### 在已有落点里选，不能创造链路
+### 只能用已挂载的落点和链路
 
 protocol 在 client 启动时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` 子对象 / 顶层），运行时不切换。所以：
 
@@ -1316,7 +1334,9 @@ protocol 在 client 启动时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` �
 
 ### kvcm 要改的两处
 
-**落点计划**。现在 `build_plan(keys, targets)`（`engines/vllm/keys.py:397`）按 `head_or_tp_rank` 分组，rank i 的 key → `targets[i]`，同一 rank 的所有 block 只能去同一个 seg。打散需要多一个维度（block 序号取模、按链路权重分配等），输出 `[(key, seg)]`。分配比例按各落点的链路能力给，不盲目均分。
+**落点计划**。现在 `build_plan(keys, targets)`（`engines/vllm/keys.py:397`）按 `head_or_tp_rank` 分组，rank i 的 key → `targets[i]`，同一 rank 的所有 block 只能去同一个 seg。打散需要多一个维度（block 序号取模等），输出 `[(key, seg)]`。
+
+分配时若要用上不同链路，就把落点按 protocol 分组后分配；不关心链路时按容量/负载均衡即可。
 
 **实例段登记**。`InstanceDirectory`（`instances.py:42`）现在一个实例登记一组 seg（`register` 拒绝重复登记），`locate` 返回「该实例 rank 有序的 seg 列表」。打散需要 `locate` 能返回带 protocol 标签的候选落点集合。
 
@@ -1326,7 +1346,7 @@ protocol 在 client 启动时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` �
 
 - 加载时间是各源传输时间的最大值，不是求和；前提是各源出口带宽接近、目标端能同时吃下多路；
 - 落点数超过目标端接收能力后不再加速；
-- 把 key 分到慢链路上会拖慢整体（瓶颈是最慢那条），所以按链路能力分配比均分重要；
+- 若落点共用一条链路，并行度上来但链路仍是瓶颈；
 - 打散可能增加副本总数（原本只有一份时），占用池容量，需与配额和驱逐策略一起看。
 
 ### 不做
