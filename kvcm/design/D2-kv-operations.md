@@ -1262,9 +1262,9 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 - 优先级：本地 MEMORY > 本地 NOF > 远程 MEMORY > 远程 NOF > LOCAL_DISK > DFS > DISK；
 - 多个远程 MEMORY 副本时，默认取 master 返回的第一个；开 `MC_STORE_REPLICA_SCORING=1` 后走 `PickBestRemoteMemory` 按评分选；
 - 内置评分只看 protocol（`BuiltinRemoteReplicaScore`：rdma=0、tcp=1、未知=2）；
-- 可通过 `SetRemoteReplicaScorer` 注入自定义 scorer，注释明确写了「NIC role、NUMA distance、live load 这些信号在 transfer engine 里，可以从这里喂进来」。
+- `SetRemoteReplicaScorer`（`replica_selection.h:65`）留了注入自定义 scorer 的位置，头注释写明 NIC role / NUMA distance / live load 可以从 transfer engine 喂进来——但**生产代码里没有调用点**，只有 UT 用，也没导出到 Python。要用得先在 C++ 侧接上注入方。
 
-**同一 key 的多副本不会同时被读**，但选哪个副本是可定制的——这是打散之后能按链路繁忙度做读侧倾斜的入口。
+**同一 key 的多副本不会同时被读**，选哪个副本是单选的；现状按 protocol 优先，要按链路繁忙度倾斜需要先接上 scorer。
 
 ### 写侧已支持 per-key 落点
 
@@ -1278,7 +1278,7 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 
 所以打散计划要做的事是：给定前缀的 N 个 key 和一组候选落点，其中每个落点带自己的 protocol 与当前繁忙度，决定哪些 key 去哪个落点——这同时也是决定哪些 key 走哪条链路。
 
-**一个 client 的多个 seg 共用一个名字。** 物理上 client 可以挂多个 seg：`setup`（`real_client.cpp:1118`）和 `mountSegment`（`:1706`）都按 `GetTransportRegistrationLimit` 的 `split_limit` 拆块，每块各调一次 `MountSegmentAndGetId`。但 `MountSegmentAndGetId` 里 `segment.name = local_hostname_` 是硬编码（`client_service.cpp:3870`），所以同 client 的所有块共用一个 name。
+**一个 client 的多个 seg 共用一个名字。** 物理上 client 可以挂多个 seg：`setup`（`real_client.cpp:1118`）和 `mountSegment`（`:1706`）都按 `GetTransportRegistrationLimit` 的 `split_limit` 拆块，每块各调一次 `MountSegmentAndGetId`。但 `MountSegmentAndGetId` 里 `segment.name = local_hostname_` 是硬编码（`client_service.cpp:3870`），而 `local_hostname` 在构造时定为 `host:port`（`real_client.cpp:955`、`:986`），进程内不变。所以同 client 的所有块共用一个 name。
 
 master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269`），后挂的覆盖前面的；`ReindexSegmentNameAfterRemoval`（`:505`）的注释确认了这个设计——移除同名块后要从 `client_segments_` 里找另一个同名 seg 重新索引。
 
@@ -1286,7 +1286,7 @@ master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269
 
 所以对打散而言：一个 client 只提供一个可寻址名字，也就只有一条链路配置。同一节点要多条链路，得靠多个 client（多个进程/实例），不能靠一个实例挂多个 seg。
 
-这是 `GetTransportRegistrationLimit` 的间接后果：`ub` 协议有 `max_seg_size` 上限，会触发拆块；拆出来的块共名，对寻址没有帮助。
+补充：拆块只在 `split_limit` 有值时发生——`GetTransportRegistrationLimit` 只对 `ub`（`max_seg_size`）和 `efa`/`cxi`（`max_mr_size`）返回值，其余协议返回 `nullopt` 不拆。`ascend` 不在列表里，所以昇腾默认一个 client 一个 seg。
 
 ### 打散计划要带的输入
 
@@ -1295,12 +1295,12 @@ master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269
 | 前缀展开的 key 列表 | `keys_for_tokens` | 待分配的对象 |
 | 候选落点及其 protocol | `InstanceDirectory` + 各实例启动配置 | 决定链路 |
 | 每落点剩余容量 | `query_segment`（copy 前已有准入检查） | 避免超卖 |
-| 每链路当前负载 | 读侧可从 scorer 注入；写侧 kvcm 看不到 | 见下 |
+| 每链路当前负载 | 读侧有钩子但没接；写侧 kvcm 看不到 | 见下 |
 
-最后一行是缺口，读写两侧不一样：
+最后一行是缺口，读写两侧性质不同：
 
-- **读侧有钩子**：`SetRemoteReplicaScorer` 可以注入按链路负载打分的函数，Mooncake 明确留了这个入口；
-- **写侧没有**：kvcm 只通过池的 RPC 拿容量事实，看不到 NIC 计数器或 TE 的传输队列。写侧打散只能靠从传输耗时反推（copy/promote 的 `_record_operation`），或由运维/管理面注入链路权重。
+- **读侧有位置、没接线**：`SetRemoteReplicaScorer`（`replica_selection.h:65`）允许注入按任意信号打分的函数，头注释明确写着 NIC role、NUMA distance、live load 可以从 transfer engine 喂进来。但**生产代码里没有任何调用点**（只有 UT 用），也没导出到 Python。开 `MC_STORE_REPLICA_SCORING=1` 只启用内置评分，那只是 protocol 优先（rdma > tcp > 未知），与负载无关。要用起来得先在 C++ 侧接上注入方。
+- **写侧没有**：`create_copy_task` 只收 `(key, targets)`，`query_segment` 给容量不给带宽。写侧打散只能靠从传输耗时反推（copy/promote 的 `_record_operation`），或由管理面注入链路权重。
 
 ### 在已有落点里选，不能创造链路
 
@@ -1329,4 +1329,5 @@ protocol 在 client 启动时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` �
 
 - 同一 key 并行多副本读取（选哪个副本是单选的，改它属于 Mooncake 侧）；
 - 运行时切换某个 client 的链路（协议启动时定）；
-- 跨介质打散（copy/move 只在 DRAM seg 之间，SSD/DFS 不参与）。
+- 跨介质打散（copy/move 只在 DRAM seg 之间，SSD/DFS 不参与）；
+- 在 scorer 注入方落地前，按链路负载做读侧倾斜（钩子有位置但没接）。
