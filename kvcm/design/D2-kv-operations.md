@@ -10,8 +10,7 @@
   - §3 demote / promote：停保活 → 满 lease TTL → admin 确认盘副本
   - 协议：`SubmitIntent` 仍是前缀 × 目标；执行走 `PromoteFlow(target=)`。move / pin / demote / remove 无独立 intent
   - §4 retain / release：副本挂在谁身上；无保留身份注册
-  - §5 打散：把同一前缀的 key 拆到多个落点，落点带链路属性，读侧多源并发
-  - 未决（summary）：P3 源前缀增长；P9 copy 取消
+  - §5 打散：把同一前缀的 key 拆到多个落点，落点带链路属性，读侧多源并发  - 未决（summary）：P3 源前缀增长；P9 copy 取消
 - **版本基线**：mooncake **v0.3.13.post1**（master / client 同版本）
 - 版本锚点
   - **v0.3.13.post1**：目标 + 真机冒烟
@@ -1261,10 +1260,10 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 
 - 优先级：本地 MEMORY > 本地 NOF > 远程 MEMORY > 远程 NOF > LOCAL_DISK > DFS > DISK；
 - 多个远程 MEMORY 副本时，默认取 master 返回的第一个；开 `MC_STORE_REPLICA_SCORING=1` 后走 `PickBestRemoteMemory` 按评分选；
-- 内置评分只看 protocol（`BuiltinRemoteReplicaScore`：rdma=0、tcp=1、未知=2）；
-- `SetRemoteReplicaScorer`（`replica_selection.h:65`）留了注入自定义 scorer 的位置，头注释写明 NIC role / NUMA distance / live load 可以从 transfer engine 喂进来——但**生产代码里没有调用点**，只有 UT 用，也没导出到 Python。要用得先在 C++ 侧接上注入方。
+- 内置评分只看 protocol（`BuiltinRemoteReplicaScore`：rdma=0、tcp=1、未知=2），与负载无关；
+- `SetRemoteReplicaScorer`（`replica_selection.h:65`）允许注入自定义 scorer，头注释写明 NIC role / NUMA distance / live load 可以从 transfer engine 喂进来。它没导出到 Python，但可以照 `kvcm/native/empty_soft_pin.cpp` 的做法自己写扩展接上（详见「打散计划要带的输入」节）。
 
-**同一 key 的多副本不会同时被读**，选哪个副本是单选的；现状按 protocol 优先，要按链路繁忙度倾斜需要先接上 scorer。
+**同一 key 的多副本不会同时被读**，选哪个副本是单选的。现状按 protocol 优先；要按链路负载倾斜，需要 kvcm 侧接一个 scorer。
 
 ### 写侧已支持 per-key 落点
 
@@ -1295,11 +1294,14 @@ master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269
 | 前缀展开的 key 列表 | `keys_for_tokens` | 待分配的对象 |
 | 候选落点及其 protocol | `InstanceDirectory` + 各实例启动配置 | 决定链路 |
 | 每落点剩余容量 | `query_segment`（copy 前已有准入检查） | 避免超卖 |
-| 每链路当前负载 | 读侧有钩子但没接；写侧 kvcm 看不到 | 见下 |
+| 每链路当前负载 | 读侧可接（照 pin 的做法）；写侧 kvcm 看不到 | 见下 |
 
 最后一行是缺口，读写两侧性质不同：
 
-- **读侧有位置、没接线**：`SetRemoteReplicaScorer`（`replica_selection.h:65`）允许注入按任意信号打分的函数，头注释明确写着 NIC role、NUMA distance、live load 可以从 transfer engine 喂进来。但**生产代码里没有任何调用点**（只有 UT 用），也没导出到 Python。开 `MC_STORE_REPLICA_SCORING=1` 只启用内置评分，那只是 protocol 优先（rdma > tcp > 未知），与负载无关。要用起来得先在 C++ 侧接上注入方。
+- **读侧能接，走 pin 那套**：`SetRemoteReplicaScorer`（`replica_selection.h:65`）允许注入按任意信号打分的函数，头注释明确写着 NIC role、NUMA distance、live load 可以从 transfer engine 喂进来。它没有导出到 Python、生产代码也没有调用点，但这不是障碍——`kvcm/native/empty_soft_pin.cpp` 就是先例：手写一个只镜像所需类型的头文件，单独编 pybind11 扩展，链官方 `store.so`。
+  - 共享可行：`detail::ScorerStorage()::scorer` 在 `store.so` 里是 `UNIQUE` 符号（`readelf` 显示 `STB_GNU_UNIQUE`），跨 so 是同一份实例，扩展里设的值 `store.so` 的 `SelectBestReplica` 读得到。
+  - 要自己接的两件事：`SetRemoteReplicaScorer` 是 inline，`store.so` 没导出可调用符号，扩展得自己 include 头生成；`Replica::Descriptor` 布局要与 `store.so` 一致（pin 的 `mooncake_pin_api.h` 已镜像 `MemDesc`/`BufferDesc`，可复用）。
+  - 限制：scorer 是进程级全局，设一次影响该进程所有读，不是 per-request；scorer 只拿到 `Replica::Descriptor`（endpoint、protocol），要按负载打分得在 Python 侧维护 endpoint → 负载映射；`store.so` 升级后镜像头要跟着改。
 - **写侧没有**：`create_copy_task` 只收 `(key, targets)`，`query_segment` 给容量不给带宽。写侧打散只能靠从传输耗时反推（copy/promote 的 `_record_operation`），或由管理面注入链路权重。
 
 ### 在已有落点里选，不能创造链路
@@ -1310,13 +1312,15 @@ protocol 在 client 启动时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` �
 - 想用上某条空闲链路，前提是那条链路上已经有 client 挂着；
 - kvcm 不能「把流量切到另一条链路」，只能「把 key 放到另一条链路的 client 上」。
 
-### kvcm 要改的两处
+### kvcm 要改的三处
 
 **落点计划**。现在 `build_plan(keys, targets)`（`engines/vllm/keys.py:397`）按 `head_or_tp_rank` 分组，rank i 的 key → `targets[i]`，同一 rank 的所有 block 只能去同一个 seg。打散需要多一个维度（block 序号取模、按链路权重分配等），输出 `[(key, seg)]`。分配比例按各落点的链路能力给，不盲目均分。
 
 **实例段登记**。`InstanceDirectory`（`instances.py:42`）现在一个实例登记一组 seg（`register` 拒绝重复登记），`locate` 返回「该实例 rank 有序的 seg 列表」。打散需要 `locate` 能返回带 protocol 标签的候选落点集合。
 
 `--instance-segs` 的格式 `实例=seg0,seg1` 表达的是 rank 顺序，不表达分片和链路，需相应扩展。
+
+**读侧负载感知（可选）**。若要让读侧按链路繁忙度选副本，照 `kvcm/native/empty_soft_pin.cpp` 起一个扩展暴露 `set_replica_scorer`，把 endpoint → 负载的映射喂给 `SetRemoteReplicaScorer`。scorer 是进程级全局，只影响该进程；不改 Mooncake 侧代码。
 
 ### 收益边界
 
@@ -1329,5 +1333,4 @@ protocol 在 client 启动时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` �
 
 - 同一 key 并行多副本读取（选哪个副本是单选的，改它属于 Mooncake 侧）；
 - 运行时切换某个 client 的链路（协议启动时定）；
-- 跨介质打散（copy/move 只在 DRAM seg 之间，SSD/DFS 不参与）；
-- 在 scorer 注入方落地前，按链路负载做读侧倾斜（钩子有位置但没接）。
+- 跨介质打散（copy/move 只在 DRAM seg 之间，SSD/DFS 不参与）。
