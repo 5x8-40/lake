@@ -1412,13 +1412,13 @@ MemCache 这条：`LayerPoolKey`（`layerwise/metadata.py:17`）带 `layer_id`�
 
 要换链路只能重启进程、换 `ASCEND_GLOBAL_RESOURCE_CONFIG`，或换一个不同 protocol 的目标 seg。
 
-**而且即使打通了也没必要。** 链路在**放置**时就已经确定：想让某段 KV 走某条链路，让它落到对应 protocol 的 seg 上就行，这就是打散在做的事。运行期再按请求指定一遍，等于把放置决策从控制面挪到数据面，反而绕开了 kvcm 的容量和去向管理。
+**而且即使打通了也没必要。** 链路在**放置**时就已经确定，运行期再按请求指定一遍等于把放置决策从数据面重做，绕开 kvcm 的容量和去向管理。
 
 ### 不做
 
 - 同一 client 的 segment 内按 block 分链路（切片需要多 protocol buffer，昇腾白名单不含 `ascend`/`ub`）；
 - 用 Mooncake layerwise 的 block_key 分链路（对象是整叠层，读侧 session 锁单副本）；
 - 运行时切换某个 client 的链路（协议在 `MountSegment` 时定）；
-- 按请求指定链路（store 读路径不走 `mp_submitTransfer`，`transport_hint` 只对 TENT 生效；且放置时已决定，无需运行期再指定）；
-- 由 kvcm 按 offset 指定链路（kvcm 只发 `(key, targets)`，切片是 store 内部行为：`ExecuteReplicaTransfer` 自己调 `split_into_slices`，不受调用方控制）；
+- 按请求指定链路（store 读路径不走 `mp_submitTransfer`，`transport_hint` 只对 TENT 生效；且放置时已决定）；
+- 由 kvcm 按 offset 指定链路：kvcm 的接口只有 `(key, targets)`，`AllocateFrom(segment_name)` 也不接收 protocol 或地址区间；一个 key 的 copy 落在一段连续地址上，`selectTransport` 对它只选一条 transport；
 - 跨介质打散（copy/move 只在 DRAM seg 之间，SSD/DFS 不参与）。
