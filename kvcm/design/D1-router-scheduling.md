@@ -128,11 +128,13 @@ flowchart TB
 
 ![kvcm 部署后的全链路](kvcm-arch.svg)
 
-图源：[kvcm-arch.excalidraw](kvcm-arch.excalidraw)（拖入 excalidraw.com 编辑；[在线快照](https://excalidraw.com/#json=cPeGPZYWCAnFHGbByq4up,EhiF60uCucmnmiz21HERxw)为旧版，以仓内源文件为准）。
+图源：[kvcm-arch.excalidraw](kvcm-arch.excalidraw)（拖入 excalidraw.com 编辑；[在线快照](https://excalidraw.com/#json=KWJ-xkPTutTrdYY6z3ieb,eq1M9qccXEOhWkqmu5AM-g)）。
 
 读图：
 
-- 图分三区：**中列**主流程竖链（控制面 + 数据面，①② → ③④⑤）；**右上**形态一（Router 进程内索引）；**主链左侧**形态二两框（Conductor / 池 publisher）。事件 / 索引两种部署形态二选一，kvcm 补发端点与格式相同。
+- 上半是**部署后的全链路**，下半是**能力全景**（请求调度 / KV 元数据 / 主动管理 / 集群管理四块）。
+- 上半分三区：**中列**主流程竖链（控制面 + 数据面，①② → ③④⑤）；**右上**形态一（Router 进程内索引）；**主链左侧**形态二两框（Conductor / 池 publisher）。事件 / 索引两种部署形态二选一，kvcm 补发端点与格式相同。
+- **控制面与集群管理分开**：kvcm 管理面负责 intent 构造与算力/存储扩缩决策；kvcm 控制面负责生命周期、多副本、冷热、碎片管理；集群管理单独一块，感知引擎状态、存储状态、NPU 利用率、网卡状态、HBM 健康。
 - 布局：实例 A（左下）/ B（右下）横排、⑤ RDMA 横边相连；事件上行 ⑥ 由 kvcm 右进形态一、左进 Conductor；master 与池 publisher 虚线相连（publisher 内嵌 master，F14）。
 - **两条单向通道（§4）**：intent 下行 ②（Router → kvcm），事件上行 ⑥（kvcm → 索引）。
 - **选路面逻辑分层（§1）**：Router 不订阅事件流——索引订阅事件建索引，Router 自算请求的 hash 链查索引（token_ids 或 hash 两种入参，不依赖原始 token 文本），拿命中分数选路（⑩）。
