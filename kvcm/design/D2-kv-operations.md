@@ -10,6 +10,7 @@
   - §3 demote / promote：停保活 → 满 lease TTL → admin 确认盘副本
   - 协议：`SubmitIntent` 仍是前缀 × 目标；执行走 `PromoteFlow(target=)`。move / pin / demote / remove 无独立 intent
   - §4 retain / release：副本挂在谁身上；无保留身份注册
+  - §5 打散：把同一前缀的 key 拆到多个落点，落点带链路属性，读侧多源并发
   - 未决（summary）：P3 源前缀增长；P9 copy 取消
 - **版本基线**：mooncake **v0.3.13.post1**（master / client 同版本）
 - 版本锚点
@@ -1241,3 +1242,91 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
     - 常规删除不用 force：被拒就等 lease 过期（测试床 11s）再删
 - **kvcm 的 remove 只做全局删，不支持 target**：`BatchRemove` 按 key 删全部副本；`BatchReplicaClear` 需要 key 的 client_id（kvcm 一般不是写入者）且 active lease 会 skip，不能作为 kvcm 的按 target 删除通道。target 级删除要等池侧新增按 seg 删除的 RPC，不在 remove 上开参数。
 - **收尾责任**：remove 后 kvcm 清自己台账 + 索引条目同步清（池副本删除事件通道缺失，D1 F10/F14；llm-d 幽灵条目同坑）
+
+## §5 打散：一个前缀拆到多个落点
+
+### 要解决的问题
+
+单前缀从单一落点加载，带宽受那一个 client 的出口限制；前缀越长加载越慢，TTFT 被拖住。把同一前缀的 key 拆到多个落点后，一次加载可以多源并发。
+
+打散与副本复制是两件事：打散是**不同 key 去不同地方**，副本复制是**同一 key 存多份**。打散不增加同一 key 的副本数。
+
+### 读侧已支持多源
+
+引擎加载走 `mooncake_backend.py::get` → `store.batch_get_into_multi_buffers(keys, addrs, sizes)`。
+
+`real_client.cpp::batch_get_into_multi_buffers_internal` 对每个 key 单独查元数据、单独选副本，把请求收进 `pending_transfers`，最后统一 `future.get()`（`client_service.cpp:1826`）。所以不同 key 可以来自不同机器，天然并发。
+
+每个 key 只读一个副本，选哪个由 `SelectBestReplica`（`real_client.cpp:7572` → `replica_selection.h`）决定：
+
+- 优先级：本地 MEMORY > 本地 NOF > 远程 MEMORY > 远程 NOF > LOCAL_DISK > DFS > DISK；
+- 多个远程 MEMORY 副本时，默认取 master 返回的第一个；开 `MC_STORE_REPLICA_SCORING=1` 后走 `PickBestRemoteMemory` 按评分选；
+- 内置评分只看 protocol（`BuiltinRemoteReplicaScore`：rdma=0、tcp=1、未知=2）；
+- 可通过 `SetRemoteReplicaScorer` 注入自定义 scorer，注释明确写了「NIC role、NUMA distance、live load 这些信号在 transfer engine 里，可以从这里喂进来」。
+
+**同一 key 的多副本不会同时被读**，但选哪个副本是可定制的——这是打散之后能按链路繁忙度做读侧倾斜的入口。
+
+### 写侧已支持 per-key 落点
+
+`Client::Copy(key, targets)` → `CreateCopyTask(key, targets)`，`targets` 是 seg 名列表。kvcm 的 `create_copy_task(key, targets)`（`backends/mooncake/client.py:192`）逐 key 提交，每个 key 各自给 targets。
+
+「key 0 去 segA、key 1 去 segB」在提交层已经支持，不需要改 Mooncake。move 同理（`create_move_task(key, source, target)`）。
+
+### 打散即选链路
+
+打散的落点不是「随便一个 seg」，而是**带 protocol 的落点**。链路由落点决定：`MultiTransport::selectTransport` 读 `target_segment_desc->protocol`，按 protocol 选 transport（`multi_transport.cpp:755`）。
+
+所以打散计划要做的事是：给定前缀的 N 个 key 和一组候选落点，其中每个落点带自己的 protocol 与当前繁忙度，决定哪些 key 去哪个落点——这同时也是决定哪些 key 走哪条链路。
+
+**一个 client 的多个 seg 共用一个名字。** 物理上 client 可以挂多个 seg：`setup`（`real_client.cpp:1118`）和 `mountSegment`（`:1706`）都按 `GetTransportRegistrationLimit` 的 `split_limit` 拆块，每块各调一次 `MountSegmentAndGetId`。但 `MountSegmentAndGetId` 里 `segment.name = local_hostname_` 是硬编码（`client_service.cpp:3870`），所以同 client 的所有块共用一个 name。
+
+master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269`），后挂的覆盖前面的；`ReindexSegmentNameAfterRemoval`（`:505`）的注释确认了这个设计——移除同名块后要从 `client_segments_` 里找另一个同名 seg 重新索引。
+
+后果：**按 name 寻址只能看到其中一个块**。`IsSegmentAllocatable(name)`、`GetClientIdBySegmentName(name)` 都走这张表。
+
+所以对打散而言：一个 client 只提供一个可寻址名字，也就只有一条链路配置。同一节点要多条链路，得靠多个 client（多个进程/实例），不能靠一个实例挂多个 seg。
+
+这是 `GetTransportRegistrationLimit` 的间接后果：`ub` 协议有 `max_seg_size` 上限，会触发拆块；拆出来的块共名，对寻址没有帮助。
+
+### 打散计划要带的输入
+
+| 输入 | 从哪来 | 用途 |
+|---|---|---|
+| 前缀展开的 key 列表 | `keys_for_tokens` | 待分配的对象 |
+| 候选落点及其 protocol | `InstanceDirectory` + 各实例启动配置 | 决定链路 |
+| 每落点剩余容量 | `query_segment`（copy 前已有准入检查） | 避免超卖 |
+| 每链路当前负载 | 读侧可从 scorer 注入；写侧 kvcm 看不到 | 见下 |
+
+最后一行是缺口，读写两侧不一样：
+
+- **读侧有钩子**：`SetRemoteReplicaScorer` 可以注入按链路负载打分的函数，Mooncake 明确留了这个入口；
+- **写侧没有**：kvcm 只通过池的 RPC 拿容量事实，看不到 NIC 计数器或 TE 的传输队列。写侧打散只能靠从传输耗时反推（copy/promote 的 `_record_operation`），或由运维/管理面注入链路权重。
+
+### 在已有落点里选，不能创造链路
+
+protocol 在 client 启动时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` 子对象 / 顶层），运行时不切换。所以：
+
+- 打散只能在**已挂载的落点**之间分配 key，链路集合是部署期给定的；
+- 想用上某条空闲链路，前提是那条链路上已经有 client 挂着；
+- kvcm 不能「把流量切到另一条链路」，只能「把 key 放到另一条链路的 client 上」。
+
+### kvcm 要改的两处
+
+**落点计划**。现在 `build_plan(keys, targets)`（`engines/vllm/keys.py:397`）按 `head_or_tp_rank` 分组，rank i 的 key → `targets[i]`，同一 rank 的所有 block 只能去同一个 seg。打散需要多一个维度（block 序号取模、按链路权重分配等），输出 `[(key, seg)]`。分配比例按各落点的链路能力给，不盲目均分。
+
+**实例段登记**。`InstanceDirectory`（`instances.py:42`）现在一个实例登记一组 seg（`register` 拒绝重复登记），`locate` 返回「该实例 rank 有序的 seg 列表」。打散需要 `locate` 能返回带 protocol 标签的候选落点集合。
+
+`--instance-segs` 的格式 `实例=seg0,seg1` 表达的是 rank 顺序，不表达分片和链路，需相应扩展。
+
+### 收益边界
+
+- 加载时间是各源传输时间的最大值，不是求和；前提是各源出口带宽接近、目标端能同时吃下多路；
+- 落点数超过目标端接收能力后不再加速；
+- 把 key 分到慢链路上会拖慢整体（瓶颈是最慢那条），所以按链路能力分配比均分重要；
+- 打散可能增加副本总数（原本只有一份时），占用池容量，需与配额和驱逐策略一起看。
+
+### 不做
+
+- 同一 key 并行多副本读取（选哪个副本是单选的，改它属于 Mooncake 侧）；
+- 运行时切换某个 client 的链路（协议启动时定）；
+- 跨介质打散（copy/move 只在 DRAM seg 之间，SSD/DFS 不参与）。
