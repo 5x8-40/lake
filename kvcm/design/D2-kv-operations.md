@@ -10,7 +10,7 @@
   - §3 demote / promote：停保活 → 满 lease TTL → admin 确认盘副本
   - 协议：`SubmitIntent` 仍是前缀 × 目标；执行走 `PromoteFlow(target=)`。move / pin / demote / remove 无独立 intent
   - §4 retain / release：副本挂在谁身上；无保留身份注册
-  - §5 打散与链路：打散是搬到多个 client（可同链路）；切片是发往同一 client 但走多条链路（需多协议 buffer，昇腾不支持）
+  - §5 打散与链路：打散是不同 block 搬到不同 client（跟 protocol 无关）；切片是同一 client 内不同 block 走不同链路（需多协议 buffer，昇腾不支持）
   - 未决（summary）：P3 源前缀增长；P9 copy 取消
 - **版本基线**：mooncake **v0.3.13.post1**（master / client 同版本）
 - 版本锚点
@@ -1341,15 +1341,9 @@ kvcm 看不到每链路当前负载：它只通过池的 RPC 拿容量事实，�
 
 目的 client 必须在池里挂过 segment，否则 `CreateCopyTask` 会因 `target_segment_not_mounted` 拒绝。已挂载集合由 `InstanceDirectory` 登记。
 
-**一个 client 只提供一个可寻址名字。** 物理上 client 能挂多个 seg：`setup`（`real_client.cpp:1078`）和 `mountSegment`（`:1698`）都按 `GetTransportRegistrationLimit` 的 `split_limit` 拆块，每块各调一次 `MountSegmentAndGetId`。但 `segment.name = local_hostname_` 是硬编码（`client_service.cpp:3870`），而 `local_hostname` 在构造时定为 `host:port`（`real_client.cpp:955`、`:986`），进程内不变。
-
-master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269`），后挂覆盖前面的，`ReindexSegmentNameAfterRemoval`（`:505`）会在移除时把索引改指另一个同名块。状态检查（`IsSegmentAllocatable`、`GetClientIdBySegmentName`）只看这一个 id；但分配不走这张表——`allocation_strategy.h::allocateSingle` 取出该 name 下的全部 allocator 再挑一块，所以同名多块的容量是加在一起的。
-
-补充：拆块只在 `split_limit` 有值时发生——`GetTransportRegistrationLimit` 只对 `ub`（`max_seg_size`）和 `efa`/`cxi`（`max_mr_size`）返回值，其余返回 `nullopt` 不拆。`ascend` 不走这个拆分，但 `ascend` + `ascend_agent_mode` 会另设 `split_limit`。
-
 #### kvcm 要改的两处
 
-**落点计划**。现在 `build_plan(keys, targets)`（`engines/vllm/keys.py:397`）按 `head_or_tp_rank` 分组，rank i 的 key → `targets[i]`，同一 rank 的所有 block 只能去同一个 seg。要按 key 打散需要多一个分组维度，输出 `[(key, seg)]`。
+**分配计划**。现在 `build_plan(keys, targets)`（`engines/vllm/keys.py:397`）按 `head_or_tp_rank` 分组，rank i 的 key → `targets[i]`，同一 rank 的所有 block 只能去同一个 seg。要按 key 打散需要多一个分组维度，输出 `[(key, seg)]`。
 
 **实例段登记**。`InstanceDirectory`（`instances.py:21`，`locate` 在 `:42`）现在一个实例登记一组 seg（`register` 拒绝重复登记）。打散需要能取到多个候选 client 各自的 seg。
 
@@ -1387,38 +1381,39 @@ if (proto != "cxl" && proto != "tcp" && proto != "rdma" &&
 
 这是昇腾侧的硬边界，不是设计取舍：要让同一目标同时用两条链路，得改 `encodeSegmentDesc` 的白名单和 `AscendDirectTransport` 的 per-buffer protocol 上报。
 
-#### 打散和切片的区别（再强调一次）
-
-| | 打散 | 切片 |
-|---|---|---|
-| 目标 | 多个 client，各一个 seg | **一个 client**，一个 seg |
-| 分流靠 | 选不同的 seg | seg 内不同 protocol 的 buffer |
-| 昇腾 | 能做 | 做不到 |
-
-打散不需要多协议，只需要多个 client 各配一个协议——这个昇腾支持。切片需要**同一个** client 支持多协议，这个昇腾不支持。
-
 #### 另一条路：双 TE 分离
 
 `ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` 子对象给 Store TE 和 P2P TE 配不同协议（`utils.cpp:130-139`），两类流量各走各的链路。这是两个独立 TE，各自单协议——不是一次传输内部分流，和切片不是一回事。
 
-#### 不要用 layerwise 来分链路
+#### 用 layerwise 的 layer key 分链路？
 
-`LayerPoolKey`（`layerwise/metadata.py:17`）虽然带 `layer_id`，但它只服务于非 `block_key` 的数据面——`_build_lookup_keys`（`layerwise/pool_worker.py:638`）调 `split_layers` 是给 GVA / MemCache 用的，`keys_for_tokens` 调 `expand_store_keys` 时不带 `include_layers`。
+layerwise 有两条数据面，能不能分链路取决于走哪条：
 
-而 Mooncake 的 `use_layerwise=true` 走 `block_key`：`mooncake_layerwise.py::make_block_key` 的注释是「One object per stage-local layer stack」——**一个对象是整叠层，一层只是这个对象里的一段 range**。读走 `batch_get_into_multi_buffer_ranges`，get session 建立时选定一个副本（`real_client.cpp:6398` → `SelectSessionReplica`），之后每层都读它；session 要求 `replicas.size() == 1`，否则 `INVALID_REPLICA`（`real_client.cpp:6470`）。
+| 后端 | `layerwise_data_plane` | 对象粒度 | 能否按层分链路 |
+|---|---|---|---|
+| Mooncake（`mooncake_backend.py:314`） | `block_key` | 一个对象是整叠层，层是对象内的 range | 不能 |
+| MemCache（`memcache_backend.py:184`） | `gva` | `split_layers` 生效，每层是独立 key | 理论可以 |
 
-所以「同一 block 的各层分到不同链路」在现有 `block_key` 布局上做不到，得先改对象布局。三分法见 [layerwise-taxonomy.md](../../docs/research/vllm-ascend/layerwise-taxonomy.md)。
+Mooncake 这条：`make_block_key` 的注释是「One object per stage-local layer stack」，读走 `batch_get_into_multi_buffer_ranges` 时 get session 建立时锁定单个副本（`real_client.cpp:6470` 的 `replicas.size() != 1` → `INVALID_REPLICA`），每层都读同一个。要按层分链路得先改对象布局。
 
-### 5.3 链路为什么不能在读路径上按请求选
+MemCache 这条：`LayerPoolKey`（`layerwise/metadata.py:17`）带 `layer_id`，每层确实是不同 key，`_build_lookup_keys`（`layerwise/pool_worker.py:638`）用 `split_layers` 生成。**但 kvcm 现在不生成这种 key**——`expand_store_keys` 的 `include_layers` 参数只有测试和 demo 传，生产路径不传。要做得先接上。
 
-- `TransferSubmitter::submitTransfer` 调 `engine_.submitTransfer(batch_id, requests)`（`transfer_task.cpp:1232`），走 `MultiTransport::submitTransfer` → `selectTransports` → `selectTransport`，只看目标 segment 声明的 protocol 和 buffer 覆盖关系；
-- `mp_submitTransfer` 能按调用方指定的 proto 选 transport（`multi_transport.cpp:323` → `mp_selectTransport`），但 **store 侧完全不用它**（`mooncake-store/src/` 里零引用）；
-- `TransferRequest::transport_hint`（`transport.h:73`）注释写明 **TENT only**，classic TE 忽略。
+三分法见 [layerwise-taxonomy.md](../../docs/research/vllm-ascend/layerwise-taxonomy.md)。
+
+### 5.3 运行期能不能改链路
+
+不能。三条路都堵死：
+
+- `TransferRequest::transport_hint`（`transport.h:73`）注释写明 **TENT only**，classic TE 忽略；
+- `mp_submitTransfer` 能按调用方指定的 proto 选（`multi_transport.cpp:323` → `mp_selectTransport`），但 **store 走的是 `submitTransfer`**，不是 `mp_` 那条（`mooncake-store/src/` 零引用）；
+- store 的 `submitTransfer` → `selectTransport` 只看**目标 segment 声明的 protocol**（`multi_transport.cpp:755`），这个字段在 `MountSegment` 时定。
+
+要换链路只能重启进程、换 `ASCEND_GLOBAL_RESOURCE_CONFIG`，或换目标 seg。
 
 ### 不做
 
 - 同一 client 的 segment 内按 block 分链路（切片需要多 protocol buffer，昇腾白名单不含 `ascend`/`ub`）；
-- 用 layerwise 的 `layer_id` 分链路（`block_key` 是整叠层一个对象，读侧 session 锁单副本）；
+- 用 Mooncake layerwise 的 block_key 分链路（对象是整叠层，读侧 session 锁单副本）；
 - 运行时切换某个 client 的链路（协议在 `MountSegment` 时定）；
 - 按请求指定链路（store 读路径不走 `mp_submitTransfer`，`transport_hint` 只对 TENT 生效）；
 - 跨介质打散（copy/move 只在 DRAM seg 之间，SSD/DFS 不参与）。
