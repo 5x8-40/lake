@@ -1247,17 +1247,45 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 
 ### 两个正交的场景
 
-1. **放置层打散**：一段 KV 的多个 key 分散到多个 DRAM 位置。控制点是落点（segment），对象是 key → seg 的映射。
-2. **传输层切片**：一次传输的数据切成多片，走不同链路，落到同一个目标位置。控制点是目标 segment 内各 buffer 注册的 protocol，对象是字节区间 → transport 的路由。
+1. **打散（放置）**：一段 KV 的多个 block 分散到多个 DRAM 位置。
+2. **切片（传输）**：一次传输的数据切成几段，走不同链路，落到同一个目标位置。
 
-两者正交：可以只打散不切片（每个 key 整块走一条链路），也可以只切片不打散（一段 KV 落一个 seg，内部按地址分多链路）。
+两者正交：可以只打散不切片，也可以只切片不打散。
 
-| | 打散（放置层） | 切片（传输层） |
+| | 打散（放置） | 切片（传输） |
 |---|---|---|
-| 控制点 | 哪个 key 去哪个 seg | seg 内 buffer 的 protocol 注册 |
-| 粒度 | key | 字节区间 |
-| 决定者 | kvcm 的落点计划 | 部署时的 segment 协议组合 |
-| 昇腾可用性 | **可以** | **不行**（见 §5.2） |
+| 谁在决定 | kvcm 选落点 | 部署时给 segment 配了哪些协议 |
+| 单位 | block（key） | 字节区间 |
+| 昇腾能做吗 | 能 | 不能（§5.2） |
+
+### 例子：前缀 ABCD
+
+假设 block size = 512 token，前缀 ABCD 展开成 4 个 key（`A`…`D` 各代表一个 block 的 hash）。
+
+**打散：A、C 放 client-1 的 DRAM，B、D 放 client-2 的 DRAM。**
+
+```mermaid
+flowchart LR
+    P["前缀 ABCD<br/>(4 个 block key)"]
+    P --> A1["A"]
+    P --> B1["B"]
+    P --> C1["C"]
+    P --> D1["D"]
+    A1 --> S1["client-1 的 DRAM seg<br/>A, C"]
+    C1 --> S1
+    B1 --> S2["client-2 的 DRAM seg<br/>B, D"]
+    D1 --> S2
+    S1 -.->|"读取时并发"| E["引擎 HBM"]
+    S2 -.->|"读取时并发"| E
+```
+
+引擎读这个前缀时，`batch_get_into_multi_buffers` 一次调用就把 A、C 从 client-1、B、D 从 client-2 同时拉——两路并行，不是串行拉完一处再拉另一处。
+
+**这就是打散的全部**：只改了「哪个 block 放哪」，没改传输本身。
+
+**切片是另一回事。** 假设把 A 这一个 block 的数据（假设 4 MB）切成前后两半，一半走链路 X、一半走链路 Y，两半都落到 client-2 的同一个位置。这要求 client-2 那个 segment 同时注册了 X 和 Y 两种协议，且两半的目标地址分别落在对应协议的 buffer 里。
+
+昇腾上这一步做不到——见 §5.2。
 
 ### 5.1 放置层打散
 
@@ -1284,10 +1312,10 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 
 #### 打散的收益边界
 
-- 加载时间是各源传输时间的最大值，不是求和；前提是各源出口带宽接近、目标端能同时吃下多路；
+- 加载时间取各源的最大值，不是求和；前提是各源带宽接近、目标端能吃下多路；
 - 落点数超过目标端接收能力后不再加速；
-- protocol 决定的是传输**类型**，不是**网卡**。两个落点都用 `ascend` 时它们可能各自有独立网卡；只有当落点实际共用一条物理链路时，链路才是瓶颈；
-- 打散可能增加副本总数（原本只有一份时），占用池容量，需与配额和驱逐策略一起看。
+- protocol 决定传输**类型**，不是**网卡**。两个落点都用 `ascend` 时可能各有独立网卡；只有实际共用一条物理链路时，链路才是瓶颈；
+- 打散可能增加副本总数（原本只有一份时），占池容量。
 
 #### 打散计划要带的输入
 
@@ -1296,20 +1324,18 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 | 前缀展开的 key 列表 | `keys_for_tokens` | 待分配的对象 |
 | 候选落点 | `InstanceDirectory` | 可选落点集合 |
 | 每落点剩余容量 | `query_segment`（copy 前已有准入检查） | 避免超卖 |
-| 每落点 protocol | 各实例启动配置 | 落点若分属不同链路，可作为分配依据 |
+| 每落点 protocol | 各实例启动配置 | 落点分属不同链路时作为分配依据 |
 | 每链路当前负载 | kvcm 看不到 | 只能从传输耗时反推或外部注入权重 |
 
-最后一行是缺口：kvcm 只通过池的 RPC 拿容量事实，看不到 NIC 计数器或 TE 的传输队列。可用的替代只有两个：从传输耗时反推（copy/promote 的 `_record_operation`），或由管理面注入链路权重。
-
-注意 `SetRemoteReplicaScorer`（`replica_selection.h:65`）**不是**控制链路的手段：它决定同一 key 有多个远程副本时读哪一个。打散后每个 key 只有一个副本，不经过这条路径。
+最后一行是缺口：kvcm 只通过池的 RPC 拿容量事实，看不到 NIC 计数器或 TE 的传输队列。替代只有两个：从传输耗时反推（copy/promote 的 `_record_operation`），或由管理面注入链路权重。
 
 #### 只能用已挂载的落点
 
-protocol 在 `MountSegment` 时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` 子对象 / 顶层），运行期不变。所以打散只能在**已挂载的落点**之间分配 key；想用上某条空闲链路，前提是那条链路上已经有 client 挂着。
+protocol 在 `MountSegment` 时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` 子对象 / 顶层），运行期不变。所以打散只能在**已挂载的落点**之间分配 key；想用某条空闲链路，前提是那条链路上已有 client 挂着。
 
-**一个 client 只提供一个可寻址名字。** 物理上 client 可以挂多个 seg：`setup`（`real_client.cpp:1078`）和 `mountSegment`（`:1698`）都按 `GetTransportRegistrationLimit` 的 `split_limit` 拆块，每块各调一次 `MountSegmentAndGetId`。但 `MountSegmentAndGetId` 里 `segment.name = local_hostname_` 是硬编码（`client_service.cpp:3870`），`local_hostname` 在构造时定为 `host:port`（`real_client.cpp:955`、`:986`），进程内不变。
+**一个 client 只提供一个可寻址名字。** 物理上 client 能挂多个 seg：`setup`（`real_client.cpp:1078`）和 `mountSegment`（`:1698`）都按 `GetTransportRegistrationLimit` 的 `split_limit` 拆块，每块各调一次 `MountSegmentAndGetId`。但 `segment.name = local_hostname_` 是硬编码（`client_service.cpp:3870`），而 `local_hostname` 在构造时定为 `host:port`（`real_client.cpp:955`、`:986`），进程内不变。
 
-master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269`），后挂覆盖前面的，`ReindexSegmentNameAfterRemoval`（`:505`）会在移除时把索引改指另一个同名块。**状态检查**（`IsSegmentAllocatable`、`GetClientIdBySegmentName`）只看这一个 id；但**分配**不走这张表——`allocation_strategy.h::allocateSingle` 取出该 name 下的全部 allocator 再挑一块，所以同名多块的容量是加在一起的。
+master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269`），后挂覆盖前面的，`ReindexSegmentNameAfterRemoval`（`:505`）会在移除时把索引改指另一个同名块。状态检查（`IsSegmentAllocatable`、`GetClientIdBySegmentName`）只看这一个 id；但分配不走这张表——`allocation_strategy.h::allocateSingle` 取出该 name 下的全部 allocator 再挑一块，所以同名多块的容量是加在一起的。
 
 结论：一个 client 一条 protocol 配置，多链路要多个 client。
 
@@ -1327,7 +1353,9 @@ master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269
 
 #### 机制
 
-`MultiTransport::selectTransport`（`multi_transport.cpp:735`）对每个 `TransferRequest` 按 `entry.target_offset` 找它落在目标 segment 的哪个 buffer 里，选该 buffer 注册的 protocol 对应的 transport。同一个 segment 可以有多个 protocol 的 buffer，一批请求里不同区间因此能走不同链路；多个 buffer 覆盖同一地址时按固定优先级取（`hylink` 5 > `hip`/`maca`/`musa`/`shm` 4 > `cxl` 3 > `rdma` 2 > `tcp` 1）。
+`MultiTransport::selectTransport`（`multi_transport.cpp:735`）对每个 `TransferRequest` 按其 `target_offset` 落在目标 segment 的哪个 buffer 里，选该 buffer 注册的 protocol 对应的 transport。同一个 segment 可以注册多个 protocol 的 buffer，一批请求里不同区间因此走不同链路；多个 buffer 覆盖同一地址时按固定优先级取（`hylink` 5 > `hip`/`maca`/`musa`/`shm` 4 > `cxl` 3 > `rdma` 2 > `tcp` 1）。
+
+**注意它是「选一条」而不是「切一刀」**：一个 `TransferRequest` 只被路由到一条 transport，跨 buffer 的 request 不会在内部被再切开。所以多链路的前提是调用方已经把数据按区间拆成多个 request。
 
 这条分支在 `#ifdef ENABLE_MULTI_PROTOCOL` 里，该选项默认 **OFF**（`mooncake-common/common.cmake:195`）。
 
