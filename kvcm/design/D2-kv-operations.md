@@ -1259,11 +1259,9 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 每个 key 只读一个副本，选哪个由 `SelectBestReplica`（`real_client.cpp:7572` → `replica_selection.h`）决定：
 
 - 优先级：本地 MEMORY > 本地 NOF > 远程 MEMORY > 远程 NOF > LOCAL_DISK > DFS > DISK；
-- 多个远程 MEMORY 副本时，默认取 master 返回的第一个；开 `MC_STORE_REPLICA_SCORING=1` 后走 `PickBestRemoteMemory` 按评分选；
-- 内置评分只看 protocol（`BuiltinRemoteReplicaScore`：rdma=0、tcp=1、未知=2），与负载无关；
-- `SetRemoteReplicaScorer`（`replica_selection.h:65`）允许注入自定义 scorer，头注释写明 NIC role / NUMA distance / live load 可以从 transfer engine 喂进来。它没导出到 Python，但可以照 `kvcm/native/empty_soft_pin.cpp` 的做法自己写扩展接上（详见「打散计划要带的输入」节）。
+- 多个远程 MEMORY 副本时，默认取 master 返回的第一个；开 `MC_STORE_REPLICA_SCORING=1` 后走 `PickBestRemoteMemory` 按评分选，内置评分只看 protocol（rdma=0、tcp=1、未知=2）。
 
-**同一 key 的多副本不会同时被读**，选哪个副本是单选的。现状按 protocol 优先；要按链路负载倾斜，需要 kvcm 侧接一个 scorer。
+**同一 key 的多副本不会同时被读**，选哪个副本是单选的。打散后每个 key 只有一个副本，这条路径不参与链路选择。
 
 ### 写侧已支持 per-key 落点
 
@@ -1275,7 +1273,15 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
 
 打散的落点不是「随便一个 seg」，而是**带 protocol 的落点**。链路由落点决定：`MultiTransport::selectTransport` 读 `target_segment_desc->protocol`，按 protocol 选 transport（`multi_transport.cpp:755`）。
 
-所以打散计划要做的事是：给定前缀的 N 个 key 和一组候选落点，其中每个落点带自己的 protocol 与当前繁忙度，决定哪些 key 去哪个落点——这同时也是决定哪些 key 走哪条链路。
+所以打散计划要做的事是：给定前缀的 N 个 key 和一组候选落点，其中每个落点带自己的 protocol，决定哪些 key 去哪个落点——这同时也是决定哪些 key 走哪条链路。
+
+**链路的唯一控制点就是 segment 的 protocol。** 读路径上没有任何按请求指定链路的入口：
+
+- `TransferSubmitter::submitTransfer` 调 `engine_.submitTransfer(batch_id, requests)`（`transfer_task.cpp:1232`），走 `MultiTransport::submitTransfer` → `selectTransport`，只看目标 segment 声明的 protocol；
+- `mp_submitTransfer` 能按调用方指定的 proto 选 transport（`multi_transport.cpp:323` → `mp_selectTransport`），但 **store 侧完全不用它**（`mooncake-store/src/` 里零引用）；
+- `TransferRequest::transport_hint` 字段存在（`transport.h:73`），注释写明 **TENT only**，classic TE 忽略。
+
+所以想控制某段 KV 走哪条链路，只能让它落在声明了该 protocol 的 segment 上。
 
 **一个 client 的多个 seg 共用一个名字。** 物理上 client 可以挂多个 seg：`setup`（`real_client.cpp:1118`）和 `mountSegment`（`:1706`）都按 `GetTransportRegistrationLimit` 的 `split_limit` 拆块，每块各调一次 `MountSegmentAndGetId`。但 `MountSegmentAndGetId` 里 `segment.name = local_hostname_` 是硬编码（`client_service.cpp:3870`），而 `local_hostname` 在构造时定为 `host:port`（`real_client.cpp:955`、`:986`），进程内不变。所以同 client 的所有块共用一个 name。
 
@@ -1292,17 +1298,13 @@ master 侧 `segment_id_by_name_` 是 `name → 单个 id`（`segment.cpp:268-269
 | 输入 | 从哪来 | 用途 |
 |---|---|---|
 | 前缀展开的 key 列表 | `keys_for_tokens` | 待分配的对象 |
-| 候选落点及其 protocol | `InstanceDirectory` + 各实例启动配置 | 决定链路 |
+| 候选落点及其 protocol | `InstanceDirectory` + 各实例启动配置 | **决定链路**（唯一控制点） |
 | 每落点剩余容量 | `query_segment`（copy 前已有准入检查） | 避免超卖 |
-| 每链路当前负载 | 读侧可接（照 pin 的做法）；写侧 kvcm 看不到 | 见下 |
+| 每链路当前负载 | kvcm 看不到 | 只能从传输耗时反推或外部注入权重 |
 
-最后一行是缺口，读写两侧性质不同：
+最后一行是缺口：kvcm 只通过池的 RPC 拿容量事实，看不到 NIC 计数器或 TE 的传输队列。可用的替代只有两个：从传输耗时反推（copy/promote 的 `_record_operation`），或由管理面注入链路权重。
 
-- **读侧能接，走 pin 那套**：`SetRemoteReplicaScorer`（`replica_selection.h:65`）允许注入按任意信号打分的函数，头注释明确写着 NIC role、NUMA distance、live load 可以从 transfer engine 喂进来。它没有导出到 Python、生产代码也没有调用点，但这不是障碍——`kvcm/native/empty_soft_pin.cpp` 就是先例：手写一个只镜像所需类型的头文件，单独编 pybind11 扩展，链官方 `store.so`。
-  - 共享可行：`detail::ScorerStorage()::scorer` 在 `store.so` 里是 `UNIQUE` 符号（`readelf` 显示 `STB_GNU_UNIQUE`），跨 so 是同一份实例，扩展里设的值 `store.so` 的 `SelectBestReplica` 读得到。
-  - 要自己接的两件事：`SetRemoteReplicaScorer` 是 inline，`store.so` 没导出可调用符号，扩展得自己 include 头生成；`Replica::Descriptor` 布局要与 `store.so` 一致（pin 的 `mooncake_pin_api.h` 已镜像 `MemDesc`/`BufferDesc`，可复用）。
-  - 限制：scorer 是进程级全局，设一次影响该进程所有读，不是 per-request；scorer 只拿到 `Replica::Descriptor`（endpoint、protocol），要按负载打分得在 Python 侧维护 endpoint → 负载映射；`store.so` 升级后镜像头要跟着改。
-- **写侧没有**：`create_copy_task` 只收 `(key, targets)`，`query_segment` 给容量不给带宽。写侧打散只能靠从传输耗时反推（copy/promote 的 `_record_operation`），或由管理面注入链路权重。
+注意 `SetRemoteReplicaScorer`（`replica_selection.h:65`）**不是**控制链路的手段：它决定同一 key 有多个远程副本时读哪一个，而打散后每个 key 只有一个副本，不经过这条路径。
 
 ### 在已有落点里选，不能创造链路
 
@@ -1312,15 +1314,13 @@ protocol 在 client 启动时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` �
 - 想用上某条空闲链路，前提是那条链路上已经有 client 挂着；
 - kvcm 不能「把流量切到另一条链路」，只能「把 key 放到另一条链路的 client 上」。
 
-### kvcm 要改的三处
+### kvcm 要改的两处
 
 **落点计划**。现在 `build_plan(keys, targets)`（`engines/vllm/keys.py:397`）按 `head_or_tp_rank` 分组，rank i 的 key → `targets[i]`，同一 rank 的所有 block 只能去同一个 seg。打散需要多一个维度（block 序号取模、按链路权重分配等），输出 `[(key, seg)]`。分配比例按各落点的链路能力给，不盲目均分。
 
 **实例段登记**。`InstanceDirectory`（`instances.py:42`）现在一个实例登记一组 seg（`register` 拒绝重复登记），`locate` 返回「该实例 rank 有序的 seg 列表」。打散需要 `locate` 能返回带 protocol 标签的候选落点集合。
 
 `--instance-segs` 的格式 `实例=seg0,seg1` 表达的是 rank 顺序，不表达分片和链路，需相应扩展。
-
-**读侧负载感知（可选）**。若要让读侧按链路繁忙度选副本，照 `kvcm/native/empty_soft_pin.cpp` 起一个扩展暴露 `set_replica_scorer`，把 endpoint → 负载的映射喂给 `SetRemoteReplicaScorer`。scorer 是进程级全局，只影响该进程；不改 Mooncake 侧代码。
 
 ### 收益边界
 
@@ -1332,5 +1332,6 @@ protocol 在 client 启动时定（`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` �
 ### 不做
 
 - 同一 key 并行多副本读取（选哪个副本是单选的，改它属于 Mooncake 侧）；
-- 运行时切换某个 client 的链路（协议启动时定）；
+- 运行时切换某个 client 的链路（协议在 `MountSegment` 时定）；
+- 按请求指定链路（store 读路径不走 `mp_submitTransfer`，`transport_hint` 只对 TENT 生效）；
 - 跨介质打散（copy/move 只在 DRAM seg 之间，SSD/DFS 不参与）。
