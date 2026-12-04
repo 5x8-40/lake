@@ -39,6 +39,13 @@ from kvcm.engines.deepinfer.mooncake_backend import (
     MooncakeUnsupportedFeatureError,
     PoolStats,
 )
+from kvcm.engines.deepinfer.serve_dual_pool_hook import (
+    DualPoolMooncakeProxy,
+    create_dual_pool_proxy_from_env,
+    install_dual_pool_hook,
+    is_swa_key,
+    uninstall_dual_pool_hook,
+)
 from kvcm.engines.deepinfer.staging import (
     LAYER_ALIGNMENT_BYTES,
     LOGICAL_TOKENS_PER_PAGE,
@@ -182,4 +189,10 @@ __all__ = [
     "compute_prefill_swa_checkpoint",
     "mask_prompt_metadata_for_replay",
     "mask_replay_slot_mapping",
+    # serve_dual_pool_hook.py
+    "DualPoolMooncakeProxy",
+    "create_dual_pool_proxy_from_env",
+    "install_dual_pool_hook",
+    "is_swa_key",
+    "uninstall_dual_pool_hook",
 ]
