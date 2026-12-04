@@ -642,18 +642,24 @@ class DualPoolMooncakeProxy:
             )
         hits = 0
         errs = 0
+        normalized: list[int] = []
         for rc in rcs:
-            if rc is True or rc == 1:
+            if rc is True or (isinstance(rc, int) and not isinstance(rc, bool) and rc == 1):
                 hits += 1
-            elif rc is not False and rc != 0:
+                normalized.append(1)
+            elif rc is False or (isinstance(rc, int) and not isinstance(rc, bool) and rc == 0):
+                normalized.append(0)
+            else:
+                # 负数错误码（如 -704）归零，避免上游 `[bool(h) for h in hits]` 误判为 True
                 errs += 1
+                normalized.append(0)
         with self._stats_lock:
             c = self._stats[pool_name]
             c["batch_exists_calls"] += 1
             c["exists_calls"] += len(keys)
             c["exists_hits"] += hits
             c["exists_errors"] += errs
-        return rcs
+        return normalized
 
     def batch_is_exist(
         self,
@@ -984,32 +990,88 @@ def create_dual_pool_proxy_from_env(
 # ---------------------------------------------------------------------------
 
 
+_DEEPINFER_WORKER_CLASS_LOCATIONS = (
+    ("deepinfer.worker.base", "WorkerBase"),
+    ("deepinfer.worker.worker", "Worker"),
+)
+
+
 def _is_target_hook_module(fullname: str) -> bool:
     return fullname == "prefix_cache_worker_hook" or fullname.endswith(".prefix_cache_worker_hook")
 
 
-def _patch_hook_module(module: Any) -> bool:
-    """将目标模块的 `_get_mooncake_client` 替换为双池代理工厂（幂等）。"""
-    if getattr(module, "_dual_pool_hook_patched", False):
+def _ensure_loaded_worker_classes_ext_kvstore_exists(ext_exists_fn: Any) -> int:
+    """对已在 sys.modules 中的 DeepInfer Worker 类补挂 `ext_kvstore_exists`（不主动 import）。"""
+    if not callable(ext_exists_fn):
+        return 0
+    attached = 0
+    for mod_name, cls_name in _DEEPINFER_WORKER_CLASS_LOCATIONS:
+        wmod = sys.modules.get(mod_name)
+        if wmod is None:
+            continue
+        cls = getattr(wmod, cls_name, None)
+        if isinstance(cls, type) and not hasattr(cls, "ext_kvstore_exists"):
+            setattr(cls, "ext_kvstore_exists", ext_exists_fn)
+            attached += 1
+            logger.info("attached missing ext_kvstore_exists on loaded %s.%s", mod_name, cls_name)
+    return attached
+
+
+def _patch_attach_worker_prefix_hooks(module: Any) -> bool:
+    """包装 `attach_worker_prefix_hooks(cls)` 补挂上游遗漏的 `ext_kvstore_exists`（幂等）。"""
+    ext_exists_fn = getattr(module, "ext_kvstore_exists", None)
+    if not callable(ext_exists_fn):
         return False
 
-    orig = getattr(module, "_get_mooncake_client", None)
-    if orig is not None:
-        module._orig_get_mooncake_client = orig
+    wrapped = False
+    orig_attach = getattr(module, "attach_worker_prefix_hooks", None)
+    if callable(orig_attach) and not getattr(orig_attach, "_dual_pool_ext_exists_wrapped", False):
+        module._orig_attach_worker_prefix_hooks = orig_attach
 
-    def _dual_pool_get_mooncake_client(worker: Any) -> Any:
-        if os.environ.get("KVSTORE_DUAL_POOL") == "1":
-            return create_dual_pool_proxy_from_env(worker)
-        if callable(orig):
-            return orig(worker)
-        raise RuntimeError(
-            "KVSTORE_DUAL_POOL != '1' and prefix_cache_worker_hook had no original _get_mooncake_client"
+        def _wrapped_attach_worker_prefix_hooks(cls: Any, *args: Any, **kwargs: Any) -> Any:
+            result = orig_attach(cls, *args, **kwargs)
+            exists_fn = getattr(module, "ext_kvstore_exists", None)
+            if callable(exists_fn) and not hasattr(cls, "ext_kvstore_exists"):
+                setattr(cls, "ext_kvstore_exists", exists_fn)
+            return result
+
+        _wrapped_attach_worker_prefix_hooks._dual_pool_ext_exists_wrapped = True  # type: ignore[attr-defined]
+        module.attach_worker_prefix_hooks = _wrapped_attach_worker_prefix_hooks
+        wrapped = True
+        logger.info(
+            "wrapped %s.attach_worker_prefix_hooks to attach ext_kvstore_exists",
+            module.__name__,
         )
 
-    module._get_mooncake_client = _dual_pool_get_mooncake_client
-    module._dual_pool_hook_patched = True
-    logger.info("patched %s._get_mooncake_client with dual-pool Mooncake proxy", module.__name__)
-    return True
+    attached = _ensure_loaded_worker_classes_ext_kvstore_exists(ext_exists_fn)
+    return wrapped or attached > 0
+
+
+def _patch_hook_module(module: Any) -> bool:
+    """将目标模块的 `_get_mooncake_client` 替换为双池代理工厂，并补齐 `ext_kvstore_exists` 挂载（幂等）。"""
+    changed = False
+    if not getattr(module, "_dual_pool_hook_patched", False):
+        orig = getattr(module, "_get_mooncake_client", None)
+        if orig is not None:
+            module._orig_get_mooncake_client = orig
+
+        def _dual_pool_get_mooncake_client(worker: Any) -> Any:
+            if os.environ.get("KVSTORE_DUAL_POOL") == "1":
+                return create_dual_pool_proxy_from_env(worker)
+            if callable(orig):
+                return orig(worker)
+            raise RuntimeError(
+                "KVSTORE_DUAL_POOL != '1' and prefix_cache_worker_hook had no original _get_mooncake_client"
+            )
+
+        module._get_mooncake_client = _dual_pool_get_mooncake_client
+        module._dual_pool_hook_patched = True
+        changed = True
+        logger.info("patched %s._get_mooncake_client with dual-pool Mooncake proxy", module.__name__)
+
+    if _patch_attach_worker_prefix_hooks(module):
+        changed = True
+    return changed
 
 
 class _PatchingLoader(importlib.abc.Loader):
@@ -1098,4 +1160,7 @@ def uninstall_dual_pool_hook() -> None:
                     if hasattr(mod, "_orig_get_mooncake_client"):
                         mod._get_mooncake_client = mod._orig_get_mooncake_client
                         delattr(mod, "_orig_get_mooncake_client")
+                    if hasattr(mod, "_orig_attach_worker_prefix_hooks"):
+                        mod.attach_worker_prefix_hooks = mod._orig_attach_worker_prefix_hooks
+                        delattr(mod, "_orig_attach_worker_prefix_hooks")
                     delattr(mod, "_dual_pool_hook_patched")

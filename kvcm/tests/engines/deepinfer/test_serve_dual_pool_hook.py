@@ -790,3 +790,132 @@ def test_preload_openssl_globally_uses_rtld_global_and_ignores_oserror(
     proxy = create_dual_pool_proxy_from_env(_DummyWorker(), store_factory=_RecordingStore)
     proxy.close()
     assert events == ["preload_openssl", "setup", "setup"]
+
+
+def test_install_dual_pool_hook_patches_attach_worker_prefix_hooks_and_loaded_workers(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """install_dual_pool_hook 包装 attach_worker_prefix_hooks 并补挂遗漏的 ext_kvstore_exists。"""
+    mod_file = tmp_path / "prefix_cache_worker_hook.py"
+    mod_file.write_text(
+        (
+            "attach_calls = 0\n"
+            "\n"
+            "def _get_mooncake_client(worker):\n"
+            "    return ('orig', worker)\n"
+            "\n"
+            "def ext_kvstore_exists(self, keys):\n"
+            "    return [True for _ in keys]\n"
+            "\n"
+            "def attach_worker_prefix_hooks(cls):\n"
+            "    global attach_calls\n"
+            "    attach_calls += 1\n"
+            "    setattr(cls, 'store_prefix_blocks', lambda self: 'ok')\n"
+            "    return cls\n"
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("KVSTORE_DUAL_POOL", "1")
+
+    # 场景 A：已加载的 deepinfer.worker.base.WorkerBase / deepinfer.worker.worker.Worker
+    # 先于 install_dual_pool_hook 存在且缺失 ext_kvstore_exists
+    fake_base_mod = types.ModuleType("deepinfer.worker.base")
+    fake_worker_mod = types.ModuleType("deepinfer.worker.worker")
+
+    class _PreloadedWorkerBase:
+        pass
+
+    class _PreloadedWorker:
+        pass
+
+    fake_base_mod.WorkerBase = _PreloadedWorkerBase  # type: ignore[attr-defined]
+    fake_worker_mod.Worker = _PreloadedWorker  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "deepinfer.worker.base", fake_base_mod)
+    monkeypatch.setitem(sys.modules, "deepinfer.worker.worker", fake_worker_mod)
+
+    sys.modules.pop("prefix_cache_worker_hook", None)
+    importlib.invalidate_caches()
+    install_dual_pool_hook()
+    try:
+        mod = importlib.import_module("prefix_cache_worker_hook")
+        # 1. 已加载的 WorkerBase / Worker 立即补挂 ext_kvstore_exists
+        assert getattr(_PreloadedWorkerBase, "ext_kvstore_exists", None) is mod.ext_kvstore_exists
+        assert getattr(_PreloadedWorker, "ext_kvstore_exists", None) is mod.ext_kvstore_exists
+
+        # 2. 调用被包装的 attach_worker_prefix_hooks(cls) 自动挂上 ext_kvstore_exists
+        class _FreshWorker:
+            pass
+
+        ret = mod.attach_worker_prefix_hooks(_FreshWorker)
+        assert ret is _FreshWorker
+        assert mod.attach_calls == 1
+        assert hasattr(_FreshWorker, "store_prefix_blocks")
+        assert getattr(_FreshWorker, "ext_kvstore_exists", None) is mod.ext_kvstore_exists
+        assert _FreshWorker().ext_kvstore_exists(["a.kv", "b.st"]) == [True, True]
+
+        # 3. 幂等：重复调用 install_dual_pool_hook 不会重复嵌套包装
+        wrapped_fn = mod.attach_worker_prefix_hooks
+        install_dual_pool_hook()
+        assert mod.attach_worker_prefix_hooks is wrapped_fn
+
+        class _AnotherWorker:
+            pass
+
+        mod.attach_worker_prefix_hooks(_AnotherWorker)
+        assert mod.attach_calls == 2
+        assert getattr(_AnotherWorker, "ext_kvstore_exists", None) is mod.ext_kvstore_exists
+
+        # 4. 若 cls 已有自定义 ext_kvstore_exists，不覆盖
+        def _custom_exists(self: Any, keys: list[str]) -> list[bool]:
+            return [False for _ in keys]
+
+        class _CustomWorker:
+            ext_kvstore_exists = _custom_exists
+
+        mod.attach_worker_prefix_hooks(_CustomWorker)
+        assert _CustomWorker.ext_kvstore_exists is _custom_exists
+    finally:
+        uninstall_dual_pool_hook()
+        mod_after = sys.modules.pop("prefix_cache_worker_hook", None)
+        if mod_after is not None:
+            assert not getattr(
+                mod_after.attach_worker_prefix_hooks,
+                "_dual_pool_ext_exists_wrapped",
+                False,
+            )
+
+
+def test_batch_is_exist_normalizes_negative_error_codes_and_tracks_errors() -> None:
+    """batch_is_exist 正常返回 1/0；底层负数错误码归零并计入 exists_errors，防 bool(-704)==True 误判。"""
+
+    class _ErrExistStore:
+        def __init__(self, responses: dict[str, int]) -> None:
+            self._responses = responses
+
+        def batch_is_exist(self, keys: list[str]) -> list[int]:
+            return [self._responses[k] for k in keys]
+
+        def close(self) -> None:
+            pass
+
+    blk = _ErrExistStore({"hit.kv": 1, "miss.kv": 0, "err1.kv": -704, "err2.kv": -1})
+    swa = _ErrExistStore({"hit.st": 1, "miss.st": 0, "err.st": -710})
+
+    with DualPoolMooncakeProxy(blk, swa) as proxy:
+        keys = ["hit.kv", "err1.kv", "hit.st", "miss.kv", "err.st", "err2.kv", "miss.st"]
+        res = proxy.batch_is_exist(keys)
+        assert res == [1, 0, 1, 0, 0, 0, 0]
+        # 确保每个元素均为 int，且 bool(h) 与真实命中严格一致
+        assert all(type(x) is int for x in res)
+        assert [bool(h) for h in res] == [True, False, True, False, False, False, False]
+
+        st = proxy.stats()
+        assert st["block"]["exists_calls"] == 4
+        assert st["block"]["exists_hits"] == 1
+        assert st["block"]["exists_errors"] == 2
+        assert st["swa"]["exists_calls"] == 3
+        assert st["swa"]["exists_hits"] == 1
+        assert st["swa"]["exists_errors"] == 1
