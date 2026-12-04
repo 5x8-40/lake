@@ -1,4 +1,4 @@
-"""DeepInfer 双池 Mooncake DRAM 存储后端。
+"""DeepInfer 双池 Mooncake 存储后端（主 KV 支持 DRAM / NoF SSD，SWA 为 DRAM）。
 
 实现 ``store.py`` 中定义的 ``StorageBackend`` 协议，仅复用
 ``kvcm.backends.mooncake.client.StoreClient`` 的轻量连接生命周期
@@ -7,7 +7,16 @@
 设计约束：
 - 延迟导入：模块顶层不导入 ``mooncake``、``torch``、``kvcm.backends.mooncake``
   或任何 native 扩展，无 Mooncake wheel 的 CPU CI 环境可安全导入与单测。
-- 纯客户端：Worker 端强制 ``global_segment_size=0``，不向任一池贡献本地 DRAM。
+- 可配 ``global_segment_size``：默认 ``0``（纯 client，不贡献本机 DRAM，避免
+  worker 退出带走共享副本）；允许按需配置任意 ``>= 0`` 字节数（仅拒绝 ``< 0``），
+  适用前提为本机内存富余、接受 worker 退出时本机副本失效且 block/SWA 两池
+  segment 保持独立隔离。
+- 按池存储介质与副本策略：
+  - 主 KV（block）池支持 ``storage_media="dram"``（默认 ``replica_num=1,
+    nof_replica_num=0``）与 ``storage_media="nof_ssd"``（默认 ``replica_num=0,
+    nof_replica_num=1``，配合 ``USE_NOF`` 编译与 ``MasterService::MountNoFSegment``
+    只落 NoF SSD 副本、不分配内存副本）。
+  - SWA 池保持 ``storage_media="dram"``。
 - 双池隔离：block 与 SWA 各自持有独立的 ``StoreClient``、执行线程池、在途并发闸
   和健康/降级状态，一侧故障或关闭不影响另一侧。
 - Buffer 安全：在调用方线程复制/校验后再与后台 native 线程交互；同步调用返回
@@ -34,8 +43,15 @@ from kvcm.engines.deepinfer.store import (
 
 logger = logging.getLogger(__name__)
 
-# Worker 端纯客户端硬约束：绝不向存储池挂载本地 DRAM segment。
+# Worker 端默认纯客户端配置（不向池挂载本地 DRAM segment）；可通过
+# MooncakeClientOptions.global_segment_size 显式覆盖为任意 >= 0 的值。
 WORKER_GLOBAL_SEGMENT_SIZE: int = 0
+
+STORAGE_MEDIA_DRAM: str = "dram"
+STORAGE_MEDIA_NOF_SSD: str = "nof_ssd"
+_ALLOWED_STORAGE_MEDIA: frozenset[str] = frozenset(
+    {STORAGE_MEDIA_DRAM, STORAGE_MEDIA_NOF_SSD}
+)
 
 _ALLOWED_PROTOCOLS: frozenset[str] = frozenset(
     {"tcp", "rdma", "ascend", "efa", "cxi", "cxl", "nvlink"}
@@ -135,6 +151,10 @@ class MooncakeDependencyError(MooncakeStorageError):
     """缺少 Mooncake 或相关原生依赖库（仅在连接时触发，不影响模块导入）。"""
 
 
+class MooncakeUnsupportedFeatureError(MooncakeStorageError):
+    """当前 Mooncake SDK/构建未启用所需特性（如缺少 USE_NOF / nof_replica_num）。"""
+
+
 class MooncakeConnectionError(MooncakeStorageError):
     """连接失败、未连接或 Master 不可用。"""
 
@@ -155,10 +175,11 @@ class MooncakeTransferError(MooncakeStorageError):
     """数据面传输失败、租约过期或元数据存在但读回为空。"""
 
 
-# 仅连接/超时/池满/传输类运行时故障允许在 degrade_on_error=True 时降级；
+# 仅连接/超时/池满/传输/SDK 特性缺失类运行时故障允许在 degrade_on_error=True 时降级；
 # 大小不符与参数/类型错误属于正确性契约违背，始终上抛。
 _DEGRADABLE_ERRORS = (
     MooncakeDependencyError,
+    MooncakeUnsupportedFeatureError,
     MooncakeConnectionError,
     MooncakeTimeoutError,
     MooncakePoolFullError,
@@ -220,7 +241,17 @@ def _has_explicit_port(endpoint: str) -> bool:
 class MooncakeClientOptions:
     """单池 Mooncake worker client 运行参数。
 
-    注意：不包含 ``global_segment_size``——worker 端恒为 0。
+    - ``global_segment_size`` 默认 ``0``（纯 client，避免 worker 退出带走共享副本）；
+      允许按需设为任意 ``>= 0``（本机内存富余、接受退出时本机副本失效且两池隔离时可用）。
+    - ``protocol``：目标数据面为 RDMA/DMA（``rdma`` / ``ascend``）；``tcp`` 仅作
+      单机冒烟或无 RDMA 时的退化基线。
+    - ``storage_media``：
+      - ``"dram"``（默认）：默认 ``replica_num=1, nof_replica_num=0``。
+      - ``"nof_ssd"``：主 KV 池 NoF SSD 模式，默认 ``replica_num=0, nof_replica_num=1``
+        （不分配内存副本，配合 ``USE_NOF`` 与 ``MasterService::MountNoFSegment``）。
+    - ``fallback_to_dram_if_nof_unsupported``：当配置了 ``nof_replica_num > 0`` 但所装
+      Mooncake SDK 的 ``ReplicateConfig`` 缺少 ``nof_replica_num`` 字段时，``False``（默认）
+      抛 ``MooncakeUnsupportedFeatureError``，``True`` 则记录告警并受控回退到 DRAM 单副本写。
     """
 
     pool_name: str = "default"
@@ -228,7 +259,12 @@ class MooncakeClientOptions:
     protocol: str = "tcp"
     device_name: str = ""
     ascend_device: int = 0
+    global_segment_size: int = WORKER_GLOBAL_SEGMENT_SIZE
     local_buffer_size: int = 64 * 1024 * 1024
+    storage_media: str = STORAGE_MEDIA_DRAM
+    replica_num: int | None = None
+    nof_replica_num: int | None = None
+    fallback_to_dram_if_nof_unsupported: bool = False
     operation_timeout_s: float = 10.0
     connect_timeout_s: float = 15.0
     close_drain_timeout_s: float = 5.0
@@ -242,12 +278,37 @@ class MooncakeClientOptions:
         _check_trimmed_str("local_hostname", self.local_hostname)
         _check_trimmed_str("protocol", self.protocol)
         _check_trimmed_str("device_name", self.device_name, allow_empty=True)
+        _check_trimmed_str("storage_media", self.storage_media)
         if self.protocol not in _ALLOWED_PROTOCOLS:
             raise ValueError(
                 f"protocol must be one of {sorted(_ALLOWED_PROTOCOLS)}, got {self.protocol!r}"
             )
+        if self.storage_media not in _ALLOWED_STORAGE_MEDIA:
+            raise ValueError(
+                f"storage_media must be one of {sorted(_ALLOWED_STORAGE_MEDIA)}, "
+                f"got {self.storage_media!r}"
+            )
         _check_non_negative_int("ascend_device", self.ascend_device)
+        _check_non_negative_int("global_segment_size", self.global_segment_size)
         _check_positive_int("local_buffer_size", self.local_buffer_size)
+        if self.replica_num is not None:
+            _check_non_negative_int("replica_num", self.replica_num)
+        if self.nof_replica_num is not None:
+            _check_non_negative_int("nof_replica_num", self.nof_replica_num)
+        if not isinstance(self.fallback_to_dram_if_nof_unsupported, bool):
+            raise ValueError("fallback_to_dram_if_nof_unsupported must be a bool")
+
+        eff_mem = self.effective_replica_num
+        eff_nof = self.effective_nof_replica_num
+        if eff_mem + eff_nof <= 0:
+            raise ValueError("at least one of replica_num or nof_replica_num must be > 0")
+        if self.storage_media == STORAGE_MEDIA_DRAM and eff_nof > 0:
+            raise ValueError(
+                "storage_media='dram' cannot set nof_replica_num > 0; use storage_media='nof_ssd'"
+            )
+        if self.storage_media == STORAGE_MEDIA_NOF_SSD and eff_nof <= 0:
+            raise ValueError("storage_media='nof_ssd' requires nof_replica_num > 0")
+
         _check_positive_float("operation_timeout_s", self.operation_timeout_s)
         _check_positive_float("connect_timeout_s", self.connect_timeout_s)
         _check_positive_float("close_drain_timeout_s", self.close_drain_timeout_s)
@@ -258,10 +319,26 @@ class MooncakeClientOptions:
         if not isinstance(self.ignore_existing, bool):
             raise ValueError("ignore_existing must be a bool")
 
+    @property
+    def effective_replica_num(self) -> int:
+        if self.replica_num is not None:
+            return self.replica_num
+        return 0 if self.storage_media == STORAGE_MEDIA_NOF_SSD else 1
+
+    @property
+    def effective_nof_replica_num(self) -> int:
+        if self.nof_replica_num is not None:
+            return self.nof_replica_num
+        return 1 if self.storage_media == STORAGE_MEDIA_NOF_SSD else 0
+
 
 @dataclass(frozen=True)
 class DualMooncakeConfig:
-    """block 与 SWA 双池的完整配置与隔离校验。"""
+    """block 与 SWA 双池的完整配置与隔离校验。
+
+    - block（主 KV）池支持 ``storage_media="dram"`` 或 ``"nof_ssd"``。
+    - SWA 池保持 ``storage_media="dram"``。
+    """
 
     pools: DeepInferConfig
     block_options: MooncakeClientOptions = MooncakeClientOptions(pool_name="block")
@@ -279,13 +356,18 @@ class DualMooncakeConfig:
         _check_trimmed_str("block_admin_url", self.block_admin_url, allow_empty=True)
         _check_trimmed_str("swa_admin_url", self.swa_admin_url, allow_empty=True)
 
+        if self.swa_options.storage_media != STORAGE_MEDIA_DRAM:
+            raise ValueError(
+                "SWA pool must use storage_media='dram' (NoF SSD is only for the primary block pool)"
+            )
+
         # 规范化后再次校验 Master 地址隔离（防止大小写或尾部斜杠绕过）
         if _normalize_host_port(self.pools.block.master_address) == _normalize_host_port(
             self.pools.swa.master_address
         ):
             raise ValueError("block and SWA must use different master addresses")
 
-        # 若使用集中式 metadata server（非 P2PHANDSHAKE），两池必须隔离实例或路径命名空间
+        # 若使用集中式 metadata server（非 P2PHANDSHAKE，如 etcd/Redis/HTTP），两池必须隔离实例或命名空间
         b_meta = _normalize_host_port(self.pools.block.metadata_server)
         s_meta = _normalize_host_port(self.pools.swa.metadata_server)
         if b_meta != "p2phandshake" and b_meta == s_meta:
@@ -325,11 +407,14 @@ class PoolStats:
 
     pool_name: str
     master_address: str
+    storage_media: str
+    global_segment_size: int
     connected: bool
     degraded: bool
     last_error: str | None
     puts: int
     put_errors: int
+    nof_fallback_puts: int
     gets: int
     get_hits: int
     get_misses: int
@@ -351,15 +436,73 @@ def _default_client_factory() -> Any:
     return StoreClient()
 
 
-def _try_make_single_replica_config() -> Any | None:
-    """若已加载 mooncake.store，则构造单副本 ReplicateConfig；否则返回 None。"""
+def _build_replicate_config(
+    *,
+    pool: str,
+    key: str,
+    replica_num: int,
+    nof_replica_num: int,
+    fallback_to_dram_if_nof_unsupported: bool,
+) -> tuple[Any | None, bool]:
+    """按池策略构造 ``mooncake.store.ReplicateConfig``。
+
+    返回 ``(config_or_none, fell_back_to_dram)``：
+    - DRAM 模式（``nof_replica_num == 0``）且离线无 ``mooncake.store`` 时返回 ``(None, False)``；
+    - NoF SSD 模式（``nof_replica_num > 0``）要求 ``ReplicateConfig`` 暴露 ``nof_replica_num``：
+      若当前 SDK 缺失该字段或无 ``ReplicateConfig``，默认抛 ``MooncakeUnsupportedFeatureError``；
+      开启 ``fallback_to_dram_if_nof_unsupported=True`` 时告警并受控回退为 DRAM 副本。
+    """
     try:
         from mooncake.store import ReplicateConfig
-    except ImportError:
-        return None
+    except ImportError as exc:
+        if nof_replica_num == 0:
+            return None, False
+        if fallback_to_dram_if_nof_unsupported:
+            logger.warning(
+                "[%s] mooncake.store.ReplicateConfig unavailable for NoF SSD put "
+                "(key=%r); falling back to default DRAM put",
+                pool,
+                key,
+            )
+            return None, True
+        raise MooncakeUnsupportedFeatureError(
+            f"[{pool}] storage_media='nof_ssd' requires mooncake.store.ReplicateConfig "
+            f"with nof_replica_num support (build Mooncake with -DUSE_NOF=ON): {exc}",
+            pool=pool,
+            operation="put",
+            key=key,
+        ) from exc
+
     cfg = ReplicateConfig()
-    cfg.replica_num = 1
-    return cfg
+    if nof_replica_num > 0:
+        if hasattr(cfg, "nof_replica_num"):
+            cfg.replica_num = replica_num
+            cfg.nof_replica_num = nof_replica_num
+            return cfg, False
+        if fallback_to_dram_if_nof_unsupported:
+            fallback_mem = max(1, replica_num)
+            logger.warning(
+                "[%s] Mooncake SDK ReplicateConfig lacks 'nof_replica_num' "
+                "(USE_NOF not enabled in wheel); falling back to DRAM replica_num=%d for key=%r",
+                pool,
+                fallback_mem,
+                key,
+            )
+            cfg.replica_num = fallback_mem
+            return cfg, True
+        raise MooncakeUnsupportedFeatureError(
+            f"[{pool}] installed Mooncake SDK ReplicateConfig does not support "
+            f"'nof_replica_num' (rebuild Mooncake with -DUSE_NOF=ON, or use "
+            f"storage_media='dram' / fallback_to_dram_if_nof_unsupported=True)",
+            pool=pool,
+            operation="put",
+            key=key,
+        )
+
+    cfg.replica_num = replica_num
+    if hasattr(cfg, "nof_replica_num"):
+        cfg.nof_replica_num = 0
+    return cfg, False
 
 
 def _validate_key(key: object) -> str:
@@ -528,7 +671,11 @@ def _native_put(
     *,
     pool: str,
     ignore_existing: bool,
-) -> None:
+    replica_num: int,
+    nof_replica_num: int,
+    fallback_to_dram_if_nof_unsupported: bool,
+) -> bool:
+    """执行底层 put，返回是否触发了 NoF->DRAM 受控回退。"""
     store = _resolve_store(client)
     put_fn = getattr(store, "put", None)
     if not callable(put_fn):
@@ -538,20 +685,46 @@ def _native_put(
             operation="put",
             key=key,
         )
-    cfg = _try_make_single_replica_config()
+    cfg, fell_back = _build_replicate_config(
+        pool=pool,
+        key=key,
+        replica_num=replica_num,
+        nof_replica_num=nof_replica_num,
+        fallback_to_dram_if_nof_unsupported=fallback_to_dram_if_nof_unsupported,
+    )
     if cfg is not None:
         try:
             rc = put_fn(key, payload, cfg)
-        except TypeError:
-            rc = put_fn(key, payload)
+        except TypeError as exc:
+            if nof_replica_num > 0 and not fell_back:
+                if fallback_to_dram_if_nof_unsupported:
+                    logger.warning(
+                        "[%s] store.put rejected ReplicateConfig (%s); "
+                        "falling back to 2-arg DRAM put for key=%r",
+                        pool,
+                        exc,
+                        key,
+                    )
+                    fell_back = True
+                    rc = put_fn(key, payload)
+                else:
+                    raise MooncakeUnsupportedFeatureError(
+                        f"[{pool}] underlying store.put() does not accept ReplicateConfig "
+                        f"required for nof_replica_num={nof_replica_num}: {exc}",
+                        pool=pool,
+                        operation="put",
+                        key=key,
+                    ) from exc
+            else:
+                rc = put_fn(key, payload)
     else:
         rc = put_fn(key, payload)
 
     if rc is None or rc == 0:
-        return
+        return fell_back
     if isinstance(rc, int) and not isinstance(rc, bool):
         if rc == MooncakeErrorCode.OBJECT_ALREADY_EXISTS and ignore_existing:
-            return
+            return fell_back
         raise _classify_error_code(rc, pool=pool, operation="put", key=key)
     raise MooncakeStorageError(
         f"[{pool}] put returned unexpected result {rc!r}",
@@ -801,7 +974,7 @@ def _native_delete(client: Any, key: str, *, force: bool, pool: str) -> bool:
 
 
 class MooncakeStorageBackend(StorageBackend):
-    """单池 Mooncake DRAM ``StorageBackend`` 实现（纯客户端，``global_segment_size=0``）。"""
+    """单池 Mooncake ``StorageBackend`` 实现（支持 DRAM / NoF SSD，默认 ``global_segment_size=0``）。"""
 
     def __init__(
         self,
@@ -830,6 +1003,7 @@ class MooncakeStorageBackend(StorageBackend):
         # 运行态计数
         self._puts = 0
         self._put_errors = 0
+        self._nof_fallback_puts = 0
         self._gets = 0
         self._get_hits = 0
         self._get_misses = 0
@@ -870,11 +1044,14 @@ class MooncakeStorageBackend(StorageBackend):
             return PoolStats(
                 pool_name=self._options.pool_name,
                 master_address=self._pool_config.master_address,
+                storage_media=self._options.storage_media,
+                global_segment_size=self._options.global_segment_size,
                 connected=self._client is not None and not self._closed,
                 degraded=self._degraded,
                 last_error=self._last_error,
                 puts=self._puts,
                 put_errors=self._put_errors,
+                nof_fallback_puts=self._nof_fallback_puts,
                 gets=self._gets,
                 get_hits=self._get_hits,
                 get_misses=self._get_misses,
@@ -901,7 +1078,7 @@ class MooncakeStorageBackend(StorageBackend):
     # ------------------------------------------------------------------
 
     def connect(self) -> None:
-        """以纯客户端身份连接本池 Master（强制 ``global_segment_size=0``）。"""
+        """连接本池 Master（默认 ``global_segment_size=0``，允许配置任意 ``>= 0``）。"""
         with self._state_lock:
             if self._client is not None and not self._closed:
                 return
@@ -919,7 +1096,7 @@ class MooncakeStorageBackend(StorageBackend):
             "local_hostname": self._options.local_hostname,
             "master_server_address": self._pool_config.master_address,
             "metadata_server": self._pool_config.metadata_server,
-            "global_segment_size": WORKER_GLOBAL_SEGMENT_SIZE,
+            "global_segment_size": self._options.global_segment_size,
             "local_buffer_size": self._options.local_buffer_size,
             "protocol": self._options.protocol,
             "device_name": self._options.device_name,
@@ -1056,17 +1233,25 @@ class MooncakeStorageBackend(StorageBackend):
 
         try:
             client = self._require_client("put", key=key)
-            self._submit_and_wait(
+            fell_back = self._submit_and_wait(
                 lambda: _native_put(
                     client,
                     key,
                     payload,
                     pool=self.pool_name,
                     ignore_existing=self._options.ignore_existing,
+                    replica_num=self._options.effective_replica_num,
+                    nof_replica_num=self._options.effective_nof_replica_num,
+                    fallback_to_dram_if_nof_unsupported=(
+                        self._options.fallback_to_dram_if_nof_unsupported
+                    ),
                 ),
                 operation="put",
                 key=key,
             )
+            if fell_back:
+                with self._state_lock:
+                    self._nof_fallback_puts += 1
             self._clear_degraded()
         except MooncakeStorageError as exc:
             self._handle_error("put", exc)

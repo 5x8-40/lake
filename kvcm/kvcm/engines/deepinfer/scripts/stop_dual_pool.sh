@@ -8,7 +8,7 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source=common.sh
+# shellcheck disable=SC1091
 source "$SCRIPT_DIR/common.sh"
 
 STOP_BLOCK_STORE=1
@@ -37,9 +37,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --run-dir)
       RUN_DIR="$2"
-      LOG_DIR="$RUN_DIR/logs"
       PID_DIR="$RUN_DIR/pids"
-      CONF_DIR="$RUN_DIR/conf"
       shift 2
       ;;
     --block-only)

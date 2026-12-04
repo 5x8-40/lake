@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""DeepInfer 双池 Mooncake 实测冒烟脚本（支持无 NPU Linux、昇腾 A2 与离线 --self-test）。
+"""DeepInfer 双池 Mooncake 实测冒烟脚本（支持 RDMA/Ascend/TCP 与离线 --self-test）。
+
+目标数据面为 RDMA/DMA（RoCE/IB：``--protocol rdma``；昇腾 A2/A5 HIXL：``--protocol ascend``）；
+``--protocol tcp`` 仅作无 RDMA 时的本地冒烟/退化基线。
 
 覆盖 4 个阶段：
 1. 双池并发读写（put / exists / get_into / delete）、大小不符报错与跨池隔离。
@@ -8,11 +11,15 @@
 4. 单池先关闭、另一池继续工作与全量排空收尾。
 
 用法示例：
-  # 离线自检（无需 mooncake wheel，验证脚本编排与双池后端逻辑）
+  # 离线自检（无需 mooncake wheel，验证双池逻辑、global_segment_size>=0 与 NoF SSD 选项）
   python3 smoke_dual_pool.py --self-test
 
-  # 无 NPU Linux 一键拉起双池（每池 1 GiB，TCP）并跑全量实测
+  # 无 NPU Linux 一键拉起纯 DRAM 双池（每池 1 GiB，TCP 退化基线）并跑全量实测
   python3 smoke_dual_pool.py --manage-cluster --preset smoke --protocol tcp
+
+  # 生产目标 RDMA + 主 KV NoF SSD 模式（连接已挂载 NoF SSD 的 block Master 与 DRAM SWA Master）
+  python3 smoke_dual_pool.py --protocol rdma --device-name mlx5_0 --host-ip 10.0.0.10 \
+      --block-media nof_ssd --block-master 10.0.0.10:50151 --swa-master 10.0.0.10:50251
 
   # 昇腾 A2（非环回 IP + NPU 绑定）连接已启动的双池
   python3 smoke_dual_pool.py --protocol ascend --host-ip 10.0.0.10 \
@@ -40,6 +47,8 @@ if str(_KVCM_ROOT) not in sys.path:
     sys.path.insert(0, str(_KVCM_ROOT))
 
 from kvcm.engines.deepinfer.mooncake_backend import (
+    STORAGE_MEDIA_DRAM,
+    STORAGE_MEDIA_NOF_SSD,
     DualMooncakeConfig,
     DualMooncakeStorage,
     MooncakeClientOptions,
@@ -59,7 +68,7 @@ from kvcm.engines.deepinfer.store import DeepInferConfig, MooncakePoolConfig
 
 
 class _InMemoryPoolServer:
-    """模拟单套独立 Master + DRAM Segment（支持容量上限、FIFO 淘汰与宕机开关）。"""
+    """模拟单套独立 Master + Segment（支持容量上限、FIFO 淘汰与宕机开关）。"""
 
     def __init__(self, name: str, capacity_bytes: int, *, evict_on_full: bool = True) -> None:
         self.name = name
@@ -134,8 +143,9 @@ class _SelfTestStoreClient:
 
     def connect(self, **kwargs: Any) -> None:
         self.last_connect_kwargs = dict(kwargs)
-        assert kwargs.get("global_segment_size") == 0, (
-            f"worker must connect with global_segment_size=0, got {kwargs.get('global_segment_size')}"
+        seg = kwargs.get("global_segment_size")
+        assert isinstance(seg, int) and not isinstance(seg, bool) and seg >= 0, (
+            f"global_segment_size must be >= 0, got {seg!r}"
         )
         if not self._server.alive:
             raise RuntimeError(
@@ -382,14 +392,31 @@ def run_self_test() -> int:
         swa=MooncakePoolConfig(master_address="127.0.0.1:50251", segment_bytes=2 * 1024 * 1024),
     )
 
+    # 额外校验：global_segment_size > 0 与 block storage_media="nof_ssd" 配置构造合法
+    nof_opt = MooncakeClientOptions(
+        pool_name="block",
+        local_hostname="127.0.0.1:18119",
+        storage_media=STORAGE_MEDIA_NOF_SSD,
+        global_segment_size=64 * 1024 * 1024,
+    )
+    assert nof_opt.effective_replica_num == 0
+    assert nof_opt.effective_nof_replica_num == 1
+    assert nof_opt.global_segment_size == 64 * 1024 * 1024
+
     dual_strict = DualMooncakeStorage(
         DualMooncakeConfig(
             pools=pools,
             block_options=MooncakeClientOptions(
-                pool_name="block", local_hostname="127.0.0.1:18111", degrade_on_error=False
+                pool_name="block",
+                local_hostname="127.0.0.1:18111",
+                degrade_on_error=False,
+                global_segment_size=0,
             ),
             swa_options=MooncakeClientOptions(
-                pool_name="swa", local_hostname="127.0.0.1:18211", degrade_on_error=False
+                pool_name="swa",
+                local_hostname="127.0.0.1:18211",
+                degrade_on_error=False,
+                global_segment_size=0,
             ),
             block_admin_url="http://127.0.0.1:9103",
             swa_admin_url="http://127.0.0.1:9203",
@@ -405,12 +432,14 @@ def run_self_test() -> int:
                 local_hostname="127.0.0.1:18112",
                 degrade_on_error=True,
                 reconnect_backoff_s=30.0,
+                global_segment_size=16 * 1024 * 1024,
             ),
             swa_options=MooncakeClientOptions(
                 pool_name="swa",
                 local_hostname="127.0.0.1:18212",
                 degrade_on_error=True,
                 reconnect_backoff_s=30.0,
+                global_segment_size=0,
             ),
         ),
         block_client_factory=lambda: _SelfTestStoreClient(block_srv),
@@ -446,7 +475,7 @@ def run_self_test() -> int:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="DeepInfer dual-pool Mooncake real smoke test (non-NPU Linux / Ascend A2)."
+        description="DeepInfer dual-pool Mooncake real smoke test (RDMA / Ascend / TCP fallback)."
     )
     p.add_argument(
         "--self-test",
@@ -458,15 +487,46 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Auto-start/stop local dual-pool Masters & Store Services via start_dual_pool.sh",
     )
-    p.add_argument("--preset", default="smoke", help="Cluster preset when --manage-cluster is set")
+    p.add_argument(
+        "--preset",
+        default="smoke",
+        help="Cluster preset when --manage-cluster is set (smoke | small-16g | small-64g | block-nof-ssd)",
+    )
     p.add_argument("--run-dir", default="/tmp/deepinfer-mooncake", help="Runtime dir for managed cluster")
-    p.add_argument("--protocol", default=os.environ.get("PROTOCOL", "tcp"), help="tcp | rdma | ascend")
+    p.add_argument(
+        "--protocol",
+        default=os.environ.get("PROTOCOL", "tcp"),
+        help="rdma | ascend | tcp (target data plane is rdma/ascend; tcp is smoke/fallback only)",
+    )
     p.add_argument("--device-name", default=os.environ.get("DEVICE_NAME", ""), help="RDMA device name")
     p.add_argument("--host-ip", default=os.environ.get("HOST_IP", ""), help="Local advertise IPv4")
     p.add_argument("--block-master", default="", help="Block pool Master host:port")
     p.add_argument("--swa-master", default="", help="SWA pool Master host:port")
     p.add_argument("--block-metadata", default="P2PHANDSHAKE", help="Block pool metadata server")
     p.add_argument("--swa-metadata", default="P2PHANDSHAKE", help="SWA pool metadata server")
+    p.add_argument(
+        "--block-media",
+        default="",
+        choices=("", STORAGE_MEDIA_DRAM, STORAGE_MEDIA_NOF_SSD),
+        help="Block pool storage media: dram | nof_ssd (default: auto from cluster.env or dram)",
+    )
+    p.add_argument(
+        "--block-nof-fallback-dram",
+        action="store_true",
+        help="Fallback block puts to DRAM replica when SDK ReplicateConfig lacks nof_replica_num",
+    )
+    p.add_argument(
+        "--block-worker-segment-bytes",
+        type=int,
+        default=0,
+        help="Worker global_segment_size for block pool (bytes >= 0, default: 0 pure client)",
+    )
+    p.add_argument(
+        "--swa-worker-segment-bytes",
+        type=int,
+        default=0,
+        help="Worker global_segment_size for SWA pool (bytes >= 0, default: 0 pure client)",
+    )
     p.add_argument("--block-worker-port", type=int, default=18111, help="Worker TE port for block client")
     p.add_argument("--swa-worker-port", type=int, default=18211, help="Worker TE port for SWA client")
     p.add_argument("--ascend-device", default="", help="Physical NPU id for worker (protocol=ascend)")
@@ -538,17 +598,28 @@ def main(argv: list[str] | None = None) -> int:
         else int(cluster_env.get("SWA_SEGMENT_BYTES", str(1024**3)))
     )
     block_segment_bytes = int(cluster_env.get("BLOCK_SEGMENT_BYTES", str(1024**3)))
+    block_media = args.block_media or cluster_env.get("BLOCK_SEGMENT_TYPE", STORAGE_MEDIA_DRAM)
+    block_metadata = (
+        cluster_env.get("BLOCK_METADATA_SERVER", args.block_metadata)
+        if managed and args.block_metadata == "P2PHANDSHAKE"
+        else args.block_metadata
+    )
+    swa_metadata = (
+        cluster_env.get("SWA_METADATA_SERVER", args.swa_metadata)
+        if managed and args.swa_metadata == "P2PHANDSHAKE"
+        else args.swa_metadata
+    )
 
     pools = DeepInferConfig(
         block=MooncakePoolConfig(
             master_address=block_master,
             segment_bytes=block_segment_bytes,
-            metadata_server=args.block_metadata,
+            metadata_server=block_metadata,
         ),
         swa=MooncakePoolConfig(
             master_address=swa_master,
             segment_bytes=swa_segment_bytes,
-            metadata_server=args.swa_metadata,
+            metadata_server=swa_metadata,
         ),
     )
 
@@ -561,6 +632,9 @@ def main(argv: list[str] | None = None) -> int:
                 protocol=args.protocol,
                 device_name=args.device_name,
                 ascend_device=0,
+                global_segment_size=args.block_worker_segment_bytes,
+                storage_media=block_media,
+                fallback_to_dram_if_nof_unsupported=args.block_nof_fallback_dram,
                 degrade_on_error=False,
                 operation_timeout_s=10.0,
             ),
@@ -570,6 +644,8 @@ def main(argv: list[str] | None = None) -> int:
                 protocol=args.protocol,
                 device_name=args.device_name,
                 ascend_device=0,
+                global_segment_size=args.swa_worker_segment_bytes,
+                storage_media=STORAGE_MEDIA_DRAM,
                 degrade_on_error=False,
                 operation_timeout_s=10.0,
             ),
@@ -584,6 +660,9 @@ def main(argv: list[str] | None = None) -> int:
                 protocol=args.protocol,
                 device_name=args.device_name,
                 ascend_device=0,
+                global_segment_size=args.block_worker_segment_bytes,
+                storage_media=block_media,
+                fallback_to_dram_if_nof_unsupported=args.block_nof_fallback_dram,
                 degrade_on_error=True,
                 operation_timeout_s=5.0,
                 reconnect_backoff_s=10.0,
@@ -594,6 +673,8 @@ def main(argv: list[str] | None = None) -> int:
                 protocol=args.protocol,
                 device_name=args.device_name,
                 ascend_device=0,
+                global_segment_size=args.swa_worker_segment_bytes,
+                storage_media=STORAGE_MEDIA_DRAM,
                 degrade_on_error=True,
                 operation_timeout_s=5.0,
                 reconnect_backoff_s=10.0,
