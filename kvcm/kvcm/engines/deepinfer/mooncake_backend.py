@@ -31,7 +31,7 @@ import re
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 from urllib.parse import urlparse
 
@@ -39,6 +39,9 @@ from kvcm.engines.deepinfer.store import (
     DeepInferConfig,
     MooncakePoolConfig,
     StorageBackend,
+    StorageError,
+    StorageQuotaError,
+    StorageUnavailableError,
 )
 
 logger = logging.getLogger(__name__)
@@ -128,7 +131,7 @@ _TRANSFER_ERROR_CODES: frozenset[int] = frozenset(
 )
 
 
-class MooncakeStorageError(RuntimeError):
+class MooncakeStorageError(StorageError):
     """DeepInfer Mooncake 存储后端统一异常基类。"""
 
     def __init__(
@@ -155,15 +158,15 @@ class MooncakeUnsupportedFeatureError(MooncakeStorageError):
     """当前 Mooncake SDK/构建未启用所需特性（如缺少 USE_NOF / nof_replica_num）。"""
 
 
-class MooncakeConnectionError(MooncakeStorageError):
+class MooncakeConnectionError(MooncakeStorageError, StorageUnavailableError):
     """连接失败、未连接或 Master 不可用。"""
 
 
-class MooncakeTimeoutError(MooncakeStorageError):
+class MooncakeTimeoutError(MooncakeStorageError, StorageUnavailableError):
     """连接或读写操作超时。"""
 
 
-class MooncakePoolFullError(MooncakeStorageError):
+class MooncakePoolFullError(MooncakeStorageError, StorageQuotaError):
     """目标存储池空间或配额已满（背压信号，不丢推理请求）。"""
 
 
@@ -987,7 +990,24 @@ class MooncakeStorageBackend(StorageBackend):
         if not isinstance(pool_config, MooncakePoolConfig):
             raise ValueError("pool_config must be a MooncakePoolConfig instance")
         self._pool_config = pool_config
-        self._options = options if options is not None else MooncakeClientOptions()
+        resolved_options = (
+            options
+            if options is not None
+            else MooncakeClientOptions(global_segment_size=pool_config.global_segment_size)
+        )
+        if pool_config.global_segment_size > 0:
+            if resolved_options.global_segment_size == 0:
+                resolved_options = replace(
+                    resolved_options,
+                    global_segment_size=pool_config.global_segment_size,
+                )
+            elif resolved_options.global_segment_size != pool_config.global_segment_size:
+                raise ValueError(
+                    f"conflicting global_segment_size between pool_config "
+                    f"({pool_config.global_segment_size}) and options "
+                    f"({resolved_options.global_segment_size})"
+                )
+        self._options = resolved_options
         self._client_factory = client_factory or _default_client_factory
         self._clock = clock or time.monotonic
 
