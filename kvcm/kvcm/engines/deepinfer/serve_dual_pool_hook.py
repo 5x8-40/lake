@@ -308,9 +308,9 @@ class DualPoolMooncakeProxy:
         if raw is None:
             rcs = [0] * len(keys)
         elif isinstance(raw, int) and not isinstance(raw, bool):
-            rcs = [raw] * len(keys)
+            rcs = [int(raw)] * len(keys)
         else:
-            rcs = list(raw)
+            rcs = [int(x) for x in raw]
             if len(rcs) != len(keys):
                 raise RuntimeError(
                     f"[{pool_name}] put_batch returned {len(rcs)} results for {len(keys)} keys"
@@ -319,7 +319,7 @@ class DualPoolMooncakeProxy:
         ok_bytes = 0
         err_cnt = 0
         for rc, payload in zip(rcs, payloads):
-            if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+            if rc != 0:
                 err_cnt += 1
             else:
                 ok_bytes += _payload_nbytes(payload)
@@ -337,14 +337,14 @@ class DualPoolMooncakeProxy:
         payloads: Sequence[Any],
         *args: Any,
         **kwargs: Any,
-    ) -> list[int]:
+    ) -> int:
         if len(keys) != len(payloads):
             raise ValueError(
                 f"put_batch length mismatch: len(keys)={len(keys)} != len(payloads)={len(payloads)}"
             )
         n = len(keys)
         if n == 0:
-            return []
+            return 0
 
         blk_idx: list[int] = []
         blk_keys: list[str] = []
@@ -389,7 +389,11 @@ class DualPoolMooncakeProxy:
             )
             for idx, rc in zip(swa_idx, swa_rcs):
                 out[idx] = rc
-        return out
+
+        for rc in out:
+            if rc != 0:
+                return int(rc)
+        return 0
 
     def _dispatch_batch_put_from_pool(
         self,

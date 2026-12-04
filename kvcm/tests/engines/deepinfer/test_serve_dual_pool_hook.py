@@ -188,13 +188,13 @@ def test_mixed_order_batch_apis_reassemble_in_original_order_and_run_concurrentl
     swa = _FakeMooncakeClient("swa", barrier=barrier)
 
     with DualPoolMooncakeProxy(blk, swa) as proxy:
-        # 1. put_batch（混合顺序 + 单项错误码）
+        # 1. put_batch（混合顺序 + 返回单个 int 状态码，首个非零错误按原序传播）
         blk.put_rc_overrides["k2.kv"] = -200
         swa.put_rc_overrides["s4.st"] = -500
         keys = ["k0.kv", "s1.st", "k2.kv", "s3.st", "s4.st", "k5.kv"]
         vals = [b"00", b"111", b"2222", b"33333", b"444444", b"5555555"]
-        rcs = proxy.put_batch(keys, vals)
-        assert rcs == [0, 0, -200, 0, -500, 0]
+        rc = proxy.put_batch(keys, vals)
+        assert type(rc) is int and rc == -200
         assert set(blk.data.keys()) == {"k0.kv", "k5.kv"}
         assert set(swa.data.keys()) == {"s1.st", "s3.st"}
 
@@ -223,7 +223,8 @@ def test_mixed_order_batch_apis_reassemble_in_original_order_and_run_concurrentl
         assert get_rcs == [-704, 256, 8192, -704, 4096, 128]
 
         # 5. 空列表与单池批量边界
-        assert proxy.put_batch([], []) == []
+        empty_rc = proxy.put_batch([], [])
+        assert type(empty_rc) is int and empty_rc == 0
         assert proxy.batch_put_from([], [], []) == []
         assert proxy.batch_get_into([], [], []) == []
         assert proxy.batch_is_exist([]) == []
@@ -234,21 +235,93 @@ def test_mixed_order_batch_apis_reassemble_in_original_order_and_run_concurrentl
         assert proxy.batch_is_exist(["s0.st", "absent.st"]) == [1, 0]
 
 
+def test_put_batch_returns_single_int_for_scalar_and_sequence_backends() -> None:
+    """put_batch 兼容底层返回 int / list[int] / tuple[int, ...]，始终返回单个 int 状态码。"""
+
+    class _ScalarPutBatchStore:
+        def __init__(self, rc: int = 0) -> None:
+            self.rc = rc
+            self.data: dict[str, bytes] = {}
+
+        def put_batch(self, keys: list[str], payloads: list[bytes]) -> int:
+            if self.rc == 0:
+                for k, p in zip(keys, payloads):
+                    self.data[k] = bytes(p)
+            return self.rc
+
+    class _TuplePutBatchStore:
+        def __init__(self, overrides: dict[str, int] | None = None) -> None:
+            self.overrides = dict(overrides or {})
+            self.data: dict[str, bytes] = {}
+
+        def put_batch(self, keys: list[str], payloads: list[bytes]) -> tuple[int, ...]:
+            out: list[int] = []
+            for k, p in zip(keys, payloads):
+                rc = self.overrides.get(k, 0)
+                if rc == 0:
+                    self.data[k] = bytes(p)
+                out.append(rc)
+            return tuple(out)
+
+    # 1. 双侧均返回标量 int（对齐 Mooncake C++ MooncakeDistributedStore.put_batch() -> int）
+    blk_scalar = _ScalarPutBatchStore(rc=0)
+    swa_scalar = _ScalarPutBatchStore(rc=0)
+    with DualPoolMooncakeProxy(blk_scalar, swa_scalar) as proxy:
+        # 单池 .kv
+        rc_kv = proxy.put_batch(["a.kv", "b.kv"], [b"11", b"22"])
+        assert type(rc_kv) is int and int(rc_kv) == 0
+        # 单池 .st
+        rc_st = proxy.put_batch(["c.st"], [b"333"])
+        assert type(rc_st) is int and int(rc_st) == 0
+        # 混合 .kv + .st 全成功
+        rc_mix = proxy.put_batch(["d.kv", "e.st", "f.kv"], [b"4", b"55", b"666"])
+        assert type(rc_mix) is int and int(rc_mix) == 0
+        assert set(blk_scalar.data.keys()) == {"a.kv", "b.kv", "d.kv", "f.kv"}
+        assert set(swa_scalar.data.keys()) == {"c.st", "e.st"}
+
+        # SWA 失败、Block 成功 → 返回 SWA 的错误码
+        swa_scalar.rc = -500
+        rc_swa_fail = proxy.put_batch(["g.kv", "h.st"], [b"7", b"8"])
+        assert type(rc_swa_fail) is int and int(rc_swa_fail) == -500
+
+        # 双侧均失败 → 按输入原序返回首个非零错误码（h.st 在前返回 -500，g.kv 在前返回 -200）
+        blk_scalar.rc = -200
+        assert proxy.put_batch(["h.st", "g.kv"], [b"8", b"7"]) == -500
+        assert proxy.put_batch(["g.kv", "h.st"], [b"7", b"8"]) == -200
+
+    # 2. 混合底层返回形态：一侧标量 int，另一侧 tuple[int, ...] / list[int]
+    blk_mixed = _ScalarPutBatchStore(rc=0)
+    swa_tuple = _TuplePutBatchStore(overrides={"bad.st": -705})
+    with DualPoolMooncakeProxy(blk_mixed, swa_tuple) as proxy:
+        rc_ok = proxy.put_batch(["p0.kv", "ok.st"], [b"aa", b"bb"])
+        assert type(rc_ok) is int and int(rc_ok) == 0
+
+        rc_err = proxy.put_batch(["p1.kv", "ok2.st", "bad.st"], [b"a", b"b", b"c"])
+        assert type(rc_err) is int and int(rc_err) == -705
+
+
 def test_put_batch_falls_back_to_put_when_store_has_no_put_batch() -> None:
     class _PutOnlyStore:
-        def __init__(self) -> None:
+        def __init__(self, fail_key: str | None = None) -> None:
             self.items: dict[str, bytes] = {}
+            self.fail_key = fail_key
 
         def put(self, key: str, payload: bytes) -> int:
+            if key == self.fail_key:
+                return -200
             self.items[key] = bytes(payload)
             return 0
 
     b_store = _PutOnlyStore()
-    s_store = _PutOnlyStore()
+    s_store = _PutOnlyStore(fail_key="fail.st")
     with DualPoolMooncakeProxy(b_store, s_store) as proxy:
-        assert proxy.put_batch(["a.kv", "b.st", "c.kv"], [b"1", b"22", b"333"]) == [0, 0, 0]
+        rc_ok = proxy.put_batch(["a.kv", "b.st", "c.kv"], [b"1", b"22", b"333"])
+        assert type(rc_ok) is int and rc_ok == 0
         assert b_store.items == {"a.kv": b"1", "c.kv": b"333"}
         assert s_store.items == {"b.st": b"22"}
+
+        rc_fail = proxy.put_batch(["d.kv", "fail.st"], [b"4", b"5"])
+        assert type(rc_fail) is int and rc_fail == -200
 
 
 def test_per_pool_stats_and_buffer_registration() -> None:
