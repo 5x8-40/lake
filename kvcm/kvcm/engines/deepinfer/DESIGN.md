@@ -54,7 +54,7 @@ DeepInfer 决定存取时机、对象集合与如何重算；存储层只处理�
 
 `StorageBackend` 的最小边界是单对象 `put` / `get_into` / `exists`。初版只接收连续的 host bytes buffer；`get_into` 成功表示目标 buffer 已完整填满，只有确认不存在才返回 `False`，miss/失败后的 buffer 不可消费；超时、传输失败或大小不符则抛错。同步调用返回（包括抛错）后，backend 不得再访问调用方的 buffer；仍在途的 native I/O 必须先 drain，或从一开始就使用 backend 自持的 buffer。`exists` 只是瞬时观测，可能续租，不保证随后读得到。`MooncakeDramStore` 是显式报 `NotImplementedError` 的占位，不连接服务、不返回假 miss。SSD、3FS 仅在这里保留替换 backend 的扩展点；首版不实现它们的 I/O 或 durability，也不预设 Mooncake offload 就是 DeepInfer 的 3FS 路径。
 
-代码在 `kvcm/engines/deepinfer/`，Python 模块名是 `deepinfer_a`。当前没有安装或 `kvcm` 注册逻辑。存储抽象不依赖 `kvcm`、Mooncake Python 绑定或 NPU SDK。Mooncake 的连接用现有 `kvcm/backends/mooncake/`。
+代码在 `kvcm/engines/deepinfer/store.py`。当前没有安装或 `kvcm` 注册逻辑。存储抽象不依赖 `kvcm`、Mooncake Python 绑定或 NPU SDK。Mooncake 的连接用现有 `kvcm/backends/mooncake/`。
 
 [`KvOps`](../../ops/base.py) 仅作接口参考，不接 bridge、不注册 backend，不依赖 kvcm daemon、Ledger 或 vLLM key。其 `exists(Prefix)` 只接收模型名和 token，不能替 DeepInfer 推断 `layout-id`、实际 shard 或 SWA checkpoint；其 `copy/query_task` 的 DRAM 副本 `READY` 也不等于 DeepInfer 的 NPU HBM 已就绪。如后续确有编排需求，再单独定义两者的映射。
 
@@ -67,7 +67,7 @@ DeepInfer 决定存取时机、对象集合与如何重算；存储层只处理�
 
 ## 5. Key、淘汰与容量
 
-- **Key 契约**：`deepinfer-a/<schema>/<scope>/<model-revision>/<layout-id>/<kind>/<shard>/<logical-id>` 是逻辑结构，线上编码由引擎侧统一生成。首版允许同一共享 scope 内不同用户/会话共享相同前缀；user/session ID 不参与 key，但 scope 不能替代部署的访问隔离。用稳定编码/hash，不使用 Python 随机化 `hash()`，也不把原始 prompt 放入 key。`layout-id` 隔离不兼容布局，覆盖原生页/窗口布局版本、dtype/量化、padding、层分组与并行切分；`shard` 描述实际数据分片，不假定每 rank 必然独有一份。block 的 `logical-id` 绑定页位置和该位置完整前缀身份（如 chained prefix hash）；SWA checkpoint 还绑定绝对锚点、窗口和有效范围，不能仅按最后 W 个 token 寻址。模型修订、adapter 或额外影响 KV 的输入也必须隔离，不能仅按模型展示名复用。
+- **Key 契约**：`deepinfer/<schema>/<scope>/<model-revision>/<layout-id>/<kind>/<shard>/<logical-id>` 是逻辑结构，线上编码由引擎侧统一生成。首版允许同一共享 scope 内不同用户/会话共享相同前缀；user/session ID 不参与 key，但 scope 不能替代部署的访问隔离。用稳定编码/hash，不使用 Python 随机化 `hash()`，也不把原始 prompt 放入 key。`layout-id` 隔离不兼容布局，覆盖原生页/窗口布局版本、dtype/量化、padding、层分组与并行切分；`shard` 描述实际数据分片，不假定每 rank 必然独有一份。block 的 `logical-id` 绑定页位置和该位置完整前缀身份（如 chained prefix hash）；SWA checkpoint 还绑定绝对锚点、窗口和有效范围，不能仅按最后 W 个 token 寻址。模型修订、adapter 或额外影响 KV 的输入也必须隔离，不能仅按模型展示名复用。
 - **完整性**：两池没有跨池 commit；单对象写成功不等于 checkpoint 可恢复。按同一前缀与恢复锚点校验对象，预期 shard/长度/layout 不完整时，不拼接不匹配的 SWA 和 block。单靠 `exists`、group ID 或一次 batch 不能发布原子快照；对象可能在探测和读取之间被淘汰。完整 SWA 状态不可用不取消已校验的 block 命中；是否重放按 §1.2 的引擎规则判定。
 - **淘汰**：两个 master 分别配置 `eviction_high_watermark_ratio`、`eviction_ratio`、`default_kv_lease_ttl`，以目标版本文档及实测为准。读/exists 可能续租；监控不做周期性批量 exists 来摸容量，优先使用 metrics 或已验证的无副作用管理 API。初期不依赖 pin、跨池联动淘汰或长期保活；一侧淘汰可能使另一侧对象暂时无法配对，但共享 block 不应随某条 SWA 状态一起强删。满池时返回缓存写失败或背压信号，不在这里丢推理请求。
 - **容量初估**：功能与淘汰冒烟每池 **1 GiB**；小规模实测暂按 block 池 **16–64 GiB**、SWA 池 **2–4 GiB**，都是单副本池 DRAM 的起始预算，不是最终硬件额度。分池计算 `物理 DRAM 预算 ≥ ∑(驻留对象数 × 实测对象字节数 × 副本数) + allocator 碎片和水位余量`。block 按去重后的工作集和真实 rank/layer 字节统计；SWA 按 checkpoint 数和实测窗口状态字节统计，重叠窗口可能重复存储。包含 padding、附加状态，不能直接用全模型理论值除以 TP；Master/client 元数据、`local_buffer_size`、pinned staging 和引擎内存另算。用实际 trace 观察完整命中、仅 block 命中/重放、双 miss，结合每池命中率、碎片、逐段耗时、TTFT/ITL 调整两池比例；不把 lake 主线的 [SLO](../../../../docs/features/slo.md) 当成本适配已达标。
