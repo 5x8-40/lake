@@ -1,21 +1,41 @@
 # deepinfer-a KV cache 存储后端设计
 
-状态：提案；本 PR 仅交付接口、配置和占位实现，不接入运行时。
+状态：首版方案已确认；本 PR 仅交付接口、配置和占位实现，不接入运行时，尚未做 A5 真机验证。
 
 ## 1. 目标与架构
 
-面向昇腾 A5。deepinfer 原有存储路径基于 SSD，其 3FS 相关实现不公开，不能假定可复用其 connector、key 或磁盘格式。首阶段用 DRAM：block KV（非 SWA 层的分块 KV）与 SWA KV（sliding window attention 层的窗口状态）分别由两套独立的 Mooncake Store 管理。这里是 deepinfer 的专用部署，不改变 lake 主线的分层或 KV 类型约定。
+面向昇腾 A5（Ascend 950），基于官方 [`deepseek-ai/DeepInfer`](https://github.com/deepseek-ai/DeepInfer/tree/68f0edbe7f273b2465303b014a5b763b0d3643df)（调研基线 `68f0edb`），首版沿用官方 DeepSeek V4.1-Flash 目标模型与并行配置，不采用内部 fork。官方生产 KV 存储相关代码未完整公开，不能假定可复用 SSD/3FS connector、key 或磁盘格式。首版只用 DRAM：block KV（非 SWA 的分页 KV）与 SWA KV（sliding window attention 的窗口状态）分别由两套独立的 Mooncake Store 管理。暂不接入 kvcm bridge、本地 SSD 或 3FS；PD 分离由另一条适配线负责，本方案不处理。这里是 DeepInfer 专用部署，不改变 lake 主线的分层或 KV 类型约定。
 
 ```text
-deepinfer KV manager / connector   ←→   可选的 kvcm 控制面 bridge
-  ├─ 解析 block / SWA、布局、shard 和 checkpoint
-  ├─ 调度 NPU HBM ↔ host buffer 数据拷贝
+官方 DeepInfer（写侧复用保存 hook，读侧薄适配）
+  ├─ 按引擎契约选择 block / SWA checkpoint，并决定恢复或重算
+  ├─ 调度 NPU HBM ↔ host staging buffer 数据拷贝
   └─ 按 KV 类型选择 StorageBackend
-       ├─ block → Mooncake Store A：master A + block DRAM segments
-       └─ SWA   → Mooncake Store B：master B + SWA DRAM segments
+       ├─ block → Master A + Store Service A 挂载的 block DRAM
+       └─ SWA   → Master B + Store Service B 挂载的 SWA DRAM
 ```
 
-deepinfer 决定何时存取、需要哪些对象以及何时可恢复推理；适配层只处理不透明字节。每个 master 管本池的元数据、分配和淘汰，不转发 payload；数据在 worker client 与持有 DRAM segment 的 client 之间经 Transfer Engine 搬运。可验证的部署起点是让独立 store service 挂载 DRAM，worker 以不挂载 segment 的 client 身份访问（`global_segment_size=0`）；这样 worker 退出不会带走该 service 所持有的副本。进程可同机或分机，最终拓扑待定。DRAM 不是持久化或故障恢复点。
+DeepInfer 决定存取时机、对象集合与如何重算；存储层只处理不透明字节。每个 Master 管本池的元数据、分配和淘汰，不转发 payload；数据在 worker client 与持有 DRAM segment 的 Store Service 之间经 Transfer Engine 搬运。worker 只持有两个纯 client（`global_segment_size=0`），不向任一池贡献本机内存；worker 退出不带走 Store Service 持有的副本。DRAM 不是持久化或故障恢复点。
+
+### 1.1 运行与构建基线
+
+1. 在 A5 上用公开镜像 [`quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`](https://quay.io/repository/ascend/vllm-ascend?tab=tags) 做驱动和 Mooncake 对照冒烟；其 [A5 Dockerfile](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/Dockerfile.a5) 与已核对的 arm64 镜像元数据显示 CANN 9.3.0、Python 3.12 和 Mooncake NPU `0.3.14.post1`。这是对照环境，不是 DeepInfer 官方镜像。
+2. 依据官方 [Build from Source](https://github.com/deepseek-ai/DeepInfer/blob/68f0edbe7f273b2465303b014a5b763b0d3643df/README.md#build-from-source)，在 aarch64 Linux、GCC ≥ 13、CANN 9.3 的干净 Python 3.12 venv 中运行 `DEEPINFER_ACCELERATOR=ascend ./build.sh`。该脚本会安装官方依赖、编译 vendor 算子与 SHMEM，再编译 DeepInfer；保持官方依赖版本，先验证无外部缓存的推理基线。
+3. 若 vLLM 镜像中的依赖与 DeepInfer 冲突，改用纯 CANN 9.3 基础镜像自建，再显式安装 [`mooncake-transfer-engine-npu==0.3.14.post1`](https://pypi.org/project/mooncake-transfer-engine-npu/0.3.14.post1/#files)。可从上述 A5 Dockerfile 采用的公开 SWR 构建 `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-950-ubuntu22.04-py3.12` 起步；Ascend 官方的 [`quay.io/ascend/cann:9.3.0-beta.1-950-ubuntu22.04-py3.12-devel`](https://quay.io/repository/ascend/cann?tab=tags) 是另一个可取的基础镜像，但它是 beta，不能视为相同构建。镜像存在不代表宿主驱动、CANN/HIXL 动态库和 NPU wheel 的 ABI 已验证。
+
+### 1.2 DeepInfer hook、布局与恢复契约
+
+- **写侧复用 hook**：沿用官方 `LLMEngine::pe_prepare_save_kvcache` / `pe_do_save_kvcache` 和 `do_save_kvcache` 的保存边界；公开 hook 是扩展点，不含内部 KV Store 实现。只从已完成的 device buffer 取数据。block 按引擎分配的原生页存储：每页对应 **128 个逻辑 token**，按实际 layer/shard 的原生字节存，不做统一格式转换。
+- **SWA checkpoint**：沿用官方 `StateBlock` 可存区域与 ring 语义。对最后一个 prefill chunk，在完整序列长度 `L` 留出最后一个 token 后按 `C = ((L - 1) // 128) * 128` 对齐；`C < 128` 不保存，中间 chunk 不保存。请求结束时使用引擎最新已完成的 decode state 副本及其对齐锚点，不把当前 ring 尾指针当 checkpoint。保存/加载需沿用官方的有效区域和 ring 重排；128 是对齐/重放单位，不是写入对象的固定字节形状。
+- **读侧薄适配**：在引擎冻结本轮调度与构建计算输入前，按官方命中上限选择最长连续、且所有必需 shard 均已就绪的 block 前缀，再找引擎允许的 SWA checkpoint。适配层只提供数据和命中结果，调度器保留长度、slot、状态和重放决策；不在 Store 中实现第二套调度或前缀索引。
+
+| 读取结果 | 恢复方式 |
+|---|---|
+| block 前缀与匹配的 SWA checkpoint 都就绪 | 恢复二者，按官方规则处理未命中后缀。 |
+| block 命中，SWA miss（含被淘汰） | 采用官方 encoder **bounded replay**：将计算起点回退到命中前缀末尾 128 token 的起点，按官方截断窗口重放该段并接着处理未命中后缀；仅重建重放段的 SWA，不重算或覆盖已命中的 block KV。 |
+| 只有 SWA 命中，或没有可用的 block 前缀 | 不单独复用 SWA，按无外部缓存路径正常重算。 |
+
+例如，若按官方上限选出的有效 block 前缀长度为 512，SWA miss 时重放 `[384, 512)`，再处理从 512 开始的未命中后缀；`[0, 512)` 已命中的 block 不被覆盖。bounded replay 截断窗口，是官方近似路径；不能预先承诺与无缓存基线逐位一致。
 
 ## 2. 双 Store 配置与隔离
 
@@ -24,59 +44,62 @@ deepinfer 决定何时存取、需要哪些对象以及何时可恢复推理；�
 | Store 控制面 | 独立 master RPC 地址、管理/metrics 端口 | 另一套 master RPC 地址、管理/metrics 端口 |
 | Transfer Engine 发现 | 初测可用 `P2PHANDSHAKE`；若使用集中 metadata service，使用本池独立实例或已验证的隔离命名空间 | 同规则；同机部署不得复用冲突的 transport endpoint/监听端口 |
 | 数据面 | 一组只向 A 注册的 DRAM segments；独立容量、lease、淘汰策略和传输配额 | 一组只向 B 注册的 DRAM segments；分别配置、计量和告警 |
-| 副本与落盘 | DRAM 副本；关闭 master offload 和 client SSD offload，不配置 SSD/DFS 副本 | 同左；不借用 A 的空间，配置副本数不等于已验证的副本数 |
+| 副本与落盘 | 单 DRAM 副本、不启用 Master HA；关闭 master/client 磁盘 offload，不配置 SSD/DFS | 同左；不借用 A 的空间 |
 
-骨架中的 `DeepInferConfig` 显式配置 `block` 和 `swa`。每个 `MooncakePoolConfig` 有 `master_address`（初期为可路由的直连 `host:port`）、`metadata_server` 和 `segment_bytes`（单个持有 DRAM 的 client 初始挂载量，不是 worker staging buffer 或集群总容量）。启动实现还需核验两个地址确实指向不同 master（骨架只拒绝相同字符串）以及 segment 确实挂到预期池。若启用 HA，同一发现服务上的两池要使用不同 `cluster_id`；进程级 `MC_STORE_CLUSTER_ID` 不能假定能为同进程双 client 各设一值。端口、设备 context、native 全局状态先做双 client 并行验证；若目标 build 无法安全共存，再比较每池独立 client 进程的 IPC 成本。
+骨架中的 `DeepInferConfig` 显式配置 `block` 和 `swa`。每个 `MooncakePoolConfig` 有 `master_address`（直连 `host:port`）、`metadata_server`（默认 `P2PHANDSHAKE`；这是发现机制，不是数据传输协议）和 `segment_bytes`（单个 Store Service 挂载的 DRAM 字节数，默认 1 GiB，不是 worker 的 staging buffer 或集群总容量）。启动实现需核验地址确实指向两个不同 Master（骨架只比较字符串），并核验 segment 挂到了预期池。
 
-独立 master/segments 隔离容量和淘汰，不自动隔离主机故障、NUMA、内存带宽、staging buffer 或 NIC。初测分别限制两路 buffer 和在途请求，观察单池压测是否抬高另一路尾延迟；再决定是否要独立主机或 NIC。
+单机 PoC 每池先挂一个 Store Service 节点，数据面走 host TCP；后续每池可以独立加存储节点和 DRAM segment，worker 的 key 和存储 API 不变。这不等于故障无感：单副本下，服务或节点故障会让相关缓存变冷，Master 不可用时绕过该池，回到引擎能安全执行的重算路径。独立 Master/segments 隔离容量和淘汰，不自动隔离主机故障、NUMA、内存带宽、staging buffer 或 NIC；两路分别限制 buffer 和在途请求。
 
-## 3. 存储抽象与 kvcm 对接
+## 3. 存储抽象与 kvcm 边界
 
-`StorageBackend` 的最小边界是单对象 `put` / `get_into` / `exists`。初版只接收连续的 host bytes buffer；`get_into` 成功表示目标 buffer 已完整填满，只有确认不存在才返回 `False`，失败后的 buffer 不可消费；超时、传输失败或大小不符则抛错。`exists` 只是瞬时观测，可能续租，不保证随后读得到。`MooncakeDramStore` 是显式报 `NotImplementedError` 的占位，不连接服务、不返回假 miss。未来 SSD 或 3FS 实现可以沿用对象 I/O 语义，再按验证过的能力扩展 batch、异步提交、durability 或 range I/O，不预设 Mooncake offload 就是 deepinfer 的 3FS 路径。
+`StorageBackend` 的最小边界是单对象 `put` / `get_into` / `exists`。初版只接收连续的 host bytes buffer；`get_into` 成功表示目标 buffer 已完整填满，只有确认不存在才返回 `False`，miss/失败后的 buffer 不可消费；超时、传输失败或大小不符则抛错。同步调用返回（包括抛错）后，backend 不得再访问调用方的 buffer；仍在途的 native I/O 必须先 drain，或从一开始就使用 backend 自持的 buffer。`exists` 只是瞬时观测，可能续租，不保证随后读得到。`MooncakeDramStore` 是显式报 `NotImplementedError` 的占位，不连接服务、不返回假 miss。SSD、3FS 仅在这里保留替换 backend 的扩展点；首版不实现它们的 I/O 或 durability，也不预设 Mooncake offload 就是 DeepInfer 的 3FS 路径。
 
 `deepinfer-a/` 是仓库目录名，Python 模块名是 `deepinfer_a`。当前没有安装或 `kvcm` 注册逻辑；可将 `deepinfer-a/` 放进 `PYTHONPATH` 做离线验证。存储抽象不依赖 `kvcm`、Mooncake Python 绑定或 NPU SDK。
 
-| [`KvOps`](../../ops/base.py) 边界 | 后续 bridge 的对接条件 |
-|---|---|
-| `exists(Prefix)` | 由 deepinfer 提供可解析的模型版本、布局及 checkpoint 上下文，再把 `Prefix` 展开为所需的 block/SWA 对象和 shard。`Prefix(model_id, token_ids)` 本身不带这些信息；不足时拒绝调用，不猜 key。所有必需对象都存在才为真；连接错误、短回或非法返回码映射为 `QueryError`，不是 miss。 |
-| `copy` / `query_task` / `abandon` | 只有有明确的目标实例 DRAM segment、任务 API 和目标副本核验时才接：聚合两个池的任务号并保留池归属，全部所需副本落到正确 rank 的目标 segment 才是 `READY`。此处不是 NPU HBM 已可消费；`abandon` 是放弃跟踪，不是取消传输。 |
-| `capability` / 其他操作 | 按部署版本和实际接线声明能力，不把上游支持等同于 adapter 可用。在最小合同 `capability/copy/query_task/abandon/exists` 完成前不在 kvcm 注册；不承诺 `move`、keepalive、`pin`、`remove`、`promote/demote` 或 `retain`。 |
-
-bridge 若需要同步 native RPC，使用有界 executor；调用方超时不等于 native 调用已经停止。第一阶段由 deepinfer 直连 StorageBackend，不依赖 kvcm daemon、Ledger 或 vLLM key。
+[`KvOps`](../../ops/base.py) 仅作接口参考，不接 bridge、不注册 backend，不依赖 kvcm daemon、Ledger 或 vLLM key。其 `exists(Prefix)` 只接收模型名和 token，不能替 DeepInfer 推断 `layout-id`、实际 shard 或 SWA checkpoint；其 `copy/query_task` 的 DRAM 副本 `READY` 也不等于 DeepInfer 的 NPU HBM 已就绪。如后续确有编排需求，再单独定义两者的映射。
 
 ## 4. A5 NPU HBM ↔ DRAM
 
 - **写回**：deepinfer 确认对应 KV 已生成，以计算 stream 的 event/fence 为依赖，从 HBM gather 必需的 pages/shards 到 pinned host staging buffer（D2H）。D2H 完成后，使用经目标 build 验证的 Store bytes API，或注册 host buffer 后使用 `put_from` / `batch_put_from`，经 Transfer Engine 写入对应 DRAM segment。对每个对象确认提交结果；Store 成功仅表示单对象可读。
-- **读取**：按同一 checkpoint 计算两个池各自需要的对象；Store 把对象传至对应 staging buffer（注册后可用 `get_into` / `batch_get_into`）。核对对象长度、布局与 shard 完整性后 H2D/scatter 到 deepinfer 为本轮分配的 HBM slots。只有所有必需 shard 和 H2D completion event 都就绪，才发布 block table/窗口状态给计算 stream。部分命中或读失败不发布不完整状态；按 deepinfer 支持的方式重算所需上下文，全量重算是正确性基线。
+- **读取**：Store 把所需对象传至对应 staging buffer（注册后可用 `get_into` / `batch_get_into`）。核对长度、布局、checkpoint 与 shard 完整性后，H2D/scatter 到 DeepInfer 为本轮分配的 HBM slots。只有选定恢复路径依赖的 shard 与 H2D completion event 齐备后才发布对应的 block table/窗口状态。SWA miss 时不发布残缺窗口，按 §1.2 重放；超时、短读、布局不符等错误单独计数，不改写为 `StorageBackend` miss。引擎只使用已验证的数据；不能建立安全的恢复状态时回到无外部缓存路径。
 - **生命周期**：staging 按 NUMA 放置，先做有界、可复用的 buffer pool；区分 NPU 可 DMA 的 pinned host buffer 与 Transfer Engine 可注册的 buffer，A5 上分别验证。计算、D2H/H2D 和 native I/O 全部完成或确认已 drain 后才能回收相应 buffer、注销内存或销毁 client；超时只结束等待、不释放仍在途的内存。停机先停提交，再 drain，再注销/关闭。
-- **后续直传候选**：Ascend Direct Transport 文档支持 H2D/D2H，但不证明指定 A5、CANN/HIXL、Mooncake wheel 与 allocator 的组合支持从 Store 直接读写现有 HBM arena。验证 ACL context、基址对齐、注册与注销、端点和跨机数据校验后，再基于 P99、带宽和资源竞争决定是否去掉应用层 staging。本阶段不开启文档标注为 A3-only 的 fabric memory 模式，也不承诺零拷贝。
+- **后续直传候选**：只在分段数据表明 staging 拷贝显著拖高 TTFT P99 时，评估 A5 Store ↔ NPU HBM 直传。Ascend Direct Transport 文档支持 H2D/D2H，但不证明指定 A5、CANN/HIXL、Mooncake wheel 和 allocator 的组合能直读写现有 HBM arena。需另验 ACL context、内存注册/注销、对齐、端点和跨机数据一致性。首版不用直传，不启用 A3 专用 FabricMem，也不承诺零拷贝。
 
 ## 5. Key、淘汰与容量
 
-- **Key 候选**：`deepinfer-a/<schema>/<scope>/<model-revision>/<layout-id>/<kind>/<shard>/<logical-id>`。由 deepinfer 侧提供稳定、无歧义的编码或 hash；不用 Python 进程随机化 hash，也不直接包含原始 prompt。`layout-id` 覆盖 dtype/量化、block 大小、层分组与并行切分；`shard` 描述实际数据分片而非简单假定每 rank 独有一份。block 的 `logical-id` 绑定 block 位置和完整前缀身份（例如 chained prefix hash），SWA 的 `logical-id` 绑定同一恢复点的前缀身份、绝对位置与窗口语义（每层窗口、必要 page 范围和有效长度）；不能仅用最后 W 个 token 作 key。对带 adapter、非文本输入或特定 position 编码的模型，应由引擎定义影响 KV 复用的额外身份字段。未确认 deepinfer 格式前不固化 hash 算法、block 大小或 SWA snapshot 粒度。
-- **完整性**：两池没有跨池 commit。设恢复点所需对象集合由引擎确定；任何必需对象丢失、长度/版本不符或不同恢复点的状态不可拼接，则该恢复点不可用。首选评估 immutable key 和消费时全量校验，不把 `exists`、group ID 或一次批量 API 当成原子发布。若需 manifest 或 epoch，须另定生成、校验、回收以及并发覆盖语义；即使有 manifest，读取时仍可能遭遇淘汰。
+- **Key 契约**：`deepinfer-a/<schema>/<scope>/<model-revision>/<layout-id>/<kind>/<shard>/<logical-id>` 是逻辑结构，线上编码由引擎侧统一生成。首版允许同一共享 scope 内不同用户/会话共享相同前缀；user/session ID 不参与 key，但 scope 不能替代部署的访问隔离。用稳定编码/hash，不使用 Python 随机化 `hash()`，也不把原始 prompt 放入 key。`layout-id` 隔离不兼容布局，覆盖原生页/窗口布局版本、dtype/量化、padding、层分组与并行切分；`shard` 描述实际数据分片，不假定每 rank 必然独有一份。block 的 `logical-id` 绑定页位置和该位置完整前缀身份（如 chained prefix hash）；SWA checkpoint 还绑定绝对锚点、窗口和有效范围，不能仅按最后 W 个 token 寻址。模型修订、adapter 或额外影响 KV 的输入也必须隔离，不能仅按模型展示名复用。
+- **完整性**：两池没有跨池 commit；单对象写成功不等于 checkpoint 可恢复。按同一前缀与恢复锚点校验对象，预期 shard/长度/layout 不完整时，不拼接不匹配的 SWA 和 block。单靠 `exists`、group ID 或一次 batch 不能发布原子快照；对象可能在探测和读取之间被淘汰。完整 SWA 状态不可用不取消已校验的 block 命中；是否重放按 §1.2 的引擎规则判定。
 - **淘汰**：两个 master 分别配置 `eviction_high_watermark_ratio`、`eviction_ratio`、`default_kv_lease_ttl`，以目标版本文档及实测为准。读/exists 可能续租；监控不做周期性批量 exists 来摸容量，优先使用 metrics 或已验证的无副作用管理 API。初期不依赖 pin、跨池联动淘汰或长期保活；一侧淘汰可能使另一侧对象暂时无法配对，但共享 block 不应随某条 SWA 状态一起强删。满池时返回缓存写失败或背压信号，不在这里丢推理请求。
-- **容量**：分池计算 `物理 DRAM 预算 ≥ ∑(同时驻留对象数 × 实际对象字节数 × 目标副本数) + allocator 碎片和水位余量`。block 按工作集去重后的 block 数和真实 rank/layer 字节统计；SWA 按可保留的 checkpoint 数和每个 checkpoint 的实际窗口页字节数统计，独立 snapshot 可能重复存储重叠窗口。字节数包含 padding 与附加状态，不能直接用全模型理论值除以 TP。另算每 host 的 master/client 元数据、`local_buffer_size`、pinned staging 与应用内存，避免把它们算进可用 segment。先用真实 trace 求不同容量下的**联合可恢复命中率**，再定两池比例；同时观察 per-pool hit/evict/write failure、分配失败时的空闲与碎片、双池部分命中、回源重算和 D2H/传输/H2D 分段 P50/P99 对 TTFT、ITL 的影响。不把 lake 主线的 [SLO](../../../../docs/features/slo.md) 数值当成本适配已达标。
+- **容量初估**：功能与淘汰冒烟每池 **1 GiB**；小规模实测暂按 block 池 **16–64 GiB**、SWA 池 **2–4 GiB**，都是单副本池 DRAM 的起始预算，不是最终硬件额度。分池计算 `物理 DRAM 预算 ≥ ∑(驻留对象数 × 实测对象字节数 × 副本数) + allocator 碎片和水位余量`。block 按去重后的工作集和真实 rank/layer 字节统计；SWA 按 checkpoint 数和实测窗口状态字节统计，重叠窗口可能重复存储。包含 padding、附加状态，不能直接用全模型理论值除以 TP；Master/client 元数据、`local_buffer_size`、pinned staging 和引擎内存另算。用实际 trace 观察完整命中、仅 block 命中/重放、双 miss，结合每池命中率、碎片、逐段耗时、TTFT/ITL 调整两池比例；不把 lake 主线的 [SLO](../../../../docs/features/slo.md) 当成本适配已达标。
 
-## 6. 风险与待决策
+## 6. 工程难点与风险预估
 
-| 待决策 | 决策所需证据 |
-|---|---|
-| deepinfer 用哪个版本和 hook？block/SWA 恢复单位、rank/layout 和兼容 key 是什么？ | 拿到引擎调用边界、对象样本与已知正确的 SWA 恢复样例；重点验证窗口回卷、边界/部分页、跨 rank 和位置编码。 |
-| 哪些对象定义一次可恢复 checkpoint？缺一侧能否只重算 SWA？ | 对照不使用缓存的输出；先验证全量重算，再比较可选的局部重算和 manifest/epoch，未验证时不混用两池结果。 |
-| 如何部署双池？选哪个 Mooncake/CANN/HIXL build、是否需要多副本或 master HA？ | A5 双 client/双 service 同机与跨机验证、端点/进程级配置隔离以及 worker、store、master 分别掉线的结果。 |
-| 两池的水位/TTL/DRAM 预算与性能目标是什么？是否投入直传？ | 采集 workload 的联合命中、容量/碎片、写放大、重算和 A5 P99，比较 staging 与直传。 |
-| 何时引入 kvcm bridge，以及 SSD 或 3FS 优先验证哪一个？ | 明确外部编排需求、存储可用接口和预期故障/持久语义；保持独立主路径。 |
+| 顺序 | 难点与影响 | 规避与验证 |
+|---|---|---|
+| 1 · 最高，开工阻断 | **A5 + CANN 9.3 + DeepInfer 源码编译与 ABI 对齐**。镜像标签一致不代表宿主驱动、`bisheng`/libstdc++、Torch/torch-npu、SHMEM、HIXL 和 Mooncake wheel 一起可用。社区已有 [`bisheng` 构建失败案例](https://github.com/deepseek-ai/DeepInfer/discussions/308)。 | 先验证容器设备和 Mooncake 写读，再按官方干净 venv 分别验证 vendor/SHMEM、DeepInfer import 和无缓存推理；记录镜像 digest、驱动与实际加载的库版本。依赖冲突走 §1.1 的纯 CANN 基础镜像路径。 |
+| 2 · 高，正确性 | **读侧编排与 bounded replay**。读回完成前推进调度、跨 rank 命中不一致，或回退计算位置时覆盖已命中 block，会让结果偏离引擎语义。 | 只在排程冻结前交接逐 shard 校验结果，等 completion event 后再发布。比对无缓存基线的 logits/输出，单独记录 bounded replay 的精度偏差，并核对已命中 block 在重放前后未改写；覆盖双命中、仅 block 命中、仅 SWA 命中、双 miss 与途中淘汰。 |
+| 3 · 高，正确性 | **原生页与 SWA ring 偏移**。128 是逻辑页长，不是每个 shard 的物理尺寸；window 回卷、padding、speculative rollback 或锚点错一位都可能读到等长但错误的数据。 | 从引擎实际分配和官方 state helper 取布局/偏移并用 `layout-id` 隔离；做字节级 round-trip，覆盖 `127/128/129`、最后 chunk、ring 回卷和不同实际 shard，不把公开 Q&A 的示例字节数硬编码。 |
+| 4 · 中高，可用性 | **同进程双 Mooncake client 隔离与故障降级**。监听地址、ACL context、native 全局状态与内存注册可能冲突；超时不代表 I/O 已退出。 | 实测并发 setup/read/write、关闭一个 client 后另一个继续工作，以及独立 Master/Store Service 重启、池满和超时 drain；保留错误指标和无缓存重算路径。若目标 wheel 无法安全同进程共存，再评估每池独立 client 进程和 IPC，仍不合并池。 |
+| 5 · 后续，性能 | **多机池化的网络演进**。TCP 单机结果不能外推到跨机；共享 NIC、NUMA、拓扑与注册限制会影响 TTFT P99。 | 用单机 TCP 做可复现基线；扩到多机时先测分段吞吐、尾延迟和两池争用，再按 A5 实际网络评估 RoCE/RDMA/UB。不把更换网络和 HBM 直传绑在一起。 |
 
 ## 7. 分阶段落地
 
-1. **骨架（本 PR）**：冻结边界以便评审，离线验证可 import、双池配置隔离及占位操作明确失败，不接运行时。
-2. **CPU PoC**：两套 master + DRAM segments，针对确认的 Mooncake build 验证单对象读写、缺失和错误区分、双池错配、单池满载/下线及局部成功不报完整命中。确定部署拓扑后才实装 client 生命周期。
-3. **A5 正确性**：接 deepinfer hook 与 staging，分别做 block / SWA 金丝雀测试，再跑双池联合恢复和跨机 TP。验收缓存恢复与不读缓存的推理结果一致（按模型约定容差），覆盖回卷、布局不匹配、单池 miss/掉线及超时后 buffer drain。
-4. **性能与演进**：用真实 trace 测联合命中与 TTFT/ITL、调整分池容量；用相同 workload 对比直传。按确认需求分别接 kvcm bridge、SSD 或 3FS，不把它们设为 DRAM PoC 的前置条件。
+本 PR 只收敛设计与离线骨架。后续按以下顺序实施：
+
+1. **验证镜像与构建**：A5 上验证驱动、对照镜像的 Mooncake 写读、DeepInfer 源码编译与 import，跑通官方 V4.1-Flash 无外部缓存基线。
+2. **跑通单机双池 host staging**：起两套独立 Master + Store Service，每池 1 GiB、单副本、host TCP；先核对两池的单对象 I/O 和错误语义，再接保存 hook 和读侧薄适配，跑通 HBM ↔ staging ↔ DRAM 及单池掉线重算。
+3. **做精度与性能实测**：对照无缓存的 logits/输出、首 token 延迟和 ITL，核验重放不会覆盖已命中 block；用工作负载测 D2H、Store、H2D、重放分段耗时及 TTFT P50/P99，再按实际对象大小、耗时和命中率调整容量、水位与 lease。
+4. **按数据决定演进**：视拷贝在 TTFT P99 的占比评估 A5 直传；有多机容量需求时，按实测拓扑验证高速网络与独立加 segment；只有 DRAM 容量或成本确有瓶颈才评估 SSD。3FS 和 kvcm bridge 不进入首版计划。
+
+### 只待 A5 真机验证
+
+- **版本组合**：对照镜像、源码构建和 NPU wheel 在实际 A5 驱动上是否可复现；记录最终可用的 CANN/HIXL/驱动版本及镜像 digest。
+- **恢复与精度**：原生页和 ring 映射、跨 shard 同步、命中组合及故障降级是否正确；以无缓存基线和官方 bounded replay 行为确认 logits/输出的验收容差，验证已命中 block 不被覆写。
+- **资源与收益**：同进程双 client 是否能独立运行和收尾，两池真实对象大小、容量与水位/lease 如何校准，分段耗时是否表明直传或多机高速网络有收益。
 
 ## 参考与差异
 
+- [DeepInfer `llm_engine.py`](https://github.com/deepseek-ai/DeepInfer/blob/68f0edbe7f273b2465303b014a5b763b0d3643df/deepinfer/engine/llm_engine.py) 的 `LLMEngine::{pe_prepare_save_kvcache,pe_do_save_kvcache,do_save_kvcache}`，[`cache_engine.py`](https://github.com/deepseek-ai/DeepInfer/blob/68f0edbe7f273b2465303b014a5b763b0d3643df/deepinfer/worker/cache_engine.py) 的 `StateBlock` / `GPUCacheInterface::{select_state_slice_to_store,load_state_from_store_to_prefill_cache}`，以及 [官方部署 Q&A](https://github.com/deepseek-ai/DeepInfer/blob/68f0edbe7f273b2465303b014a5b763b0d3643df/doc/inference_deployment_qa.md#swa-kv-cache)。沿用原生布局、checkpoint 和 bounded replay；外部存储换成独立的双 DRAM 池。
 - [Mooncake Store 设计](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/design/store/mooncake-store.md)、[部署指南](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/deployment/mooncake-store-deployment-guide.md)、[Python API](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/api-reference/python/mooncake-store.md) 和仓库的 [KV Store 研究](../../../../docs/research/mooncake/kv-store.md)。源码锚点：`mooncake-store/include/types.h::ObjectKey`，`mooncake-store/include/master_service.h::MasterService::{MountSegment,PutStart,PutEnd,GetReplicaList}`。借鉴 opaque key、单对象写发布和元数据/数据面分离；前缀/SWA 语义及跨池恢复判定不交给 Store。
 - [Ascend Direct Transport](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/design/transfer-engine/transport/ascend_direct_transport.md) 和仓库的 [Transfer Engine 研究](../../../../docs/research/mooncake/transfer-engine.md)。借鉴注册内存、设备 context 和传输生命周期约束；不从上游 transport 能力推导 A5 上的 Store 直传可用性。
 - 本仓库 [`backend.py::MooncakeBackend._verify_missing`](../mooncake/backend.py)、[`client.py::StoreClient.connect`](../mooncake/client.py)、[`keys.py::KeyComputer.keys_for_tokens`](../../engines/vllm/keys.py)。借鉴「引擎计算 key、client 按版本封装、控制面以实际副本判 READY」的分工；不继承绑定 vLLM key、单池和 kvcm 编排的实现。

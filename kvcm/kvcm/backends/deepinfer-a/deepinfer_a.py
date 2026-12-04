@@ -1,4 +1,4 @@
-"""deepinfer-A 的独立存储接口；不加载运行时或 native 绑定。"""
+"""deepinfer-a 的独立存储接口；不加载运行时或 native 绑定。"""
 
 from __future__ import annotations
 
@@ -8,10 +8,14 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class MooncakePoolConfig:
-    """单个 DRAM 池的部署配置；segment_bytes 为每个挂载 client 的字节数。"""
+    """单副本、无 HA 的 DRAM 池；每个 Store Service 默认挂载 1 GiB。
+
+    segment_bytes 不用于 worker；worker 只持 client，不挂载 segment。
+    metadata_server 只配置发现机制，不选择数据面协议。
+    """
 
     master_address: str
-    segment_bytes: int
+    segment_bytes: int = 1024**3
     metadata_server: str = "P2PHANDSHAKE"
 
     def __post_init__(self) -> None:
@@ -29,7 +33,7 @@ class MooncakePoolConfig:
 
 @dataclass(frozen=True)
 class DeepInferConfig:
-    """block 和 SWA 各使用一套 Mooncake Store。"""
+    """block、SWA 各用一套 Mooncake Store；服务端口也须在部署时隔离。"""
 
     block: MooncakePoolConfig
     swa: MooncakePoolConfig
@@ -40,7 +44,11 @@ class DeepInferConfig:
 
 
 class StorageBackend(ABC):
-    """不透明对象接口，buffer 为连续的 host bytes，调用完成前不得复用。"""
+    """不透明对象接口；key 由引擎生成，buffer 为连续的 host bytes。
+
+    实现必须在调用返回（含抛错）前停止访问调用方 buffer；若 native I/O
+    超时后仍在途，须先 drain 或隔离到实现自己持有的 buffer。
+    """
 
     @abstractmethod
     def put(self, key: str, source: memoryview) -> None:
@@ -49,7 +57,7 @@ class StorageBackend(ABC):
 
     @abstractmethod
     def get_into(self, key: str, target: memoryview) -> bool:
-        """完整填入可写 target 才为 True；明确未命中为 False，其余失败抛异常。"""
+        """仅完整写入为 True，明确 miss 为 False，其余抛错。非 True 不可消费。"""
         raise NotImplementedError
 
     @abstractmethod
