@@ -3,7 +3,6 @@
 # Sourced by start_dual_pool.sh / stop_dual_pool.sh / add_segment_node.sh.
 
 DEEPINFER_SCRIPTS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-DEEPINFER_KVCM_ROOT=$(cd "$DEEPINFER_SCRIPTS_DIR/../../../.." && pwd)
 RUN_DIR="${RUN_DIR:-/tmp/deepinfer-mooncake}"
 LOG_DIR="${LOG_DIR:-$RUN_DIR/logs}"
 PID_DIR="${PID_DIR:-$RUN_DIR/pids}"
@@ -73,11 +72,14 @@ load_preset() {
     smoke) file="$DEEPINFER_SCRIPTS_DIR/presets/smoke.env" ;;
     small|small-16g|small_16g) file="$DEEPINFER_SCRIPTS_DIR/presets/small_16g.env" ;;
     small-64g|small_64g) file="$DEEPINFER_SCRIPTS_DIR/presets/small_64g.env" ;;
+    block-nof-ssd|block_nof_ssd|nof-ssd|nof_ssd)
+      file="$DEEPINFER_SCRIPTS_DIR/presets/block_nof_ssd.env"
+      ;;
     *)
       if [[ -f "$preset" ]]; then
         file="$preset"
       else
-        log_err "unknown preset '$preset' (expected: smoke | small-16g | small-64g | <path>)"
+        log_err "unknown preset '$preset' (expected: smoke | small-16g | small-64g | block-nof-ssd | <path>)"
         return 2
       fi
       ;;
@@ -86,7 +88,24 @@ load_preset() {
   source "$file"
 }
 
+is_non_negative_int() {
+  local val="$1"
+  [[ "$val" =~ ^[0-9]+$ ]]
+}
+
 validate_dual_pool_isolation() {
+  local block_type="${BLOCK_SEGMENT_TYPE:-dram}"
+  local swa_type="${SWA_SEGMENT_TYPE:-dram}"
+
+  if [[ "$block_type" != "dram" && "$block_type" != "nof_ssd" ]]; then
+    log_err "BLOCK_SEGMENT_TYPE must be 'dram' or 'nof_ssd', got '$block_type'"
+    return 2
+  fi
+  if [[ "$swa_type" != "dram" ]]; then
+    log_err "SWA_SEGMENT_TYPE must remain 'dram' (got '$swa_type')"
+    return 2
+  fi
+
   local ports=(
     "BLOCK_MASTER_RPC_PORT:$BLOCK_MASTER_RPC_PORT"
     "BLOCK_MASTER_METRICS_PORT:$BLOCK_MASTER_METRICS_PORT"
@@ -97,7 +116,7 @@ validate_dual_pool_isolation() {
     "SWA_STORE_TE_PORT:$SWA_STORE_TE_PORT"
     "SWA_WORKER_TE_PORT:$SWA_WORKER_TE_PORT"
   )
-  if [[ "${METADATA_MODE:-p2p}" == "http" ]]; then
+  if [[ "${METADATA_MODE:-p2p}" == "http" && -z "${CLI_BLOCK_METADATA_SERVER:-}" && -z "${CLI_SWA_METADATA_SERVER:-}" ]]; then
     ports+=(
       "BLOCK_METADATA_HTTP_PORT:$BLOCK_METADATA_HTTP_PORT"
       "SWA_METADATA_HTTP_PORT:$SWA_METADATA_HTTP_PORT"
@@ -126,8 +145,61 @@ validate_dual_pool_isolation() {
     seen[$port]="$name"
   done
 
-  if [[ "${BLOCK_SEGMENT_BYTES:-0}" -le 0 || "${SWA_SEGMENT_BYTES:-0}" -le 0 ]]; then
-    log_err "BLOCK_SEGMENT_BYTES and SWA_SEGMENT_BYTES must be positive integers"
+  if ! is_non_negative_int "${BLOCK_SEGMENT_BYTES:-}"; then
+    log_err "BLOCK_SEGMENT_BYTES must be a non-negative integer, got '${BLOCK_SEGMENT_BYTES:-}'"
+    return 2
+  fi
+  if [[ "$block_type" == "dram" ]] && (( BLOCK_SEGMENT_BYTES <= 0 )); then
+    log_err "BLOCK_SEGMENT_BYTES must be > 0 when BLOCK_SEGMENT_TYPE=dram"
+    return 2
+  fi
+  if ! is_non_negative_int "${SWA_SEGMENT_BYTES:-}" || (( SWA_SEGMENT_BYTES <= 0 )); then
+    log_err "SWA_SEGMENT_BYTES must be a positive integer, got '${SWA_SEGMENT_BYTES:-}'"
+    return 2
+  fi
+
+  local block_worker_seg="${BLOCK_WORKER_GLOBAL_SEGMENT_SIZE:-0}"
+  local swa_worker_seg="${SWA_WORKER_GLOBAL_SEGMENT_SIZE:-0}"
+  if ! is_non_negative_int "$block_worker_seg"; then
+    log_err "BLOCK_WORKER_GLOBAL_SEGMENT_SIZE must be >= 0 (got '$block_worker_seg')"
+    return 2
+  fi
+  if ! is_non_negative_int "$swa_worker_seg"; then
+    log_err "SWA_WORKER_GLOBAL_SEGMENT_SIZE must be >= 0 (got '$swa_worker_seg')"
+    return 2
+  fi
+
+  local block_rep="${BLOCK_REPLICA_NUM:-1}"
+  local block_nof_rep="${BLOCK_NOF_REPLICA_NUM:-0}"
+  if ! is_non_negative_int "$block_rep" || ! is_non_negative_int "$block_nof_rep"; then
+    log_err "BLOCK_REPLICA_NUM and BLOCK_NOF_REPLICA_NUM must be non-negative integers"
+    return 2
+  fi
+  if [[ "$block_type" == "nof_ssd" ]] && (( block_nof_rep < 1 )); then
+    log_err "BLOCK_NOF_REPLICA_NUM must be >= 1 when BLOCK_SEGMENT_TYPE=nof_ssd"
+    return 2
+  fi
+  if [[ "$block_type" == "dram" ]] && (( block_nof_rep > 0 )); then
+    log_err "BLOCK_NOF_REPLICA_NUM must be 0 when BLOCK_SEGMENT_TYPE=dram"
+    return 2
+  fi
+  if (( block_rep + block_nof_rep < 1 )); then
+    log_err "BLOCK_REPLICA_NUM + BLOCK_NOF_REPLICA_NUM must be >= 1"
+    return 2
+  fi
+}
+
+validate_metadata_server_isolation() {
+  local mode="$1" block_meta="$2" swa_meta="$3"
+  if [[ "$mode" == "p2p" ]]; then
+    return 0
+  fi
+  if [[ -z "$block_meta" || -z "$swa_meta" ]]; then
+    log_err "metadata-mode=$mode requires both --block-metadata-server and --swa-metadata-server"
+    return 2
+  fi
+  if [[ "$block_meta" != "P2PHANDSHAKE" && "$block_meta" == "$swa_meta" ]]; then
+    log_err "metadata server collision: block and swa must not share the same centralized metadata endpoint ('$block_meta'); use separate instances or isolated namespaces/DBs"
     return 2
   fi
 }

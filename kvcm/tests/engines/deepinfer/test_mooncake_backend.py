@@ -17,6 +17,8 @@ from typing import Any
 import pytest
 
 from kvcm.engines.deepinfer.mooncake_backend import (
+    STORAGE_MEDIA_DRAM,
+    STORAGE_MEDIA_NOF_SSD,
     WORKER_GLOBAL_SEGMENT_SIZE,
     DualMooncakeConfig,
     DualMooncakeStorage,
@@ -30,6 +32,7 @@ from kvcm.engines.deepinfer.mooncake_backend import (
     MooncakeStorageError,
     MooncakeTimeoutError,
     MooncakeTransferError,
+    MooncakeUnsupportedFeatureError,
 )
 from kvcm.engines.deepinfer.store import (
     DeepInferConfig,
@@ -316,7 +319,7 @@ def test_missing_mooncake_wheel_raises_dependency_error_only_at_connect(
 
 
 # ---------------------------------------------------------------------------
-# 2. 参数校验、双池隔离校验与 worker global_segment_size=0 强制约束
+# 2. 参数校验、双池隔离校验、global_segment_size >= 0 与 NoF SSD 介质策略
 # ---------------------------------------------------------------------------
 
 
@@ -332,8 +335,20 @@ def test_missing_mooncake_wheel_raises_dependency_error_only_at_connect(
         {"device_name": " mlx5_0 "},
         {"ascend_device": -1},
         {"ascend_device": True},
+        {"global_segment_size": -1},
+        {"global_segment_size": -4096},
+        {"global_segment_size": True},
+        {"global_segment_size": False},
         {"local_buffer_size": 0},
         {"local_buffer_size": False},
+        {"storage_media": "nvme"},
+        {"storage_media": "dram", "nof_replica_num": 1},
+        {"storage_media": "dram", "replica_num": 0},
+        {"storage_media": "nof_ssd", "nof_replica_num": 0},
+        {"storage_media": "nof_ssd", "replica_num": -1},
+        {"replica_num": True},
+        {"nof_replica_num": True},
+        {"fallback_to_dram_if_nof_unsupported": "yes"},  # type: ignore[dict-item]
         {"operation_timeout_s": 0},
         {"operation_timeout_s": -1.0},
         {"connect_timeout_s": 0},
@@ -351,7 +366,7 @@ def test_client_options_validation(kwargs: dict[str, Any]) -> None:
 
 
 @pytest.mark.smoke
-def test_dual_config_rejects_master_metadata_port_and_admin_collisions() -> None:
+def test_dual_config_rejects_master_metadata_port_admin_and_swa_nof_collisions() -> None:
     # 规范化后等价的 Master 地址冲突
     with pytest.raises(ValueError, match="different master addresses"):
         DualMooncakeConfig(
@@ -392,10 +407,37 @@ def test_dual_config_rejects_master_metadata_port_and_admin_collisions() -> None
             swa_admin_url="http://127.0.0.1:9103",
         )
 
+    # SWA 池必须保持 DRAM 介质，拒绝配成 nof_ssd；block 池允许配成 nof_ssd
+    with pytest.raises(ValueError, match="SWA pool must use storage_media='dram'"):
+        DualMooncakeConfig(
+            pools=_make_dual_pools(),
+            swa_options=MooncakeClientOptions(
+                pool_name="swa",
+                storage_media=STORAGE_MEDIA_NOF_SSD,
+            ),
+        )
+
+    ok_nof = DualMooncakeConfig(
+        pools=_make_dual_pools(),
+        block_options=MooncakeClientOptions(
+            pool_name="block",
+            storage_media=STORAGE_MEDIA_NOF_SSD,
+        ),
+        swa_options=MooncakeClientOptions(
+            pool_name="swa",
+            storage_media=STORAGE_MEDIA_DRAM,
+        ),
+    )
+    assert ok_nof.block_options.effective_replica_num == 0
+    assert ok_nof.block_options.effective_nof_replica_num == 1
+    assert ok_nof.swa_options.effective_replica_num == 1
+    assert ok_nof.swa_options.effective_nof_replica_num == 0
+
 
 @pytest.mark.smoke
-def test_worker_enforces_global_segment_size_zero() -> None:
-    """即使 PoolConfig.segment_bytes 为 64 GiB，worker connect 仍强制 global_segment_size=0。"""
+@pytest.mark.parametrize("worker_segment_size", [0, 64 * 1024 * 1024])
+def test_worker_global_segment_size_zero_and_positive(worker_segment_size: int) -> None:
+    """默认 0（纯客户端，不受 PoolConfig.segment_bytes 影响），同时允许显式配置任意正数。"""
     native = FakeNativeStore()
     client = FakeStoreClient(native)
     pool_cfg = MooncakePoolConfig(
@@ -408,21 +450,187 @@ def test_worker_enforces_global_segment_size_zero() -> None:
         local_hostname="10.0.0.2:18111",
         protocol="rdma",
         device_name="mlx5_0",
+        global_segment_size=worker_segment_size,
         local_buffer_size=128 * 1024 * 1024,
     )
+    if worker_segment_size == 0:
+        assert opts.global_segment_size == WORKER_GLOBAL_SEGMENT_SIZE
     backend = MooncakeStorageBackend(pool_cfg, opts, client_factory=lambda: client)
     with backend:
         assert len(client.connect_calls) == 1
         call = client.connect_calls[0]
-        assert call["global_segment_size"] == 0
-        assert call["global_segment_size"] == WORKER_GLOBAL_SEGMENT_SIZE
+        assert call["global_segment_size"] == worker_segment_size
         assert call["master_server_address"] == "10.0.0.1:50151"
         assert call["metadata_server"] == "http://10.0.0.1:8180/metadata"
         assert call["local_hostname"] == "10.0.0.2:18111"
         assert call["protocol"] == "rdma"
         assert call["device_name"] == "mlx5_0"
         assert call["local_buffer_size"] == 128 * 1024 * 1024
+        assert backend.stats().global_segment_size == worker_segment_size
     assert client.close_calls == 1
+
+
+@pytest.mark.smoke
+def test_nof_ssd_replicate_config_and_dram_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """支持 nof_replica_num 的 SDK：block NoF 模式设为 (0, 1)，DRAM 模式设为 (1, 0)。"""
+
+    class _FakeNoFReplicateConfig:
+        def __init__(self) -> None:
+            self.replica_num = 1
+            self.nof_replica_num = 0
+
+    mod = types.ModuleType("mooncake.store")
+    mod.ReplicateConfig = _FakeNoFReplicateConfig  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mooncake", types.ModuleType("mooncake"))
+    monkeypatch.setitem(sys.modules, "mooncake.store", mod)
+
+    block_native = FakeNativeStore()
+    swa_native = FakeNativeStore()
+    dual = DualMooncakeStorage.from_deepinfer_config(
+        _make_dual_pools(),
+        block_options=MooncakeClientOptions(
+            pool_name="block",
+            storage_media=STORAGE_MEDIA_NOF_SSD,
+        ),
+        swa_options=MooncakeClientOptions(
+            pool_name="swa",
+            storage_media=STORAGE_MEDIA_DRAM,
+        ),
+        block_client_factory=lambda: FakeStoreClient(block_native),
+        swa_client_factory=lambda: FakeStoreClient(swa_native),
+    )
+
+    with dual:
+        dual.block.put("blk-nof-1", memoryview(b"NOF_PAYLOAD"))
+        dual.swa.put("swa-dram-1", memoryview(b"DRAM_PAYLOAD"))
+
+        assert len(block_native.put_configs) == 1
+        blk_cfg = block_native.put_configs[0]
+        assert isinstance(blk_cfg, _FakeNoFReplicateConfig)
+        assert blk_cfg.replica_num == 0
+        assert blk_cfg.nof_replica_num == 1
+
+        assert len(swa_native.put_configs) == 1
+        swa_cfg = swa_native.put_configs[0]
+        assert isinstance(swa_cfg, _FakeNoFReplicateConfig)
+        assert swa_cfg.replica_num == 1
+        assert swa_cfg.nof_replica_num == 0
+
+        assert dual.block.stats().storage_media == STORAGE_MEDIA_NOF_SSD
+        assert dual.block.stats().nof_fallback_puts == 0
+        assert dual.swa.stats().storage_media == STORAGE_MEDIA_DRAM
+
+
+@pytest.mark.smoke
+def test_nof_ssd_when_sdk_lacks_nof_replica_num(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SDK ReplicateConfig 缺少 nof_replica_num 时的三种行为：严格报错、受控降级 DRAM、容错降级。"""
+
+    class _LegacyReplicateConfig:
+        __slots__ = ("replica_num",)
+
+        def __init__(self) -> None:
+            self.replica_num = 1
+
+    mod = types.ModuleType("mooncake.store")
+    mod.ReplicateConfig = _LegacyReplicateConfig  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mooncake", types.ModuleType("mooncake"))
+    monkeypatch.setitem(sys.modules, "mooncake.store", mod)
+
+    pool_cfg = MooncakePoolConfig(master_address="127.0.0.1:50151")
+
+    # 1) 默认严格模式：抛出 MooncakeUnsupportedFeatureError，给出清晰报错提示 -DUSE_NOF=ON
+    native_strict = FakeNativeStore()
+    strict_backend = MooncakeStorageBackend(
+        pool_cfg,
+        MooncakeClientOptions(
+            pool_name="block",
+            storage_media=STORAGE_MEDIA_NOF_SSD,
+            fallback_to_dram_if_nof_unsupported=False,
+            degrade_on_error=False,
+        ),
+        client_factory=lambda: FakeStoreClient(native_strict),
+    )
+    with strict_backend:
+        with pytest.raises(MooncakeUnsupportedFeatureError) as exc_info:
+            strict_backend.put("k-nof", memoryview(b"abc"))
+        assert "nof_replica_num" in str(exc_info.value)
+        assert "USE_NOF=ON" in str(exc_info.value)
+        assert native_strict.put_configs == []
+
+    # 2) 受控降级回 DRAM 模式：fallback_to_dram_if_nof_unsupported=True -> replica_num=1 并计数
+    native_fb = FakeNativeStore()
+    fb_backend = MooncakeStorageBackend(
+        pool_cfg,
+        MooncakeClientOptions(
+            pool_name="block",
+            storage_media=STORAGE_MEDIA_NOF_SSD,
+            fallback_to_dram_if_nof_unsupported=True,
+            degrade_on_error=False,
+        ),
+        client_factory=lambda: FakeStoreClient(native_fb),
+    )
+    with fb_backend:
+        fb_backend.put("k-fb", memoryview(b"fallback-bytes"))
+        assert len(native_fb.put_configs) == 1
+        assert isinstance(native_fb.put_configs[0], _LegacyReplicateConfig)
+        assert native_fb.put_configs[0].replica_num == 1
+        assert fb_backend.stats().nof_fallback_puts == 1
+        out = bytearray(14)
+        assert fb_backend.get_into("k-fb", memoryview(out)) is True
+        assert bytes(out) == b"fallback-bytes"
+
+    # 3) degrade_on_error=True（未开 DRAM 回退）：作为可降级错误被吸收，不崩溃调用方
+    native_deg = FakeNativeStore()
+    deg_backend = MooncakeStorageBackend(
+        pool_cfg,
+        MooncakeClientOptions(
+            pool_name="block",
+            storage_media=STORAGE_MEDIA_NOF_SSD,
+            fallback_to_dram_if_nof_unsupported=False,
+            degrade_on_error=True,
+        ),
+        client_factory=lambda: FakeStoreClient(native_deg),
+    )
+    with deg_backend:
+        deg_backend.put("k-deg", memoryview(b"ignored"))
+        assert deg_backend.stats().degraded_ops == 1
+        assert deg_backend.stats().put_errors == 1
+        # 不应误把整个池标记为断连短路，读路径仍可工作
+        assert deg_backend.is_degraded is False
+
+
+@pytest.mark.smoke
+def test_nof_ssd_when_mooncake_store_module_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """mooncake.store 不可导入时：NoF 模式严格报错，开启 fallback_to_dram 时受控放行。"""
+    monkeypatch.setitem(sys.modules, "mooncake", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "mooncake.store", None)  # type: ignore[arg-type]
+    pool_cfg = MooncakePoolConfig(master_address="127.0.0.1:50151")
+
+    native = FakeNativeStore()
+    strict = MooncakeStorageBackend(
+        pool_cfg,
+        MooncakeClientOptions(pool_name="block", storage_media=STORAGE_MEDIA_NOF_SSD),
+        client_factory=lambda: FakeStoreClient(native),
+    )
+    with strict:
+        with pytest.raises(MooncakeUnsupportedFeatureError):
+            strict.put("k-missing-sdk", memoryview(b"abc"))
+
+    fb = MooncakeStorageBackend(
+        pool_cfg,
+        MooncakeClientOptions(
+            pool_name="block",
+            storage_media=STORAGE_MEDIA_NOF_SSD,
+            fallback_to_dram_if_nof_unsupported=True,
+        ),
+        client_factory=lambda: FakeStoreClient(native),
+    )
+    with fb:
+        fb.put("k-missing-sdk-fb", memoryview(b"abc"))
+        assert fb.stats().nof_fallback_puts == 1
+        assert native.put_configs[-1] is None
 
 
 @pytest.mark.smoke
@@ -930,13 +1138,14 @@ def test_shell_scripts_syntax_and_dry_run() -> None:
         _SCRIPTS_DIR / "presets" / "smoke.env",
         _SCRIPTS_DIR / "presets" / "small_16g.env",
         _SCRIPTS_DIR / "presets" / "small_64g.env",
+        _SCRIPTS_DIR / "presets" / "block_nof_ssd.env",
     ]
     for path in shell_files:
         assert path.is_file(), f"missing script file: {path}"
         proc = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
         assert proc.returncode == 0, f"bash -n failed for {path}: {proc.stderr}"
 
-    # 三套预设干跑通过
+    # 三套 DRAM 预设干跑通过（完全向后兼容）
     for preset in ("smoke", "small-16g", "small-64g"):
         proc = subprocess.run(
             ["bash", str(_SCRIPTS_DIR / "start_dual_pool.sh"), "--preset", preset, "--dry-run"],
@@ -945,6 +1154,131 @@ def test_shell_scripts_syntax_and_dry_run() -> None:
         )
         assert proc.returncode == 0, f"dry-run failed for {preset}: {proc.stderr}\n{proc.stdout}"
         assert "dual-pool configuration validated cleanly" in proc.stdout
+        assert "[dry-run] block_store:" in proc.stdout
+        assert "[dry-run] swa_store:" in proc.stdout
+
+    # 新增 block-nof-ssd 预设干跑通过：block 走 NoF SSD（不挂 DRAM store），SWA 保持 DRAM
+    proc_nof = subprocess.run(
+        [
+            "bash",
+            str(_SCRIPTS_DIR / "start_dual_pool.sh"),
+            "--preset",
+            "block-nof-ssd",
+            "--host-ip",
+            "10.0.0.10",
+            "--block-nof-targets",
+            "ip:10.0.0.21 path:/home/spdk;ip:10.0.0.22 path:/home/spdk",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_nof.returncode == 0, f"dry-run failed for block-nof-ssd: {proc_nof.stderr}\n{proc_nof.stdout}"
+    assert "media=nof_ssd replica=(mem=0,nof=1)" in proc_nof.stdout
+    assert "media=dram replica=(mem=1,nof=0)" in proc_nof.stdout
+    assert "--nof_eviction_high_watermark_ratio=0.90" in proc_nof.stdout
+    assert "mooncake.mooncake_ssd_register" in proc_nof.stdout
+    assert "[dry-run] block_store:" not in proc_nof.stdout
+    assert "[dry-run] swa_store:" in proc_nof.stdout
+    assert "dual-pool configuration validated cleanly" in proc_nof.stdout
+
+    # block-nof-ssd 未指定 --block-nof-targets 时，打印 MountNoFSegment / mooncake_ssd_register 指引
+    proc_nof_hint = subprocess.run(
+        [
+            "bash",
+            str(_SCRIPTS_DIR / "start_dual_pool.sh"),
+            "--preset",
+            "block-nof-ssd",
+            "--host-ip",
+            "10.0.0.10",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_nof_hint.returncode == 0, proc_nof_hint.stderr
+    assert "MountNoFSegment" in proc_nof_hint.stdout
+
+    # Worker global_segment_size 放开 >= 0：0 与正数允许，负数拒绝
+    proc_worker_pos = subprocess.run(
+        [
+            "bash",
+            str(_SCRIPTS_DIR / "start_dual_pool.sh"),
+            "--preset",
+            "smoke",
+            "--block-worker-segment-bytes",
+            str(64 * 1024 * 1024),
+            "--swa-worker-segment-bytes",
+            "0",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_worker_pos.returncode == 0, proc_worker_pos.stderr
+    assert "worker_seg=67108864B" in proc_worker_pos.stdout
+
+    proc_worker_neg = subprocess.run(
+        [
+            "bash",
+            str(_SCRIPTS_DIR / "start_dual_pool.sh"),
+            "--preset",
+            "smoke",
+            "--block-worker-segment-bytes",
+            "-1",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_worker_neg.returncode != 0
+    assert "BLOCK_WORKER_GLOBAL_SEGMENT_SIZE must be >= 0" in proc_worker_neg.stderr
+
+    # 集中式 metadata server（etcd / redis）：独立端点通过，共享端点必须拦截
+    proc_etcd_ok = subprocess.run(
+        [
+            "bash",
+            str(_SCRIPTS_DIR / "start_dual_pool.sh"),
+            "--preset",
+            "block-nof-ssd",
+            "--host-ip",
+            "10.0.0.10",
+            "--metadata-mode",
+            "etcd",
+            "--block-metadata-server",
+            "etcd://10.0.0.5:2379",
+            "--swa-metadata-server",
+            "etcd://10.0.0.5:2389",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_etcd_ok.returncode == 0, proc_etcd_ok.stderr
+    assert "meta=etcd://10.0.0.5:2379" in proc_etcd_ok.stdout
+    assert "meta=etcd://10.0.0.5:2389" in proc_etcd_ok.stdout
+
+    proc_etcd_dup = subprocess.run(
+        [
+            "bash",
+            str(_SCRIPTS_DIR / "start_dual_pool.sh"),
+            "--preset",
+            "block-nof-ssd",
+            "--host-ip",
+            "10.0.0.10",
+            "--metadata-mode",
+            "etcd",
+            "--block-metadata-server",
+            "etcd://10.0.0.5:2379",
+            "--swa-metadata-server",
+            "etcd://10.0.0.5:2379",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_etcd_dup.returncode != 0
+    assert "metadata server collision" in proc_etcd_dup.stderr
 
     # 端口冲突必须被拦截
     env_conflict = dict(os.environ)
@@ -978,7 +1312,7 @@ def test_shell_scripts_syntax_and_dry_run() -> None:
     assert proc_loopback.returncode != 0
     assert "non-loopback" in proc_loopback.stderr
 
-    # 多节点追加 DRAM segment 干跑通过
+    # 多节点追加 DRAM segment 干跑通过（默认 RDMA）
     proc_add = subprocess.run(
         [
             "bash",
@@ -993,6 +1327,10 @@ def test_shell_scripts_syntax_and_dry_run() -> None:
             "10.0.0.2",
             "--te-port",
             "18102",
+            "--protocol",
+            "rdma",
+            "--device-name",
+            "mlx5_0",
             "--dry-run",
         ],
         capture_output=True,
@@ -1080,7 +1418,7 @@ def test_real_store_client_connect_crud_error_and_close(
         host, meta, seg_size, buf_size, proto, dev, master = setup_records[0]
         assert host == "127.0.0.1:18111"
         assert meta == "P2PHANDSHAKE"
-        assert seg_size == 0  # Worker 端强制 0，绝不使用 pool_cfg.segment_bytes
+        assert seg_size == 0  # 默认 0（纯客户端），绝不自动套用 pool_cfg.segment_bytes
         assert buf_size == 32 * 1024 * 1024
         assert proto == "tcp"
         assert dev == ""
@@ -1095,6 +1433,17 @@ def test_real_store_client_connect_crud_error_and_close(
         assert backend.exists("real-client-k") is False
 
     assert close_count[0] == 1
+
+    # 显式配置正数 global_segment_size 时原样透传给 StoreClient.connect -> setup()
+    opts_pos = MooncakeClientOptions(
+        pool_name="block",
+        local_hostname="127.0.0.1:18112",
+        global_segment_size=64 * 1024 * 1024,
+        local_buffer_size=32 * 1024 * 1024,
+        protocol="tcp",
+    )
+    with MooncakeStorageBackend(pool_cfg, opts_pos):
+        assert setup_records[-1][2] == 64 * 1024 * 1024
 
     # Master 不可用时，StoreClient.connect 的 rc=-900 被包装为 MooncakeConnectionError
     backing.alive = False

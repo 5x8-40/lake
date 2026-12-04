@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Register an additional DRAM segment node into an existing DeepInfer block OR SWA pool.
 #
-# Multi-node scale-out: run this script on an extra storage host pointing to the
-# target pool's Master address. Worker configs and the opposite pool are untouched.
+# Target data plane: RDMA/DMA (RoCE / IB: --protocol rdma; Ascend A2/A5 HIXL: --protocol ascend).
+# TCP (--protocol tcp) is retained only as a smoke / no-RDMA fallback baseline.
+# Note: to scale out NoF SSD capacity on the block pool, register additional SPDK NVMe-oF
+# targets onto block Master via `python3 -m mooncake.mooncake_ssd_register` (MountNoFSegment).
 #
-# Example (add a 32 GiB DRAM node to the block pool):
+# Multi-node scale-out example (add a 32 GiB DRAM node to the block pool over RDMA):
 #   bash add_segment_node.sh \
 #     --pool block \
 #     --master 10.0.0.1:50151 \
@@ -12,11 +14,12 @@
 #     --segment-bytes 34359738368 \
 #     --host-ip 10.0.0.2 \
 #     --te-port 18102 \
-#     --protocol tcp
+#     --protocol rdma \
+#     --device-name mlx5_0
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source=common.sh
+# shellcheck disable=SC1091
 source "$SCRIPT_DIR/common.sh"
 
 POOL=""
@@ -25,7 +28,7 @@ ADMIN_URL=""
 METADATA_SERVER="P2PHANDSHAKE"
 SEGMENT_BYTES=""
 LOCAL_BUFFER_BYTES=$((128 * 1024 * 1024))
-PROTOCOL="tcp"
+PROTOCOL="rdma"
 DEVICE_NAME=""
 NODE_HOST_IP=""
 TE_PORT=""
@@ -48,10 +51,10 @@ Required (for start):
 
 Options:
   --host-ip <ip>             Local IPv4 advertised to Master (auto-detected if omitted)
-  --metadata-server <uri>    Transfer Engine metadata server (default: P2PHANDSHAKE)
+  --metadata-server <uri>    Transfer Engine metadata server (default: P2PHANDSHAKE; must match target pool only)
   --admin-url <url>          Optional Master admin URL (e.g. http://master:9103) to verify mount
   --local-buffer-bytes <n>   Transfer Engine local buffer bytes (default: 134217728)
-  --protocol <proto>         tcp | rdma | ascend (default: tcp)
+  --protocol <proto>         rdma | ascend | tcp (default: rdma; tcp is smoke/fallback only)
   --device-name <dev>        RDMA/HCA device name(s)
   --node-id <id>             Unique tag for pid/log filenames (default: <pool>_seg_<te-port>)
   --ascend-device <id>       Physical NPU id (protocol=ascend)
@@ -84,7 +87,6 @@ while [[ $# -gt 0 ]]; do
       RUN_DIR="$2"
       LOG_DIR="$RUN_DIR/logs"
       PID_DIR="$RUN_DIR/pids"
-      CONF_DIR="$RUN_DIR/conf"
       shift 2
       ;;
     --stop) DO_STOP=1; shift ;;
