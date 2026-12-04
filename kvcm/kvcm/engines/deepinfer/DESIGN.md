@@ -8,13 +8,34 @@
 
 面向昇腾 A5（Ascend 950），基于官方 [`deepseek-ai/DeepInfer`](https://github.com/deepseek-ai/DeepInfer/tree/68f0edbe7f273b2465303b014a5b763b0d3643df)（调研基线 `68f0edb`），首版沿用官方 DeepSeek V4.1-Flash 目标模型与并行配置，不采用内部 fork。官方生产 KV 存储相关代码未完整公开，不能假定可复用 SSD/3FS connector、key 或磁盘格式。首版 block KV（非 SWA 的分页 KV）与 SWA KV（sliding window attention 的窗口状态）分别由两套独立的 Mooncake Store 管理。SWA 池挂内存 segment。主 KV 池可以只挂 NoF SSD segment，不挂内存 segment。不接入 kvcm bridge 或 3FS；PD 分离由另一条适配线负责，本方案不处理。这里是 DeepInfer 专用部署，不改变 lake 主线的分层或 KV 类型约定。
 
-```text
-官方 DeepInfer（写侧复用保存 hook，读侧薄适配）
-  ├─ 按引擎契约选择 block / SWA checkpoint，并决定恢复或重算
-  ├─ 调度 NPU HBM ↔ host staging buffer 数据拷贝
-  └─ 按 KV 类型选择 StorageBackend
-       ├─ block → Master A + Store Service A 挂载的 NoF SSD（可不挂内存）
-       └─ SWA   → Master B + Store Service B 挂载的 SWA 内存
+```mermaid
+flowchart TB
+    subgraph ENG["DeepInfer 进程"]
+        HOOK["写：保存 hook<br/>读：调度前选前缀"]
+        HBM["NPU HBM"]
+        STG["host staging"]
+        CB["block client<br/>不挂 segment"]
+        CS["SWA client<br/>不挂 segment"]
+        HOOK --> HBM
+        HBM <--> STG
+        STG --> CB
+        STG --> CS
+    end
+
+    subgraph PA["主 KV 池"]
+        MA["Master A<br/>元数据、分配、淘汰"]
+        SSA["Store Service A<br/>NoF SSD segment"]
+    end
+
+    subgraph PB["SWA 池"]
+        MB["Master B<br/>元数据、分配、淘汰"]
+        SSB["Store Service B<br/>内存 segment"]
+    end
+
+    CB -->|"控制"| MA
+    CS -->|"控制"| MB
+    CB -->|"字节"| SSA
+    CS -->|"字节"| SSB
 ```
 
 DeepInfer 决定存取时机、对象集合与如何重算；存储层只处理不透明字节。每个 Master 管本池的元数据、分配和淘汰，不转发 payload；数据在 worker client 与持有 segment 的 Store Service 之间经 Transfer Engine 搬运。worker 只持有两个纯 client（`global_segment_size=0`），不向任一池贡献本机内存；worker 退出不带走 Store Service 持有的副本。DRAM 不是持久化或故障恢复点。
