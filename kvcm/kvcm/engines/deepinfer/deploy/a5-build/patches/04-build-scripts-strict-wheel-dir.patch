@@ -1,0 +1,56 @@
+From: lake Phase 1D A5 Build Kit
+Subject: [PATCH 4/4] scripts/build*.sh: resolve absolute WHEEL_DIR and stop swallowing link errors
+
+Fixes two upstream build script defects (DeepInfer PR #322 & PR #323):
+  1. `scripts/build_vendor.sh`: a relative WHEEL_DIR is evaluated inside each
+     `vendor/<pkg>` subshell, scattering wheels into per-vendor directories so
+     the final `pip install --find-links "${WHEEL_DIR}"` fails or installs
+     stale wheels. Resolve WHEEL_DIR to an absolute path up front and enable
+     `set -euo pipefail`.
+  2. `scripts/build.sh`: `_build()` uses `set +e` inside the `.so` symlink
+     subshell, masking `ln -fs` or missing-output failures when stale `.so`
+     files exist in `$SO_DST`. Remove `set +e` and enable `set -euo pipefail`.
+
+Target repo: DeepInfer root (pinned at 68f0edbe).
+
+diff --git a/scripts/build_vendor.sh b/scripts/build_vendor.sh
+--- a/scripts/build_vendor.sh
++++ b/scripts/build_vendor.sh
+@@ -1,5 +1,5 @@
+ #!/bin/bash
+-set -e
++set -euo pipefail
+ 
+ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ VENDOR_DIR="${REPO_ROOT}/vendor"
+@@ -23,6 +23,10 @@ esac
+ 
+ PLATFORM_TAG="${DEEPINFER_ACCELERATOR:-nvidia}-$(uname -m)"
+ WHEEL_DIR="${WHEEL_DIR:-${REPO_ROOT}/build/${PLATFORM_TAG}/vendor-wheels}"
++case "${WHEEL_DIR}" in
++  /*) ;;
++  *) WHEEL_DIR="${PWD}/${WHEEL_DIR}" ;;
++esac
+ 
+ echo "📥 Initializing submodules ..."
+ git -C "${REPO_ROOT}" submodule update --init
+diff --git a/scripts/build.sh b/scripts/build.sh
+--- a/scripts/build.sh
++++ b/scripts/build.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ # shellcheck disable=SC2329
+ 
+-set -e
++set -euo pipefail
+ 
+ set_max_jobs() {
+   export MAX_JOBS="${MAX_JOBS:-16}"
+@@ -17,7 +17,6 @@ _build() {
+   set_max_jobs
+   python setup.py build --build-base "$BUILD_BASE"
+   (
+-    set +e
+     set -x
+     shopt -s failglob
+     mkdir -p "$SO_DST"
