@@ -3,11 +3,17 @@
 
 相比直接依赖特定版本 ``mooncake_store_service`` CLI，本脚本复用
 ``kvcm.backends.mooncake.client.StoreClient.connect/close`` 在统一接口下兼容
-stock Mooncake（``tcp``/``rdma``）与 Ascend NPU wheel（``ascend``，A2/A5）。
+stock Mooncake（``rdma``/``tcp``）与 Ascend NPU wheel（``ascend``，A2/A5）。
 
-注意：本进程是**存储服务侧**（``global_segment_size > 0``），负责向单个池提供
-DRAM 容量；推理 worker 侧绝不使用本脚本，而是通过 ``MooncakeStorageBackend``
-以 ``global_segment_size=0`` 纯客户端接入。
+说明：
+- 目标数据面为 RDMA/DMA（RoCE/IB/Ascend HIXL），``tcp`` 仅作冒烟或无 RDMA 时的退化基线。
+- 本进程是**独立存储服务侧**（``global_segment_size > 0``），负责向单个池提供
+  独立常驻 DRAM 容量；推理 worker 侧默认使用 ``global_segment_size=0`` 纯客户端接入
+  （也允许按需配置 ``global_segment_size >= 0``，但须确保本地内存富余、接受 worker 退出
+  时本机副本失效、且 block/SWA 两池 segment 隔离）。
+- 当主 KV 池使用 NoF SSD 模式（``BLOCK_SEGMENT_TYPE=nof_ssd``）时，无需为 block 池启动
+  本 DRAM Store Service，而是通过 ``MasterService::MountNoFSegment``
+  （``python3 -m mooncake.mooncake_ssd_register``）将 SPDK NVMe-oF 目标注册到 block Master。
 """
 
 from __future__ import annotations
