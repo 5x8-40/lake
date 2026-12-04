@@ -54,9 +54,9 @@ DeepInfer 决定存取时机、对象集合与如何重算；存储层只处理�
 
 `StorageBackend` 的最小边界是单对象 `put` / `get_into` / `exists`。初版只接收连续的 host bytes buffer；`get_into` 成功表示目标 buffer 已完整填满，只有确认不存在才返回 `False`，miss/失败后的 buffer 不可消费；超时、传输失败或大小不符则抛错。同步调用返回（包括抛错）后，backend 不得再访问调用方的 buffer；仍在途的 native I/O 必须先 drain，或从一开始就使用 backend 自持的 buffer。`exists` 只是瞬时观测，可能续租，不保证随后读得到。`MooncakeDramStore` 是显式报 `NotImplementedError` 的占位，不连接服务、不返回假 miss。SSD、3FS 仅在这里保留替换 backend 的扩展点；首版不实现它们的 I/O 或 durability，也不预设 Mooncake offload 就是 DeepInfer 的 3FS 路径。
 
-代码在 `kvcm/engines/deepinfer/store.py`。当前没有安装或 `kvcm` 注册逻辑。存储抽象不依赖 `kvcm`、Mooncake Python 绑定或 NPU SDK。Mooncake 的连接用现有 `kvcm/backends/mooncake/`。
+骨架在 [`store.py`](store.py)，不注册到 kvcm，也不加载 kvcm 运行时、Mooncake Python 绑定或 NPU SDK。后续接线时，若复用现有 Mooncake 代码，仅复用 [`client.py::StoreClient`](../../backends/mooncake/client.py) 的连接生命周期封装（`connect` / `close`）。block 与 SWA 各自创建独立的 `StoreClient`，分别连接各自的 Master，不共享 client 或连接。该复用不接入 kvcm daemon、Ledger 或 `KvOps` bridge。
 
-[`KvOps`](../../ops/base.py) 仅作接口参考，不接 bridge、不注册 backend，不依赖 kvcm daemon、Ledger 或 vLLM key。其 `exists(Prefix)` 只接收模型名和 token，不能替 DeepInfer 推断 `layout-id`、实际 shard 或 SWA checkpoint；其 `copy/query_task` 的 DRAM 副本 `READY` 也不等于 DeepInfer 的 NPU HBM 已就绪。如后续确有编排需求，再单独定义两者的映射。
+[`KvOps`](../../ops/base.py) 仅作接口参考，首版也不复用 vLLM key。其 `exists(Prefix)` 只接收模型名和 token，不能替 DeepInfer 推断 `layout-id`、实际 shard 或 SWA checkpoint；其 `copy/query_task` 的 DRAM 副本 `READY` 也不等于 DeepInfer 的 NPU HBM 已就绪。如后续确有编排需求，再单独定义两者的映射。
 
 ## 4. A5 NPU HBM ↔ DRAM
 
