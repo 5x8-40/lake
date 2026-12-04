@@ -21,6 +21,32 @@ from pathlib import Path
 from typing import Sequence
 
 DEFAULT_ASCEND_LOCAL_COMM_RES_DIR = "/etc/hixlep"
+_OPENSSL_PRELOAD_PATHS = (
+    "/usr/lib64/libcrypto.so.3",
+    "/usr/lib64/libssl.so.3",
+)
+
+
+def _preload_openssl_globally(
+    paths: Sequence[str] = _OPENSSL_PRELOAD_PATHS,
+) -> list[str]:
+    """Best-effort 以 RTLD_GLOBAL 预加载系统 OpenSSL 3 动态库。
+
+    Ascend A5 在 torch/torch_npu 之后导入 mooncake.store 会因 libldap.so.2
+    找不到 EVP_md2@OPENSSL_3.0.0 报错（全局 LD_PRELOAD 又会破坏 conda Python
+    的 ssl 模块）；对齐 DeepInfer prefix_cache_worker_hook.py，在导入
+    mooncake.store 前按 RTLD_GLOBAL 加载，路径不存在时静默忽略 OSError。
+    """
+    import ctypes
+
+    loaded: list[str] = []
+    for lib_path in paths:
+        try:
+            ctypes.CDLL(lib_path, mode=ctypes.RTLD_GLOBAL)
+            loaded.append(lib_path)
+        except OSError:
+            pass
+    return loaded
 
 
 def _ensure_npu_acl_context(protocol: str, ascend_device: int) -> bool:
@@ -196,6 +222,7 @@ class StoreClient:
         if protocol == "ascend":
             load_ascend_local_comm_res(ascend_device, overwrite=False)
         _ensure_npu_acl_context(protocol, ascend_device)
+        _preload_openssl_globally()
         from mooncake.store import MooncakeDistributedStore
 
         store = MooncakeDistributedStore()

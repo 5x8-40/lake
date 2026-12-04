@@ -706,3 +706,87 @@ def test_sitecustomize_auto_installs_hook_in_subprocess(tmp_path: Path) -> None:
         text=True,
     )
     assert proc_off.returncode == 0, proc_off.stderr or proc_off.stdout
+
+
+def test_preload_openssl_globally_uses_rtld_global_and_ignores_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_preload_openssl_globally 使用 RTLD_GLOBAL 预加载且缺库时静默忽略 OSError。"""
+    import ctypes
+    from kvcm.backends.mooncake import client as mc_client
+
+    calls: list[tuple[str, int]] = []
+
+    def _fake_cdll_ok(path: str, mode: int = 0) -> object:
+        calls.append((path, mode))
+        return object()
+
+    monkeypatch.setattr(ctypes, "CDLL", _fake_cdll_ok)
+    loaded = mc_client._preload_openssl_globally()
+    assert loaded == ["/usr/lib64/libcrypto.so.3", "/usr/lib64/libssl.so.3"]
+    assert calls == [
+        ("/usr/lib64/libcrypto.so.3", ctypes.RTLD_GLOBAL),
+        ("/usr/lib64/libssl.so.3", ctypes.RTLD_GLOBAL),
+    ]
+
+    # 部分/全部路径不存在时静默忽略 OSError
+    calls.clear()
+
+    def _fake_cdll_partial(path: str, mode: int = 0) -> object:
+        calls.append((path, mode))
+        if path.endswith("libcrypto.so.3"):
+            raise OSError("cannot open shared object file")
+        return object()
+
+    monkeypatch.setattr(ctypes, "CDLL", _fake_cdll_partial)
+    assert mc_client._preload_openssl_globally() == ["/usr/lib64/libssl.so.3"]
+    assert len(calls) == 2
+
+    def _fake_cdll_all_missing(path: str, mode: int = 0) -> object:
+        raise OSError(f"{path}: No such file or directory")
+
+    monkeypatch.setattr(ctypes, "CDLL", _fake_cdll_all_missing)
+    assert mc_client._preload_openssl_globally() == []
+
+    # 验证 StoreClient.connect() 与 create_dual_pool_proxy_from_env() 均在 setup 前触发预加载
+    events: list[str] = []
+
+    def _recording_preload() -> list[str]:
+        events.append("preload_openssl")
+        return []
+
+    monkeypatch.setattr(mc_client, "_preload_openssl_globally", _recording_preload)
+    monkeypatch.setitem(sys.modules, "torch_npu", None)
+
+    class _RecordingStore:
+        def setup(self, *args: Any) -> int:
+            events.append("setup")
+            return 0
+
+        def close(self) -> None:
+            pass
+
+    mc_pkg = types.ModuleType("mooncake")
+    mc_store = types.ModuleType("mooncake.store")
+    mc_store.MooncakeDistributedStore = _RecordingStore  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mooncake", mc_pkg)
+    monkeypatch.setitem(sys.modules, "mooncake.store", mc_store)
+
+    sc = mc_client.StoreClient()
+    sc.connect(
+        local_hostname="127.0.0.1:18111",
+        master_server_address="127.0.0.1:50151",
+        protocol="tcp",
+    )
+    sc.close()
+    assert events == ["preload_openssl", "setup"]
+
+    events.clear()
+    monkeypatch.setenv("MOONCAKE_PROTOCOL", "tcp")
+    monkeypatch.setenv("MOONCAKE_BLOCK_MASTER", "127.0.0.1:50151")
+    monkeypatch.setenv("MOONCAKE_BLOCK_META", "http://127.0.0.1:8081/metadata")
+    monkeypatch.setenv("MOONCAKE_SWA_MASTER", "127.0.0.1:50251")
+    monkeypatch.setenv("MOONCAKE_SWA_META", "http://127.0.0.1:8082/metadata")
+    proxy = create_dual_pool_proxy_from_env(_DummyWorker(), store_factory=_RecordingStore)
+    proxy.close()
+    assert events == ["preload_openssl", "setup", "setup"]
