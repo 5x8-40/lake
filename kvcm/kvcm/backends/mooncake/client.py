@@ -16,7 +16,82 @@ store client（它必须在线，否则 master 派不了源任务）。
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Sequence
+
+DEFAULT_ASCEND_LOCAL_COMM_RES_DIR = "/etc/hixlep"
+
+
+def _ensure_npu_acl_context(protocol: str, ascend_device: int) -> bool:
+    """为 Ascend NPU 版 Mooncake 绑定初始化 ACL context。
+
+    A5/A2 真机实证：NPU 版 Mooncake 无论 protocol 为 ascend 还是 tcp，
+    都会无条件安装 AscendDirectTransport；未调用 torch.npu.set_device 时
+    store.setup() 会报 rc=-600 (ctx is NULL)。
+    - protocol == "ascend"：要求 torch + torch_npu 并调用 set_device。
+    - protocol != "ascend"：best-effort；仅在 torch + torch_npu 已安装且
+      torch.npu.is_available() 为真时调用 set_device，非 NPU 主机静默忽略。
+    """
+    if protocol == "ascend":
+        import torch
+        import torch_npu  # noqa: F401
+
+        torch.npu.set_device(ascend_device)
+        return True
+
+    try:
+        import torch
+        import torch_npu  # noqa: F401
+    except ImportError:
+        return False
+
+    npu = getattr(torch, "npu", None)
+    if npu is None:
+        return False
+    is_available = getattr(npu, "is_available", None)
+    if not callable(is_available) or not is_available():
+        return False
+    npu.set_device(ascend_device)
+    return True
+
+
+def load_ascend_local_comm_res(
+    ascend_device: int | str,
+    *,
+    comm_res_dir: str | os.PathLike[str] | None = None,
+    overwrite: bool = False,
+) -> str | None:
+    """按设备号 best-effort 加载 HIXL UB 端点 JSON 到 ``ASCEND_LOCAL_COMM_RES``。
+
+    路径约定（对齐 DeepInfer A5 ``prefix_cache_worker_hook.py``）：
+    ``<ASCEND_LOCAL_COMM_RES_PATH 或 /etc/hixlep>/ub_endpoint_npu_<ascend_device>.json``。
+    """
+    if not overwrite and os.environ.get("ASCEND_LOCAL_COMM_RES"):
+        return os.environ["ASCEND_LOCAL_COMM_RES"]
+
+    dev_str = str(ascend_device).strip()
+    if not dev_str:
+        return None
+    base_dir = (
+        os.fspath(comm_res_dir)
+        if comm_res_dir is not None
+        else (
+            os.environ.get("ASCEND_LOCAL_COMM_RES_PATH", "").strip()
+            or DEFAULT_ASCEND_LOCAL_COMM_RES_DIR
+        )
+    )
+    path = Path(base_dir) / f"ub_endpoint_npu_{dev_str}.json"
+    try:
+        if not path.is_file():
+            return None
+        content = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not content:
+        return None
+    os.environ["ASCEND_LOCAL_COMM_RES"] = content
+    return content
 
 # mooncake.store 为 lazy import（connect 时）：无 mooncake 安装的环境
 # 仍可 import 本模块（离线 key 计算、拓扑解析、单元测试）。
@@ -108,18 +183,19 @@ class StoreClient:
         """建立 client（注册 UUID + 起心跳）。global_segment_size=0 = 纯控
         制面身份（不挂载 seg、不持有存储）。
 
-        protocol="ascend" 的前置仪式（真机冒烟实证）：NPU 版绑定无论
-        protocol 都安装 AscendDirectTransport，而它需要 ACL context
-        （不建则 setup 报 ctx NULL / rc=-600）——与 precopy 同对策，
-        setup 前 `torch.npu.set_device(ascend_device)`。torch/torch_npu
-        只在本分支 lazy import（重依赖，离线/纯 tcp 路径不背）。"""
+        A2/A5 前置仪式（真机冒烟实证）：NPU 版绑定无论 protocol 为 ascend
+        还是 tcp 都安装 AscendDirectTransport，而它需要 ACL context（不建则
+        setup 报 ctx NULL / rc=-600）。protocol=="ascend" 强制调用
+        `torch.npu.set_device(ascend_device)` 并在 `ASCEND_LOCAL_COMM_RES`
+        未设时 best-effort 读取 `<ASCEND_LOCAL_COMM_RES_PATH 或 /etc/hixlep>/
+        ub_endpoint_npu_<ascend_device>.json`；其他 protocol 在已安装
+        torch+torch_npu 且 NPU 可用时同样 best-effort 初始化 ACL context，
+        无 NPU 依赖的主机静默跳过。"""
         if self._store is not None:
             raise StoreClientError("already connected")
         if protocol == "ascend":
-            import torch
-            import torch_npu  # noqa: F401
-
-            torch.npu.set_device(ascend_device)
+            load_ascend_local_comm_res(ascend_device, overwrite=False)
+        _ensure_npu_acl_context(protocol, ascend_device)
         from mooncake.store import MooncakeDistributedStore
 
         store = MooncakeDistributedStore()

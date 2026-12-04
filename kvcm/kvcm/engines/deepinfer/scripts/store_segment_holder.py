@@ -41,6 +41,12 @@ def _configure_ascend_env(
         return 0
     if ascend_device:
         os.environ["ASCEND_RT_VISIBLE_DEVICES"] = ascend_device
+        phys_dev = ascend_device.split(",")[0].strip()
+        if phys_dev:
+            from kvcm.backends.mooncake.client import load_ascend_local_comm_res
+
+            # 按本进程目标卡覆写 ASCEND_LOCAL_COMM_RES，避免继承父进程其他卡的 UB 端点配置。
+            load_ascend_local_comm_res(phys_dev, overwrite=True)
     if ascend_base_port:
         os.environ["ASCEND_BASE_PORT"] = ascend_base_port
     if hccl_port_range:
