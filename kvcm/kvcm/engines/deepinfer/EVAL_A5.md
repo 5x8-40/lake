@@ -1,12 +1,12 @@
 # DeepInfer 昇腾 A5 8 卡双池 Mooncake KV Cache 评估报告与冷启动手册
 
-- **日期**：2026-12-04（UTC+8）
+- **日期**：2026-12-05（UTC+8）
 - **实测环境**：`hyperinstance-46jgn-kzgsg-002-00001`（8× Ascend 950DT / 单卡 96 GiB HBM，2.2 TiB Host RAM，IP `172.18.158.71`）
 - **容器与代码基线**：
   - 容器：`deepinfer_kv`（`registry-cbu.huawei.com/a5/deepinfer:deepinfer_a5_v3`）
   - DeepInfer：`/home/ma-user/AscendCloud/DeepInfer`
   - 模型权重：`/data/models/DeepSeek-V4.1-Flash-1017`
-  - KVCM 联调分支：`cursor/deepinfer-a5-bringup`，HEAD `be92663`（含 `9c4ec1b` 与 `be92663` 两项真机加固修复，全量 `kvcm` 单测 466 passed / 9 skipped，文档链接 0 broken）
+  - KVCM 联调分支：`cursor/deepinfer-a5-bringup`（[PR #98](https://github.com/5x8-40/lake/pull/98)），HEAD `dbee046`（含 `9c4ec1b`、`be92663`、`dbee046` 三项真机修复；全量 `kvcm` 单测 **468 passed / 9 skipped**，DeepInfer 单测 **169 passed**，文档链接 0 broken）
 - **关联文档**：[双池架构设计](./DESIGN.md)、[实施计划](./PLAN.md)、[双池部署脚本说明](./scripts/README.md)、[A5 源码编译手册](./deploy/a5-build/README.md)、[Phase 3 一键评估脚本](./scripts/eval_a5_phase3.sh)
 
 ---
@@ -16,11 +16,11 @@
 | 验收维度 | 结果 | 关键证据 |
 | --- | --- | --- |
 | 8 卡 `serve.py` 零侵入双池拉起 | **通过** | 8 个 DP Worker（`18100`–`18107`）+ Router（`:8000`）全部 `[ExtKVStore] ready=True`，单卡权重常驻 48.44 GiB HBM |
-| 双池路由与零回退（`be92663`） | **通过** | `put_batch unavailable count = 0`；Block Master（`:9103`）`put_start=0` / `batch_put_end_items=689`，SWA Master（`:9203`）`batch_put=0` / `key_count=16` |
-| 长上下文跨卡精确召回 | **通过** | 4.5k / 10k / 16k 三档 × 3 轮 × 4 目标共 **36/36（100%）** 精确命中摘要与预算字段 |
+| 跨卡 L2 命中与 TTFT 提速（`dbee046`） | **通过** | 修复上游漏挂 `ext_kvstore_exists` 后，DP1 / DP2 跨卡命中率 **100%**；4.5k / 10k / 16k 跨卡 TTFT 稳定压至 **1.54s–1.76s**，相对 Cold 提速 **1.93×–3.29×**（16k DP1 **3.04×**、DP2 **3.29×**） |
+| 双池路由、零回退与零冗余写入 | **通过** | Block Master（`:9103`）`put=0` / `bput=588` / `keys=588` / `get=1,764`（恰好 3×）；SWA Master（`:9203`）`bput=0` / `put=12` / `keys=12` / `get=27`（恰好 3×）；DP1/DP2/DP0 命中后写增量全部为 `0` |
+| 长上下文跨卡精确召回 | **通过** | 4.5k / 10k / 16k 三档 × 3 轮 × 4 目标共 **36/36（100%）** 精确命中项目编号与预算字段 |
 | 双池驱逐完全隔离 | **通过** | 向 16 GiB Block 池写入 16.0 GiB（~2.0 GiB/s）触发 3 轮驱逐（驱逐 1,210 key / 2.11 GiB），SWA 池全程保持 `key_count=16`、`evictions=0` |
 | 传输协议与容器 CANN 结论 | **已定位** | CANN 9.1.0 下 `--protocol ascend`（HIXL/UB）4 阶段冒烟与 16 GiB/2 GiB segment 全部通过；8 卡 `serve.py` 因 `deep_ep` 强依赖 CANN 9.2.0 与当前驱动存在 HIXL `0x2a` 冲突，采用 `MOONCAKE_PROTOCOL=tcp` 完成全量实测，待镜像 CANN/驱动对齐后 1 行环境变量可切换回 `ascend` |
-| 稳态 TTFT 性能画像 | **已量化** | 修掉 `put_batch` 回退后 Cold 延迟大幅下降（4.5k 5.81s→2.55s，10k 11.49s→3.92s）；L1 HBM 缓存稳定提速 **2.07×–3.25×**（1.23s–1.30s）；当前 TCP L2 稳态与 Cold 基本持平（0.94×–1.01×），已定位瓶颈不在 TCP 带宽而在 DeepInfer Hook 读路径与异步同步开销 |
 
 ---
 
@@ -31,7 +31,7 @@
 - 并行配置：`EP_SIZE=8, DATA_PARALLEL_SIZE=8, CP_SIZE=1`
 - 批与长度：`MAX_NUM_SEQS=16, MAX_MODEL_LEN=32768, chunked_prefill=True`
 - KV Cache 外部存储开关：`ENABLE_EXTERNAL_KVSTORE=1, KVSTORE_L2_BACKEND=mooncake, KVSTORE_L2_MARKERS=0, KVSTORE_DUAL_POOL=1, PD_TRANSFER=off`
-- 注入方式：通过 [`hook_shim/sitecustomize.py`](./hook_shim/sitecustomize.py) 零侵入挂载 [`serve_dual_pool_hook.py`](./serve_dual_pool_hook.py) 中的 `DualPoolMooncakeProxy`
+- 注入方式：通过 [`hook_shim/sitecustomize.py`](./hook_shim/sitecustomize.py) 零侵入挂载 [`serve_dual_pool_hook.py`](./serve_dual_pool_hook.py) 中的 `DualPoolMooncakeProxy`，并自动补挂上游缺失的 `Worker.ext_kvstore_exists`
 - 运行态张量形状（8/8 rank 一致）：
   - Block KV：`block_size=128, grain=128, gpu_blocks_shape=[230610, 114048]`（每块 **114,048 B ≈ 111.4 KiB**）
   - SWA State：`gpu_states_shape=[20, 3059232]`（每状态 **3,059,232 B ≈ 2.92 MiB**）
@@ -55,52 +55,53 @@
 
 ## 4. Phase 3 性能与正确性实测结果
 
-### 4.1 多长度稳态 TTFT 基准（`be92663`，每档 3 轮独立随机前缀）
+### 4.1 跨卡 L2 最终基准（`dbee046`，每档 3 轮独立随机前缀）
 
-所有请求以 `stream=True, temperature=0.0, max_tokens=20` 发往预热后的 `DP0 (:18100)`、`DP1 (:18101)`、`DP2 (:18102)`，统计首非空 token 的 TTFT 与精确字段召回：
+干净重启双池 Mooncake 集群与 8 卡 `serve.py` 后，所有请求以 `stream=True, temperature=0.0, max_tokens=20` 依次发往 `DP0 (:18100)`（Cold 写 L2）、`DP1 (:18101)`（跨卡 Hot-L2）、`DP2 (:18102)`（跨卡 Hot-L2）和 `DP0 (:18100)`（同卡 Hot-L2，命中本地索引跳过 `exist` RPC），逐请求采集 TTFT、精确召回与 Master 指标增量：
 
-| 上下文长度 | 轮次 | Cold (DP0) | Hot-L2 (DP1) | Hot-L2 (DP2) | Hot-L1 (DP0) | 精确召回 |
-| --- | --- | ---: | ---: | ---: | ---: | :---: |
-| **~4.5k**（80 段） | Trial 1（含首桶编译） | 24,036.4 ms | 2,537.6 ms | 2,513.7 ms | 1,239.6 ms | 4/4 |
-| | Trial 2 | 2,552.9 ms | 2,984.9 ms | 2,499.8 ms | 1,233.2 ms | 4/4 |
-| | Trial 3 | 2,528.8 ms | 2,501.0 ms | 2,928.9 ms | 1,226.1 ms | 4/4 |
-| | **中位数** | **2,552.9 ms** | **Hot-L2 合并：2,525.7 ms（1.01×）** | | **1,233.2 ms（2.07×）** | **12/12** |
-| **~10k**（180 段） | Trial 1（含首桶编译） | 8,694.1 ms | 4,041.0 ms | 4,327.9 ms | 1,249.0 ms | 4/4 |
-| | Trial 2 | 3,915.7 ms | 3,884.5 ms | 4,399.5 ms | 1,247.5 ms | 4/4 |
-| | Trial 3 | 3,922.5 ms | 3,883.9 ms | 4,327.5 ms | 1,256.5 ms | 4/4 |
-| | **中位数** | **3,922.5 ms** | **Hot-L2 合并：4,184.3 ms（0.94×）** | | **1,249.0 ms（3.14×）** | **12/12** |
-| **~16k**（290 段） | Trial 1（含首桶编译） | 45,167.6 ms | 4,212.4 ms | 4,612.7 ms | 5,822.9 ms | 4/4 |
-| | Trial 2 | 4,226.7 ms | 4,184.8 ms | 4,676.6 ms | 1,299.7 ms | 4/4 |
-| | Trial 3 | 4,217.2 ms | 4,187.4 ms | 4,634.3 ms | 1,283.4 ms | 4/4 |
-| | **中位数** | **4,226.7 ms** | **Hot-L2 合并：4,412.5 ms（0.96×）** | | **1,299.7 ms（3.25×）** | **12/12** |
+| 上下文长度 | 轮次 | Cold (DP0) | Hot-L2 (DP1) | Hot-L2 (DP2) | Hot-DP0 | 跨卡 Master 增量（单次 DP1/DP2） | 精确召回 |
+| --- | --- | ---: | ---: | ---: | ---: | --- | :---: |
+| **~4.5k**（80 段，28 块） | Trial 1（含首桶编译） | 36,585.1 ms | 1,670.0 ms | 1,647.4 ms | 1,460.9 ms | Blk `ex+29, get+28, bput+0`；SWA `ex+2, get+1, put+0` | 4/4 |
+| | Trial 2 | 3,040.8 ms | 1,524.2 ms | 1,509.0 ms | 2,216.2 ms | Blk `ex+29, get+28, bput+0`；SWA `ex+2, get+1, put+0` | 4/4 |
+| | Trial 3 | 2,888.9 ms | 1,542.1 ms | 1,574.1 ms | 1,540.6 ms | Blk `ex+29, get+28, bput+0`；SWA `ex+2, get+1, put+0` | 4/4 |
+| | **中位数** | **3,040.8 ms** | **1,542.1 ms（1.97×）** | **1,574.1 ms（1.93×）** | **1,540.6 ms（1.97×）** | **100% 跨卡命中，0 冗余写** | **12/12** |
+| **~10k**（180 段，64 块） | Trial 1（含首桶编译） | 8,602.3 ms | 1,728.7 ms | 1,574.9 ms | 2,387.4 ms | Blk `ex+65, get+64, bput+0`；SWA `ex+2, get+1, put+0` | 4/4 |
+| | Trial 2 | 3,346.2 ms | 1,519.9 ms | 1,674.6 ms | 1,526.1 ms | Blk `ex+65, get+64, bput+0`；SWA `ex+2, get+1, put+0` | 4/4 |
+| | Trial 3 | 3,210.9 ms | 1,656.1 ms | 2,021.9 ms | 1,574.4 ms | Blk `ex+65, get+64, bput+0`；SWA `ex+2, get+1, put+0` | 4/4 |
+| | **中位数** | **3,346.2 ms** | **1,656.1 ms（2.02×）** | **1,674.6 ms（2.00×）** | **1,574.4 ms（2.13×）** | **100% 跨卡命中，0 冗余写** | **12/12** |
+| **~16k**（290 段，104 块） | Trial 1（含首桶编译） | 38,260.0 ms | 1,842.3 ms | 1,652.8 ms | 1,656.4 ms | Blk `ex+105, get+104, bput+0`；SWA `ex+2, get+1, put+0` | 4/4 |
+| | Trial 2 | 5,362.4 ms | 1,762.3 ms | 1,630.9 ms | 1,751.6 ms | Blk `ex+105, get+104, bput+0`；SWA `ex+2, get+1, put+0` | 4/4 |
+| | Trial 3 | 4,798.1 ms | 1,701.7 ms | 1,570.7 ms | 1,843.6 ms | Blk `ex+105, get+104, bput+0`；SWA `ex+2, get+1, put+0` | 4/4 |
+| | **中位数** | **5,362.4 ms** | **1,762.3 ms（3.04×）** | **1,630.9 ms（3.29×）** | **1,751.6 ms（3.06×）** | **100% 跨卡命中，0 冗余写** | **12/12** |
 
-### 4.2 修复 `put_batch` 回退前后对比（`9c4ec1b` 收益量化）
+### 4.2 三阶段修复演进对比（从回退与跨卡 miss 到全链路提速）
 
-| 长度 | 修复前 Cold（含逐块回退） | 修复后 Cold（`be92663`） | Cold 延迟降幅 | 修复前 Hot-L2 (DP1) | 修复后 Hot-L2 (DP1) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **~4.5k** | 5,814.2 ms | **2,552.9 ms** | **-56.1%**（-3.26 s） | 2,332.6 ms | 2,501.0 ms |
-| **~10k** | 11,485.7 ms | **3,922.5 ms** | **-65.8%**（-7.56 s） | 3,723.7 ms | 3,883.9 ms |
+| 阶段 / Commit | ~4.5k Cold / DP1 / DP2 | ~10k Cold / DP1 / DP2 | ~16k Cold / DP1 / DP2 | 关键发现与收益 |
+| --- | --- | --- | --- | --- |
+| 初次联调（`put_batch` 回退） | 5,814 ms / 2,333 ms / — | 11,486 ms / 3,724 ms / — | — | `put_batch` 返回 `list[int]` 抛 `TypeError` 回退为串行 `put_start` |
+| `be92663`（修 `put_batch` + OpenSSL） | 2,553 ms / 2,501 ms / 2,514 ms（1.01×） | 3,923 ms / 3,885 ms / 4,328 ms（0.94×） | 4,227 ms / 4,187 ms / 4,634 ms（0.96×） | Cold 延迟下降 56%–66%，但暴露出 DP1/DP2 跨卡 L2 实际全 miss（`get_replica_list` 仅 1×） |
+| **`dbee046`（补挂 `ext_kvstore_exists`）** | **3,041 ms / 1,542 ms（1.97×） / 1,574 ms（1.93×）** | **3,346 ms / 1,656 ms（2.02×） / 1,675 ms（2.00×）** | **5,362 ms / 1,762 ms（3.04×） / 1,631 ms（3.29×）** | DP1 / DP2 跨卡 100% 命中，延迟与同卡 DP0 持平，Master `get_replica_list` 精确达到 3× |
 
-### 4.3 L2 读路径瓶颈分析
-
-1. **修复回退消除虚高对比**：修复前观测到的“Hot-L2 相对 Cold 提速 2.49×–3.08×”中，大部分增益实际来自修复前 `DualPoolMooncakeProxy.put_batch()` 返回 `list[int]` 触发 `TypeError` 后回退到数百次串行 `put_start` RPC 所拖慢的 Cold 基线。
-2. **A5 MLA Prefill 基线极快**：修复回退后，8 卡 Ascend 950DT 运行 `DeepSeek-V4.1-Flash`（MLA 稀疏结构）的真实 Cold Prefill 非常快——扣除约 1.23–1.30 s 的固定 L1/推理调度开销，4.5k / 10k / 16k 净 prefill 仅约 1.32 s / 2.67 s / 2.93 s。
-3. **瓶颈不在 TCP 网络带宽**：16k 上下文的全部 L2 载荷仅约 **17.3 MB**（125 块 × 111.4 KiB + 1 个 2.92 MiB SWA），在本机实测 **~2.0 GiB/s** 的 TCP 吞吐下纯传输不到 **10 ms**；因此当前 Hot-L2（2.5–4.6 s）与 Hot-L1（1.23–1.30 s）之间约 1.3–3.3 s 的差距**并非网络带宽瓶颈**，而是 DeepInfer 侧 L2 读路径（逐粒度拷贝/同步、bounded replay 或与异步保存竞争）所致。
-4. **DP1 / DP2 读路径不对称**：Master 指标进一步显示，18 次跨卡 L2 请求（DP1 + DP2 × 9 轮）在 Master 上只产生了 **681 次 Block `get_replica_list`** 与 **9 次 SWA `get_replica_list`**（恰好为 1× 前缀数而非 2×），且 DP2 在 10k / 16k 上稳定比 DP1 慢 ~445 ms，说明 DP1 与 DP2 之间存在 L1.5 `/dev/shm/deepinfer-kvstore` 命中/回填或与 DP0 异步落盘竞态的读路径不对称，值得下一阶段开启 `KVSTORE_DEBUG=1` 做分段打点优化。
+**关键结论**：
+1. 跨卡 `Hot-L2-DP1` 与 `Hot-L2-DP2` 的延迟（1.54s–1.76s）与同卡 `Hot-DP0`（1.54s–1.75s）完全一致，说明通过 Mooncake TCP 拉取 104 块 Block KV（~11.6 MB）+ 1 个 SWA 状态（~2.92 MB）的跨卡网络与反序列化开销极小，远低于重算 prefill 的成本。
+2. 4.5k 到 16k 长度增长 3.6× 时，Cold TTFT 从 ~2.9–3.0s 涨至 ~4.8–5.4s，而跨卡 Hot-L2 TTFT 仅从 1.54s 微增至 1.63–1.76s，更长上下文下（如 32k）加速比会继续放大。
+3. 此前在 `be92663` 中将第 4 次 DP0 命中（1.23s–1.30s）误判为“L1 HBM 命中”，经逐请求 Master 埋点证实其实同样走了 Mooncake L2 读取（`get_replica_list` 完整递增，仅因 DP0 本地 `_entries` 命中而跳过了 `exists_fn`）。
 
 ---
 
 ## 5. 双池指标隔离与驱逐隔离实证
 
-### 5.1 基准结束后的 Master 指标快照（`put_batch unavailable count = 0`）
+### 5.1 跨卡基准结束后的 Master 精确账本（`dbee046`）
 
-| 指标 | Block Master（`:9103`） | SWA Master（`:9203`） | 隔离结论 |
+本次 3 档 × 3 轮共写入 `3 × (28 + 64 + 104) = 588` 个 Block key 与 `3 × (1 + 1 + 2) = 12` 个 SWA key（16k 每轮产生 2 个 SWA checkpoint）：
+
+| 指标 | Block Master（`:9103`） | SWA Master（`:9203`） | 理论精确值与结论 |
 | --- | ---: | ---: | --- |
-| `master_key_count` | **689** | **16** | `.kv` 与 `.st` 完全分池 |
-| `master_batch_put_start_requests_total` | **48** | **0** | 批量写入仅命中 Block 池 |
-| `master_batch_put_end_items_total` | **689** | **0** | 零回退批量落盘 |
-| `master_put_start_requests_total` | **0** | **48** | 单 key 写入仅命中 SWA 池（32 次为跨卡重复保存同一 SWA 的幂等跳过） |
-| `master_get_replica_list_requests_total` | **681** | **9** | 两池读取完全独立 |
+| `master_key_count` | **588** | **12** | 精确等于 `3×(28+64+104)` 与 `3×(1+1+2)`，完全分池 |
+| `master_batch_put_end_items_total` | **588** | **0** | 批量写 100% 进 Block 池，DP1/DP2/DP0 命中后零重复写 |
+| `master_put_start_requests_total` | **0** | **12** | 单 key 写 100% 进 SWA 池，零 `put_batch` 回退 |
+| `master_get_replica_list_requests_total` | **1,764** | **27** | 精确等于 `3 × 588` 与 `9 × 3`，3 次热请求 100% 跨卡命中 |
+| `master_*exist*_requests_total` | **1,791** | **36** | 精确等于 `9×(29+65+105)` 与 `9×2×2`（Cold+DP1+DP2 查询，DP0 走本地索引跳过） |
 
 ### 5.2 16 GiB Block 池满载驱逐隔离实测
 
@@ -112,7 +113,7 @@
 | +14.0 GiB（7.0 s） | `key_count=4,275`, `evictions=0` | `key_count=16`, `evictions=0` |
 | **+16.0 GiB（11.4 s，4,096 × 4 MiB）** | **`key_count=3,577`, `successful_evictions=3`, `evicted_keys=1,210`, `evicted_bytes=2,263,811,456`（2.11 GiB）** | **`key_count=16`（Δ=0）, `successful_evictions=0`, `evicted_keys=0`, `evicted_bytes=0`** |
 
-结论：Block 池触及 16 GiB 水位并触发 3 轮真实 LRU 驱逐（释放 2.11 GiB / 1,210 key）期间，SWA 池的 16 个常驻状态 key **零驱逐、零丢失、零波动**，完整证明双池隔离设计有效。
+结论：Block 池触及 16 GiB 水位并触发 3 轮真实 LRU 驱逐（释放 2.11 GiB / 1,210 key）期间，SWA 池常驻状态 key **零驱逐、零丢失、零波动**，完整证明双池隔离设计有效。
 
 ---
 
@@ -128,6 +129,9 @@
 3. **`be92663` — OpenSSL 3 动态库局部 `RTLD_GLOBAL` 预加载**（[`client.py`](../../backends/mooncake/client.py)、[`serve_dual_pool_hook.py`](./serve_dual_pool_hook.py)）：
    - 在 `torch`/`torch_npu` 之后导入 `mooncake.store` 会触发 `libldap.so.2: undefined symbol: EVP_md2, version OPENSSL_3.0.0`，而将系统 `libcrypto.so.3` 写入全局 `LD_PRELOAD` 会破坏 conda Python 的 `_ssl` 模块；
    - 新增 `_preload_openssl_globally()`，仅在 `_ensure_npu_acl_context()` 之后、`from mooncake.store import MooncakeDistributedStore` 之前按 `ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)` 预加载 `/usr/lib64/libcrypto.so.3` 与 `/usr/lib64/libssl.so.3`（目标路径缺失时静默忽略 `OSError`）。
+4. **`dbee046` — 零侵入补挂上游漏注册的 `ext_kvstore_exists` 并加固 `batch_is_exist` 返回值**（[`serve_dual_pool_hook.py`](./serve_dual_pool_hook.py)）：
+   - **上游根因**：`/home/ma-user/AscendCloud/DeepInfer/prefix_cache_worker_hook.py:442` 定义了 `ext_kvstore_exists(self, keys)`，但第 `1068–1073` 行的 `attach_worker_prefix_hooks(cls)` 只注册了 5 个方法，漏写了 `setattr(cls, "ext_kvstore_exists", ext_kvstore_exists)`。结果 `serve.py:446` 调用 `self.engine._run_workers("ext_kvstore_exists", keys=keys)` 时每次都抛 `AttributeError`，并被 `external_kvstore.py:110` 的 `except Exception: flags = []` 静默吞掉，导致跨 DP rank 的 L2 查找全部退回 Cold 重算；
+   - **零侵入修复**：在 `serve_dual_pool_hook.py` 中幂等包装 `attach_worker_prefix_hooks(cls)` 并在原函数执行后补挂 `ext_kvstore_exists`（同时对已在 `sys.modules` 中的 `deepinfer.worker.base.WorkerBase` / `deepinfer.worker.worker.Worker` 立即回补）；在 `DualPoolMooncakeProxy.batch_is_exist()` 中将负数错误码计入 `exists_errors` 并规范为 `0`，避免上游 `[bool(h) for h in hits]` 将负数错误码误判为命中。
 
 ---
 
@@ -197,7 +201,7 @@ npu-smi info  # 确认 8 卡 HBM 已释放
 
 ### 7.4 零侵入双池挂载与必配环境变量
 
-无需修改 DeepInfer 源码，只要将 `hook_shim` 前置到 `PYTHONPATH` 并导出以下环境变量，[`hook_shim/sitecustomize.py`](./hook_shim/sitecustomize.py) 会自动拦截主进程及所有 `multiprocessing.spawn` Worker 中的 `prefix_cache_worker_hook._get_mooncake_client`：
+无需修改 DeepInfer 源码，只要将 `hook_shim` 前置到 `PYTHONPATH` 并导出以下环境变量，[`hook_shim/sitecustomize.py`](./hook_shim/sitecustomize.py) 会自动拦截主进程及所有 `multiprocessing.spawn` Worker 中的 `prefix_cache_worker_hook._get_mooncake_client`，并自动补挂上游缺失的 `Worker.ext_kvstore_exists`：
 
 ```bash
 export HOST_IP=<本机非环回IP>
@@ -231,7 +235,7 @@ export MOONCAKE_SEGMENT_BYTES=0
 
 ### 7.5 一键复现 Phase 3 全流程
 
-使用 [`scripts/eval_a5_phase3.sh`](./scripts/eval_a5_phase3.sh) 可一键完成「干净重启双池 + 8 卡 `serve.py` → 4.5k/10k/16k × 3 轮 TTFT 与精确召回基准 → `put_batch` 零回退与双池指标核验 → >16 GiB Block 池灌满驱逐隔离验证」：
+使用 [`scripts/eval_a5_phase3.sh`](./scripts/eval_a5_phase3.sh) 可一键完成「干净重启双池 + 8 卡 `serve.py` → 4.5k/10k/16k × 3 轮 TTFT、精确召回与逐请求双池 Master 增量基准 → `put_batch` 零回退与双池指标核验 → >16 GiB Block 池灌满驱逐隔离验证」：
 
 ```bash
 # 先做配置与命令干跑核验（不重启服务、不占 NPU）
@@ -252,6 +256,6 @@ bash kvcm/kvcm/engines/deepinfer/scripts/eval_a5_phase3.sh
 
 ## 8. 后续演进建议
 
-1. **L2 读路径性能剖析（高收益）**：在 8 卡在线服务上开启 `KVSTORE_DEBUG=1`，拆解 Hot-L2 的 `probe / get / H2D / bounded_replay` 分段耗时，定位 17.3 MB 载荷在 2.0 GiB/s 传输能力下端到端耗时 ~2.5–3.3 s 以及 DP1 / DP2 路径不对称的根因。
-2. **HIXL/UB 切换复测**：在 CANN 与宿主机驱动版本对齐的镜像（如 CANN 9.3.0）上，将 `PROTOCOL=ascend` 复跑 [`eval_a5_phase3.sh`](./scripts/eval_a5_phase3.sh)。
+1. **上游 DeepInfer 修复反馈**：将 `prefix_cache_worker_hook.py:1068` 漏挂 `ext_kvstore_exists` 的缺陷同步反馈给 DeepInfer 上游；在此之前，[`serve_dual_pool_hook.py`](./serve_dual_pool_hook.py)（`dbee046`）已实现零侵入自动兜底，不依赖改上游源码。
+2. **HIXL/UB 切换复测**：在 CANN 与宿主机驱动版本对齐的新机器/镜像（如 CANN 9.3.0 / `vllm-ascend:v0.34.0rc1-a5`）上，使用 [`eval_a5_phase3.sh`](./scripts/eval_a5_phase3.sh) 将 `PROTOCOL=ascend` 一键复测。
 3. **主 KV 切 NoF-only SSD**：按 [DESIGN.md](./DESIGN.md) 与 [`scripts/presets/block_nof_ssd.env`](./scripts/presets/block_nof_ssd.env) 推进主 KV 池 NoF-only SSD（`replica_num=0, nof_replica_num=1`）验证，SWA 池继续保持 DRAM。

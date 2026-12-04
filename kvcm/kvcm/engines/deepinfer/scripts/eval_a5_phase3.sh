@@ -252,7 +252,7 @@ source_cann_env_safely() {
 wait_for_serve_ready() {
   local timeout_s="$1"
   log_info "waiting up to ${timeout_s}s for 8-card serve.py (Router :${SERVE_PORT}, DP0..DP2 :${DP_BASE_PORT}..$((DP_BASE_PORT + 2)))"
-  "$PYTHON_BIN" - "$SERVE_PORT" "$DP_BASE_PORT" "$SERVE_LOG" "$SERVE_PIDFILE" "$timeout_s" <<'PY'
+  "$PYTHON_BIN" -u - "$SERVE_PORT" "$DP_BASE_PORT" "$SERVE_LOG" "$SERVE_PIDFILE" "$timeout_s" <<'PY'
 import os
 import socket
 import sys
@@ -301,18 +301,25 @@ def port_ready(port: int) -> bool:
 
 while time.monotonic() < deadline:
     if not pid_alive():
-        print(f"ERROR: serve.py exited prematurely; check {serve_log}", file=sys.stderr)
+        print(f"ERROR: serve.py exited prematurely; check {serve_log}", file=sys.stderr, flush=True)
         raise SystemExit(1)
     if all(port_ready(p) for p in ports):
         ready_count = 0
         if os.path.isfile(serve_log):
             text = open(serve_log, encoding="utf-8", errors="replace").read()
             ready_count = text.count("[ExtKVStore] ready=True")
-        print(f"[deepinfer-eval] serve.py ready on ports {ports} ([ExtKVStore] ready=True count={ready_count})")
+        print(
+            f"[deepinfer-eval] serve.py ready on ports {ports} ([ExtKVStore] ready=True count={ready_count})",
+            flush=True,
+        )
         raise SystemExit(0)
     time.sleep(3)
 
-print(f"ERROR: serve.py did not become ready within {timeout_s}s; check {serve_log}", file=sys.stderr)
+print(
+    f"ERROR: serve.py did not become ready within {timeout_s}s; check {serve_log}",
+    file=sys.stderr,
+    flush=True,
+)
 raise SystemExit(1)
 PY
 }
@@ -402,7 +409,9 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "$SKIP_BENCH" != "1" ]]; then
   log_info "=== Step 2: Running ${CONTEXT_SPECS} x ${TRIALS} trials TTFT & exact recall benchmark ==="
-  "$PYTHON_BIN" - "$DP_BASE_PORT" "$CONTEXT_SPECS" "$TRIALS" "$BENCH_MAX_TOKENS" "$EVAL_LOG_DIR/bench_results.json" <<'PY'
+  "$PYTHON_BIN" -u - \
+    "$DP_BASE_PORT" "$CONTEXT_SPECS" "$TRIALS" "$BENCH_MAX_TOKENS" \
+    "$BLOCK_ADMIN_URL" "$SWA_ADMIN_URL" "$EVAL_LOG_DIR/bench_results.json" <<'PY'
 import json
 import secrets
 import statistics
@@ -415,7 +424,9 @@ dp_base = int(sys.argv[1])
 specs_raw = sys.argv[2]
 trials = int(sys.argv[3])
 max_tokens = int(sys.argv[4])
-out_path = sys.argv[5]
+block_admin_url = sys.argv[5]
+swa_admin_url = sys.argv[6]
+out_path = sys.argv[7]
 
 tiers = []
 for item in specs_raw.split(","):
@@ -430,6 +441,57 @@ dp_urls = {
     "DP1": f"http://127.0.0.1:{dp_base + 1}",
     "DP2": f"http://127.0.0.1:{dp_base + 2}",
 }
+
+
+def scrape_pool_counters(base_url: str) -> dict[str, int]:
+    metrics_url = base_url.rstrip("/") + "/metrics"
+    body = urllib.request.urlopen(metrics_url, timeout=5).read().decode("utf-8", errors="replace")
+    exist_direct = 0.0
+    exist_items = 0.0
+    exist_batch = 0.0
+    get_total = 0.0
+    bput_total = 0.0
+    put_total = 0.0
+    for line in body.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        name = parts[0].split("{", 1)[0]
+        try:
+            val = float(parts[-1])
+        except ValueError:
+            continue
+        if name == "master_get_replica_list_requests_total":
+            get_total = val
+        elif name == "master_batch_put_end_items_total":
+            bput_total = val
+        elif name == "master_put_start_requests_total":
+            put_total = val
+        elif "exist" in name and "fail" not in name:
+            if name.endswith("_requests_total") and "batch" not in name:
+                exist_direct += val
+            elif name.endswith("_items_total"):
+                exist_items += val
+            elif name.endswith("_requests_total"):
+                exist_batch += val
+    if exist_direct > 0:
+        exist_val = exist_direct
+    elif exist_items > 0:
+        exist_val = exist_items
+    else:
+        exist_val = exist_batch
+    return {
+        "exist": int(round(exist_val)),
+        "get": int(round(get_total)),
+        "bput": int(round(bput_total)),
+        "put": int(round(put_total)),
+    }
+
+
+def delta_counters(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
+    return {k: after[k] - before[k] for k in ("exist", "get", "bput", "put")}
 
 
 def detect_model_name(base_url: str) -> str:
@@ -534,7 +596,7 @@ def stream_request(base_url: str, model_name: str, prompt: str) -> tuple[float, 
 
 
 model_name = detect_model_name(dp_urls["DP0"])
-print(f"[deepinfer-eval] benchmarking model={model_name} on {dp_urls}")
+print(f"[deepinfer-eval] benchmarking model={model_name} on {dp_urls}", flush=True)
 
 results = {"model": model_name, "tiers": {}}
 total_checks = 0
@@ -549,46 +611,67 @@ for label, n_segs in tiers:
         prompt = build_prompt(tag, n_segs, code, budget)
 
         steps = [
-            ("cold_dp0", dp_urls["DP0"]),
-            ("hot_l2_dp1", dp_urls["DP1"]),
-            ("hot_l2_dp2", dp_urls["DP2"]),
-            ("hot_l1_dp0", dp_urls["DP0"]),
+            ("cold_dp0", "Cold(DP0)", dp_urls["DP0"]),
+            ("hot_l2_dp1", "Hot-L2(DP1)", dp_urls["DP1"]),
+            ("hot_l2_dp2", "Hot-L2(DP2)", dp_urls["DP2"]),
+            ("hot_dp0", "Hot-DP0", dp_urls["DP0"]),
         ]
         rec = {"trial": t, "summary_code": code, "budget": budget}
-        for name, url in steps:
+        for name, disp, url in steps:
+            blk_before = scrape_pool_counters(block_admin_url)
+            swa_before = scrape_pool_counters(swa_admin_url)
             ttft_ms, text = stream_request(url, model_name, prompt)
+            blk_after = scrape_pool_counters(block_admin_url)
+            swa_after = scrape_pool_counters(swa_admin_url)
+            blk_d = delta_counters(blk_before, blk_after)
+            swa_d = delta_counters(swa_before, swa_after)
             ok = (code in text) and (budget in text or budget.replace(",", "") in text)
             total_checks += 1
             if ok:
                 passed_checks += 1
-            rec[name] = {"ttft_ms": round(ttft_ms, 1), "recall_ok": ok, "output": text.strip()}
+            rec[name] = {
+                "ttft_ms": round(ttft_ms, 1),
+                "recall_ok": ok,
+                "output": text.strip(),
+                "block_delta": blk_d,
+                "swa_delta": swa_d,
+            }
+            print(
+                f"[bench {label} T{t} {disp}] ttft={ttft_ms:.1f}ms recall={ok} | "
+                f"Blk(ex+{blk_d['exist']}, get+{blk_d['get']}, bput+{blk_d['bput']}, put+{blk_d['put']}) "
+                f"SWA(ex+{swa_d['exist']}, get+{swa_d['get']}, bput+{swa_d['bput']}, put+{swa_d['put']})",
+                flush=True,
+            )
         tier_records.append(rec)
+        trial_recall = sum(int(rec[k]["recall_ok"]) for k, _, _ in steps)
         print(
-            f"[bench {label} T{t}] "
+            f"[bench {label} T{t} SUMMARY] "
             f"Cold(DP0)={rec['cold_dp0']['ttft_ms']:.1f}ms "
             f"Hot-L2(DP1)={rec['hot_l2_dp1']['ttft_ms']:.1f}ms "
             f"Hot-L2(DP2)={rec['hot_l2_dp2']['ttft_ms']:.1f}ms "
-            f"Hot-L1(DP0)={rec['hot_l1_dp0']['ttft_ms']:.1f}ms "
-            f"recall={sum(int(rec[k]['recall_ok']) for k, _ in steps)}/4"
+            f"Hot-DP0={rec['hot_dp0']['ttft_ms']:.1f}ms "
+            f"recall={trial_recall}/4",
+            flush=True,
         )
 
     cold_med = statistics.median(r["cold_dp0"]["ttft_ms"] for r in tier_records)
-    l2_med = statistics.median(
-        [r["hot_l2_dp1"]["ttft_ms"] for r in tier_records]
-        + [r["hot_l2_dp2"]["ttft_ms"] for r in tier_records]
-    )
-    l1_med = statistics.median(r["hot_l1_dp0"]["ttft_ms"] for r in tier_records)
+    dp1_med = statistics.median(r["hot_l2_dp1"]["ttft_ms"] for r in tier_records)
+    dp2_med = statistics.median(r["hot_l2_dp2"]["ttft_ms"] for r in tier_records)
+    dp0_med = statistics.median(r["hot_dp0"]["ttft_ms"] for r in tier_records)
     results["tiers"][label] = {
         "segments": n_segs,
         "median_cold_ms": round(cold_med, 1),
-        "median_hot_l2_ms": round(l2_med, 1),
-        "median_hot_l1_ms": round(l1_med, 1),
+        "median_hot_l2_dp1_ms": round(dp1_med, 1),
+        "median_hot_l2_dp2_ms": round(dp2_med, 1),
+        "median_hot_dp0_ms": round(dp0_med, 1),
         "trials": tier_records,
     }
     print(
         f"[bench {label} MEDIAN] Cold={cold_med:.1f}ms | "
-        f"Hot-L2={l2_med:.1f}ms ({cold_med / l2_med:.2f}x) | "
-        f"Hot-L1={l1_med:.1f}ms ({cold_med / l1_med:.2f}x)"
+        f"Hot-L2(DP1)={dp1_med:.1f}ms ({cold_med / dp1_med:.2f}x) | "
+        f"Hot-L2(DP2)={dp2_med:.1f}ms ({cold_med / dp2_med:.2f}x) | "
+        f"Hot-DP0={dp0_med:.1f}ms ({cold_med / dp0_med:.2f}x)",
+        flush=True,
     )
 
 results["recall_passed"] = passed_checks
@@ -596,9 +679,12 @@ results["recall_total"] = total_checks
 with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(results, fh, indent=2, ensure_ascii=False)
 
-print(f"[deepinfer-eval] exact recall total: {passed_checks}/{total_checks} (saved to {out_path})")
+print(
+    f"[deepinfer-eval] exact recall total: {passed_checks}/{total_checks} (saved to {out_path})",
+    flush=True,
+)
 if passed_checks != total_checks:
-    print("ERROR: exact recall check failed!", file=sys.stderr)
+    print("ERROR: exact recall check failed!", file=sys.stderr, flush=True)
     raise SystemExit(1)
 PY
 else
@@ -609,7 +695,7 @@ fi
 # Step 3: Verify `put_batch unavailable count == 0` & dual-pool Master metrics
 # ---------------------------------------------------------------------------
 log_info "=== Step 3: Verifying put_batch unavailable count == 0 & dual-pool Master metrics ==="
-"$PYTHON_BIN" - "$SERVE_LOG" "$BLOCK_ADMIN_URL" "$SWA_ADMIN_URL" "$EVAL_LOG_DIR/metrics_after_bench.json" "$SKIP_BENCH" <<'PY'
+"$PYTHON_BIN" -u - "$SERVE_LOG" "$BLOCK_ADMIN_URL" "$SWA_ADMIN_URL" "$EVAL_LOG_DIR/metrics_after_bench.json" "$SKIP_BENCH" <<'PY'
 import json
 import os
 import re
@@ -623,9 +709,13 @@ if os.path.isfile(serve_log):
     text = open(serve_log, encoding="utf-8", errors="replace").read()
     put_batch_unavail = len(re.findall(r"put_batch\s+unavailable", text, flags=re.IGNORECASE))
 
-print(f"[metrics] put_batch unavailable count = {put_batch_unavail} (log={serve_log})")
+print(f"[metrics] put_batch unavailable count = {put_batch_unavail} (log={serve_log})", flush=True)
 if put_batch_unavail != 0:
-    print(f"ERROR: expected put_batch unavailable count == 0, got {put_batch_unavail}", file=sys.stderr)
+    print(
+        f"ERROR: expected put_batch unavailable count == 0, got {put_batch_unavail}",
+        file=sys.stderr,
+        flush=True,
+    )
     raise SystemExit(1)
 
 METRIC_KEYS = (
@@ -641,8 +731,12 @@ METRIC_KEYS = (
 
 
 def scrape_metrics(base_url: str) -> dict[str, float]:
-    body = urllib.request.urlopen(f"{base_url.rstrip('/')}/metrics", timeout=5).read().decode("utf-8", errors="replace")
+    metrics_url = base_url.rstrip("/") + "/metrics"
+    body = urllib.request.urlopen(metrics_url, timeout=5).read().decode("utf-8", errors="replace")
     vals: dict[str, float] = {k: 0.0 for k in METRIC_KEYS}
+    exist_direct = 0.0
+    exist_items = 0.0
+    exist_batch = 0.0
     for line in body.splitlines():
         if not line or line.startswith("#"):
             continue
@@ -650,11 +744,25 @@ def scrape_metrics(base_url: str) -> dict[str, float]:
         if len(parts) < 2:
             continue
         name = parts[0].split("{", 1)[0]
+        try:
+            v = float(parts[-1])
+        except ValueError:
+            continue
         if name in vals:
-            try:
-                vals[name] = float(parts[-1])
-            except ValueError:
-                pass
+            vals[name] = v
+        elif "exist" in name and "fail" not in name:
+            if name.endswith("_requests_total") and "batch" not in name:
+                exist_direct += v
+            elif name.endswith("_items_total"):
+                exist_items += v
+            elif name.endswith("_requests_total"):
+                exist_batch += v
+    if exist_direct > 0:
+        vals["master_exist_requests_total"] = exist_direct
+    elif exist_items > 0:
+        vals["master_exist_requests_total"] = exist_items
+    else:
+        vals["master_exist_requests_total"] = exist_batch
     return vals
 
 
@@ -668,18 +776,20 @@ snapshot = {
 with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(snapshot, fh, indent=2)
 
-print("[metrics] Block Master:", json.dumps(block_m))
-print("[metrics] SWA Master  :", json.dumps(swa_m))
+print("[metrics] Block Master:", json.dumps(block_m), flush=True)
+print("[metrics] SWA Master  :", json.dumps(swa_m), flush=True)
 
 if skip_bench != "1":
     assert block_m["master_key_count"] > 0, f"expected Block master_key_count > 0, got {block_m}"
     assert block_m["master_batch_put_end_items_total"] > 0, f"expected Block batch_put_end_items > 0, got {block_m}"
     assert block_m["master_put_start_requests_total"] == 0, f"expected Block put_start == 0, got {block_m}"
+    assert block_m["master_get_replica_list_requests_total"] > 0, f"expected Block get_replica_list > 0, got {block_m}"
     assert swa_m["master_key_count"] > 0, f"expected SWA master_key_count > 0, got {swa_m}"
     assert swa_m["master_batch_put_start_requests_total"] == 0, f"expected SWA batch_put_start == 0, got {swa_m}"
     assert swa_m["master_put_start_requests_total"] > 0, f"expected SWA put_start > 0, got {swa_m}"
+    assert swa_m["master_get_replica_list_requests_total"] > 0, f"expected SWA get_replica_list > 0, got {swa_m}"
 
-print(f"[metrics] dual-pool routing & zero-fallback checks PASSED (saved to {out_path})")
+print(f"[metrics] dual-pool routing & zero-fallback checks PASSED (saved to {out_path})", flush=True)
 PY
 
 # ---------------------------------------------------------------------------
@@ -687,7 +797,7 @@ PY
 # ---------------------------------------------------------------------------
 if [[ "$SKIP_EVICTION" != "1" ]]; then
   log_info "=== Step 4: Flooding ${EVICTION_TARGET_GIB} GiB into Block pool to verify eviction isolation ==="
-  PYTHONPATH="${KVCM_DIR}:${PYTHONPATH:-}" "$PYTHON_BIN" - \
+  PYTHONPATH="${KVCM_DIR}:${PYTHONPATH:-}" "$PYTHON_BIN" -u - \
     "$HOST_IP" "$EVICTION_CLIENT_PORT" "$BLOCK_MASTER_ADDR" "$BLOCK_ADMIN_URL" "$SWA_ADMIN_URL" \
     "$PROTOCOL" "$DEVICE_NAME" "$EVICTION_TARGET_GIB" "$EVICTION_CHUNK_MIB" \
     "$EVICTION_LOCAL_BUF_MIB" "$EVICTION_ASCEND_DEVICE" "$EVAL_LOG_DIR/eviction_results.json" <<'PY'
@@ -748,8 +858,8 @@ def scrape_eviction_metrics(base_url: str) -> dict[str, float]:
 
 before_block = scrape_eviction_metrics(block_admin_url)
 before_swa = scrape_eviction_metrics(swa_admin_url)
-print("[evict] BEFORE block:", json.dumps(before_block))
-print("[evict] BEFORE swa  :", json.dumps(before_swa))
+print("[evict] BEFORE block:", json.dumps(before_block), flush=True)
+print("[evict] BEFORE swa  :", json.dumps(before_swa), flush=True)
 
 # 1. Initialize NPU ACL context (prevents EE1001: ctx is NULL on mooncake-transfer-engine-npu)
 try:
@@ -761,9 +871,9 @@ try:
     npu = getattr(torch, "npu", None)
     if npu is not None and callable(getattr(npu, "set_device", None)):
         npu.set_device(ascend_dev)
-        print(f"[evict] initialized NPU ACL context on npu:{ascend_dev}")
+        print(f"[evict] initialized NPU ACL context on npu:{ascend_dev}", flush=True)
 except Exception as exc:
-    print(f"[evict] note: torch.npu.set_device skipped ({exc})")
+    print(f"[evict] note: torch.npu.set_device skipped ({exc})", flush=True)
 
 # 2. Preload system OpenSSL 3 with RTLD_GLOBAL before importing mooncake.store
 try:
@@ -777,7 +887,7 @@ except Exception:
             loaded_libs.append(lib_path)
         except OSError:
             pass
-print(f"[evict] OpenSSL RTLD_GLOBAL preloaded: {loaded_libs}")
+print(f"[evict] OpenSSL RTLD_GLOBAL preloaded: {loaded_libs}", flush=True)
 
 from mooncake.store import MooncakeDistributedStore
 
@@ -815,7 +925,11 @@ try:
         if written_chunks % 512 == 0 or written_chunks == num_chunks:
             elapsed = time.perf_counter() - t0
             gib = (written_chunks * chunk_bytes) / (1024 ** 3)
-            print(f"[evict] progress: {gib:.2f} GiB ({written_chunks}/{num_chunks}) in {elapsed:.2f}s ({gib / max(elapsed, 1e-6):.2f} GiB/s)")
+            rate = gib / max(elapsed, 1e-6)
+            print(
+                f"[evict] progress: {gib:.2f} GiB ({written_chunks}/{num_chunks}) in {elapsed:.2f}s ({rate:.2f} GiB/s)",
+                flush=True,
+            )
 finally:
     try:
         store.unregister_buffer(ptr)
@@ -831,8 +945,8 @@ total_gib = (written_chunks * chunk_bytes) / (1024 ** 3)
 after_block = scrape_eviction_metrics(block_admin_url)
 after_swa = scrape_eviction_metrics(swa_admin_url)
 
-print("[evict] AFTER  block:", json.dumps(after_block))
-print("[evict] AFTER  swa  :", json.dumps(after_swa))
+print("[evict] AFTER  block:", json.dumps(after_block), flush=True)
+print("[evict] AFTER  swa  :", json.dumps(after_swa), flush=True)
 
 summary = {
     "written_gib": round(total_gib, 3),
@@ -854,10 +968,12 @@ assert block_evicted_keys > 0, f"expected Block master_evicted_key_count > 0, go
 assert swa_evicted_keys == 0, f"expected SWA master_evicted_key_count == 0, got {after_swa}"
 assert swa_key_delta == 0, f"expected SWA master_key_count delta == 0, got delta={swa_key_delta} (before={before_swa}, after={after_swa})"
 
+evicted_gib = after_block["master_evicted_size"] / (1024 ** 3)
+swa_final_keys = int(after_swa["master_key_count"])
 print(
     f"[evict] ISOLATION PASSED: Block evicted_keys={int(block_evicted_keys)} "
-    f"({after_block['master_evicted_size'] / (1024 ** 3):.2f} GiB), "
-    f"SWA evicted_keys=0, SWA key_count={int(after_swa['master_key_count'])} (delta=0)"
+    f"({evicted_gib:.2f} GiB), SWA evicted_keys=0, SWA key_count={swa_final_keys} (delta=0)",
+    flush=True,
 )
 PY
 else
