@@ -10,6 +10,7 @@
   - §3 demote / promote：停保活 → 满 lease TTL → admin 确认盘副本
   - 协议：`SubmitIntent` 仍是前缀 × 目标；执行走 `PromoteFlow(target=)`。move / pin / demote / remove 无独立 intent
   - §4 retain / release：副本挂在谁身上；无保留身份注册
+  - §5 打散与链路：打散是不同 block 搬到不同 client（跟 protocol 无关）；切片是同一 client 内不同 block 走不同链路（需多协议 buffer，昇腾不支持）
   - 未决（summary）：P3 源前缀增长；P9 copy 取消
 - **版本基线**：mooncake **v0.3.13.post1**（master / client 同版本）
 - 版本锚点
@@ -1241,3 +1242,183 @@ soft pin 真机的环境、ABI/链接问题、用例结果与未覆盖项见
     - 常规删除不用 force：被拒就等 lease 过期（测试床 11s）再删
 - **kvcm 的 remove 只做全局删，不支持 target**：`BatchRemove` 按 key 删全部副本；`BatchReplicaClear` 需要 key 的 client_id（kvcm 一般不是写入者）且 active lease 会 skip，不能作为 kvcm 的按 target 删除通道。target 级删除要等池侧新增按 seg 删除的 RPC，不在 remove 上开参数。
 - **收尾责任**：remove 后 kvcm 清自己台账 + 索引条目同步清（池副本删除事件通道缺失，D1 F10/F14；llm-d 幽灵条目同坑）
+
+## §5 打散与链路
+
+### 两个不同的场景
+
+1. **打散**：引擎已经把 KV 写到某个 client 的 DRAM 了，kvcm 把不同 block 搬到不同 client。目标是**多个 client**。
+2. **切片**：同一段前缀（ABCD）发到**一个** client，但传输中 AC 走链路 X、BD 走链路 Y。
+
+关键差别：打散的目标是多个 client，切片的目标是一个 client；切片的分流发生在**目标 segment 内部的 buffer** 上。
+
+| | 打散 | 切片 |
+|---|---|---|
+| 源 | 引擎已写好的 DRAM | 引擎已写好的 DRAM |
+| 目标 | 多个 client（多个 seg） | **一个 client**（一个 seg） |
+| 分流依据 | 选哪个 seg | 数据落在 seg 内哪个 buffer |
+| 跟 protocol 的关系 | 无关（client 各自配了什么就是什么） | 直接依赖（必须多 protocol buffer） |
+| 昇腾能做吗 | 能 | 不能（白名单不含 ascend/ub） |
+
+### 例子：前缀 ABCD
+
+**打散**：引擎把 ABCD 写到了 client-0 的 DRAM，kvcm 把 A、C 搬到 client-1、B、D 搬到 client-2。两个目标 client，读时两路并发。
+
+```mermaid
+flowchart LR
+    S0["client-0 的 DRAM<br/>A B C D（引擎刚写完）"]
+    S0 -->|"搬 A、C"| T1["client-1 的 DRAM<br/>A, C"]
+    S0 -->|"搬 B、D"| T2["client-2 的 DRAM<br/>B, D"]
+    T1 -.->|"读时并发"| E["引擎 HBM"]
+    T2 -.->|"读时并发"| E
+```
+
+**切片**：ABCD 发到 client-1（**一个**目标），但 A、C 的数据走链路 X 写进 client-1 seg 里 protocol=X 的 buffer，B、D 走链路 Y 写进 protocol=Y 的 buffer。
+
+```mermaid
+flowchart LR
+    S0["client-0 的 DRAM<br/>A B C D"]
+    S0 -->|"A、C 走链路 X"| B1["client-1 seg<br/>buffer(protocol=X)<br/>地址区间 [a1, a2)"]
+    S0 -->|"B、D 走链路 Y"| B2["client-1 seg<br/>buffer(protocol=Y)<br/>地址区间 [b1, b2)（与上一段不重叠）"]
+```
+
+目标只有一个 client，但它的 segment 里注册了两段**地址不重叠**的 buffer，分别在不同 protocol 上。AC 的数据落在 X 那段、BD 落在 Y 那段——**写进去就在那里，没有「先写 buffer 再搬进 DRAM」这一跳，buffer 就是目标内存**。
+
+**这个能力的前提是「一个 segment 能注册多 protocol 的 buffer」**。`SegmentDesc` 在内存里 `protocol` 是逗号分隔字符串（`selectTransport` 用 `find(',')` 判断，`multi_transport.cpp:764`），编码成 JSON 时是数组（`transfer_metadata.cpp:501` 的 `protocolJSON`）；每个 buffer 带自己的 `protocol` 字段（`:472`）。
+
+**前提二**：调用方要把 AC 和 BD 拆成不同 `TransferRequest`，因为 `selectTransport` 是「选一条」不是「切一刀」——一个 request 只路由到一条 transport。
+
+**注意**：同一段地址重复注册多个 protocol 时，`selectTransport` 按固定优先级只留一条（`hylink` 5 > `hip`/`maca`/`musa`/`shm` 4 > `cxl` 3 > `rdma` 2 > `tcp` 1），**不会**把 AC 和 BD 拆开。要拆分必须靠地址不重叠的两段 buffer。
+
+昇腾上做不到：多协议白名单（`transfer_metadata.cpp:526-534`）不含 `ascend`/`ub`，组合会直接报 `Unsupported multi-protocol combination`。
+
+### 5.1 打散
+
+#### 读侧已支持多源
+
+引擎加载走 `mooncake_backend.py::get` → `store.batch_get_into_multi_buffers(keys, addrs, sizes)`。
+
+`real_client.cpp::batch_get_into_multi_buffers_internal` 对每个 key 单独查元数据、单独选副本，把请求收进 `pending_transfers`，最后统一 `future.get()`（`client_service.cpp:1828`）。不同 key 可以来自不同机器，天然并发，不同 key 各走各的链路。
+
+每个 key 只读一个副本，选哪个由 `SelectBestReplica`（`real_client.cpp:7572` → `replica_selection.h`）决定：
+
+- 优先级：本地 MEMORY > 本地 NOF > 远程 MEMORY > 远程 NOF > LOCAL_DISK > DFS > DISK；
+- 多个远程 MEMORY 副本时，默认取 master 返回的第一个；开 `MC_STORE_REPLICA_SCORING=1` 后走 `PickBestRemoteMemory` 按评分选，内置评分只看 protocol（rdma=0、tcp=1、未知=2）。
+
+**同一 key 的多副本不会同时被读。** `FindFirstCompleteReplica` / `SelectBestReplica` 都是单选。
+
+#### 写侧已支持 per-key 目标
+
+`Client::Copy(key, targets)` → `CreateCopyTask(key, targets)`，`targets` 是 seg 名列表。kvcm 的 `create_copy_task(key, targets)`（`backends/mooncake/client.py:192`）逐 key 提交，每个 key 各自给 targets。
+
+「key 0 去 segA、key 1 去 segB」在提交层已经支持，不需要改 Mooncake。move 同理（`create_move_task(key, source, target)`）。
+
+引擎自己 put 时也可以用 `ReplicateConfig.preferred_segments`（`replica.h:114`），master 的 `Allocate` 优先从这些 seg 分配（`master_service.cpp:4716-4755`）。
+
+#### 打散的收益边界
+
+- 加载时间取各源的最大值，不是求和；前提是各源带宽接近、目标端能吃下多路；
+- 目的 client 数超过目标端接收能力后不再加速；
+- 池容量：`move` 打散不增加副本总数（源删、目标增，总数不变）；`copy` 打散会增加（每 key 多一份），按 copy 的代价算。
+
+#### 打散跟 protocol 无关
+
+打散只决定「哪个 block 去哪个 client」，不涉及链路的挑选。每个 client 的 protocol 是它在 `MountSegment` 时确定的属性，分配决策不需要看它。
+
+链路的差别是打散的**副作用**而非目的：不同 client 可能配了不同 protocol，于是打散之后读的时候自然走了不同链路。但即使所有 client 都是 `ascend`，打散依然有效——收益来自多源并发，不是多链路。
+
+#### 打散计划要带的输入
+
+| 输入 | 从哪来 | 用途 |
+|---|---|---|
+| 前缀展开的 key 列表 | `keys_for_tokens` | 待分配的对象 |
+| 候选目的 client | `InstanceDirectory` | 可选集合 |
+| 每个 client 的剩余容量 | `query_segment`（copy 前已有准入检查） | 避免超卖 |
+
+kvcm 看不到每链路当前负载：它只通过池的 RPC 拿容量事实，看不到 NIC 计数器或 TE 的传输队列。要按链路均衡就得从传输耗时反推（copy/promote 的 `_record_operation`），或由管理面注入权重——但那已经超出「打散」的范畴。
+
+#### 打散只能落在已挂载的 client 上
+
+目的 client 必须在池里挂过 segment，否则 `CreateCopyTask` 会因 `target_segment_not_mounted` 拒绝。已挂载集合由 `InstanceDirectory` 登记。
+
+#### kvcm 要改的两处
+
+**分配计划**。现在 `build_plan(keys, targets)`（`engines/vllm/keys.py:397`）按 `head_or_tp_rank` 分组，rank i 的 key → `targets[i]`，同一 rank 的所有 block 只能去同一个 seg。要按 key 打散需要多一个分组维度，输出 `[(key, seg)]`。
+
+**实例段登记**。`InstanceDirectory`（`instances.py:21`，`locate` 在 `:42`）现在一个实例登记一组 seg（`register` 拒绝重复登记）。打散需要能取到多个候选 client 各自的 seg。
+
+`--instance-segs` 的格式 `实例=seg0,seg1` 表达的是 rank 顺序，不表达分片，需相应扩展。
+
+### 5.2 切片的实现机制
+
+切片要求「一个目标 client，两条链路」。Mooncake 里的做法是**同一个 segment 注册多段地址不重叠、protocol 不同的 buffer**：
+
+- `SegmentDesc.buffers` 是 buffer 列表，每个 buffer 带自己的 `protocol` 字段（`transfer_metadata.cpp:472` 的 `bufferJSON["protocol"] = buffer.protocol`）；
+- 内存里 `SegmentDesc.protocol` 是逗号分隔字符串（`"rdma,hip"`），`selectTransport` 用 `find(',')` 判断是否多协议（`multi_transport.cpp:764`）；编码成 JSON 时是数组（`transfer_metadata.cpp:501` 的 `protocolJSON`）；
+- 传输时 `MultiTransport::selectTransport`（`multi_transport.cpp:735`）按每个 `TransferRequest` 的 `target_offset` 落在哪个 buffer 的地址区间，选那个 buffer 的 protocol 对应 transport。
+
+所以「ABCD 都发往 client-1，但 AC 走 X、BD 走 Y」的物理实现是：client-1 的 segment 里有两段地址不重叠的 buffer，一段注册在 protocol X、一段在 protocol Y；AC 的数据目标地址落在 X 那段，BD 落在 Y 那段。**写进去就在那里，buffer 就是目标内存**，没有后续搬运。
+
+**前提**：调用方要把 AC 和 BD 拆成不同的 `TransferRequest`，因为 `selectTransport` 是「选一条」不是「切一刀」——一个 request 只路由到一条 transport，跨 buffer 的 request 不会被内部切开。
+
+同一段地址重复注册多个 protocol 时，`selectTransport` 按固定优先级只留一条（`hylink` 5 > `hip`/`maca`/`musa`/`shm` 4 > `cxl` 3 > `rdma` 2 > `tcp` 1），**不会**按 block 拆开。所以切片必须靠地址不重叠的多段 buffer。
+
+这条分支在 `#ifdef ENABLE_MULTI_PROTOCOL` 里，默认 **OFF**（`mooncake-common/common.cmake:195`）。
+
+#### 昇腾做不到
+
+`encodeSegmentDesc`（`transfer_metadata.cpp:515-538`）对多协议组合有白名单：
+
+```cpp
+if (proto != "cxl" && proto != "tcp" && proto != "rdma" &&
+    proto != "hip" && proto != "hylink" && proto != "maca" &&
+    proto != "musa" && proto != "shm") {
+    is_multi_protocol = false;
+}
+```
+
+不在白名单里的组合直接报 `Unsupported multi-protocol combination`。**`ascend` 和 `ub` 都不在白名单里**，所以昇腾上无法让一个 segment 同时注册多种 protocol 的 buffer——切片做不到。
+
+这是昇腾侧的硬边界，不是设计取舍：要让同一目标同时用两条链路，得改 `encodeSegmentDesc` 的白名单和 `AscendDirectTransport` 的 per-buffer protocol 上报。
+
+#### 另一条路：双 TE 分离
+
+`ASCEND_GLOBAL_RESOURCE_CONFIG` 的 `store` 子对象给 Store TE 和 P2P TE 配不同协议（`utils.cpp:130-139`），两类流量各走各的链路。这是两个独立 TE，各自单协议——不是一次传输内部分流，和切片不是一回事。
+
+#### 用 layerwise 的 layer key 分链路？
+
+layerwise 有两条数据面，能不能分链路取决于走哪条：
+
+| 后端 | `layerwise_data_plane` | 对象粒度 | 能否按层分链路 |
+|---|---|---|---|
+| Mooncake（`mooncake_backend.py:314`） | `block_key` | 一个对象是整叠层，层是对象内的 range | 不能 |
+| MemCache（`memcache_backend.py:184`） | `gva` | `split_layers` 生效，每层是独立 key | 理论可以 |
+
+Mooncake 这条：`make_block_key` 的注释是「One object per stage-local layer stack」，读走 `batch_get_into_multi_buffer_ranges` 时 get session 建立时锁定单个副本（`real_client.cpp:6470` 的 `replicas.size() != 1` → `INVALID_REPLICA`），每层都读同一个。要按层分链路得先改对象布局。
+
+MemCache 这条：`LayerPoolKey`（`layerwise/metadata.py:17`）带 `layer_id`，每层确实是不同 key，`_build_lookup_keys`（`layerwise/pool_worker.py:638`）用 `split_layers` 生成。**但 kvcm 现在不生成这种 key**——`expand_store_keys` 的 `include_layers` 参数只有测试和 demo 传，生产路径不传。要做得先接上。
+
+三分法见 [layerwise-taxonomy.md](../../docs/research/vllm-ascend/layerwise-taxonomy.md)。
+
+### 5.3 运行期能不能改链路
+
+不能。三条路都堵死，逐条说为什么：
+
+**`TransferRequest::transport_hint`**（`transport.h:73`）。字段存在，注释写明 **TENT only**，classic TE 忽略。TENT 是 Mooncake 的另一套传输引擎，store 默认不走它。所以昇腾上用不上。
+
+**`mp_submitTransfer`**（`multi_transport.cpp:323`）。它能按调用方指定的 proto 选 transport，走 `mp_selectTransport`。但 **store 走的是 `submitTransfer`**，不是 `mp_` 那条——`mooncake-store/src/` 里零引用 `mp_submitTransfer`。要用得改 store 的提交路径。
+
+**`selectTransport`**（`multi_transport.cpp:755`）。store 实际走这条，它只看**目标 segment 声明的 protocol**，而这个字段在 `MountSegment` 时定、运行期不变。
+
+要换链路只能重启进程、换 `ASCEND_GLOBAL_RESOURCE_CONFIG`，或换一个不同 protocol 的目标 seg。
+
+**而且即使打通了也没必要。** 链路在**放置**时就已经确定，运行期再按请求指定一遍等于把放置决策从数据面重做，绕开 kvcm 的容量和去向管理。
+
+### 不做
+
+- 同一 client 的 segment 内按 block 分链路（切片需要多 protocol buffer，昇腾白名单不含 `ascend`/`ub`）；
+- 用 Mooncake layerwise 的 block_key 分链路（对象是整叠层，读侧 session 锁单副本）；
+- 运行时切换某个 client 的链路（协议在 `MountSegment` 时定）；
+- 按请求指定链路（store 读路径不走 `mp_submitTransfer`，`transport_hint` 只对 TENT 生效；且放置时已决定）；
+- 由 kvcm 按 offset 指定链路：kvcm 的接口只有 `(key, targets)`，`AllocateFrom(segment_name)` 也不接收 protocol 或地址区间；一个 key 的 copy 落在一段连续地址上，`selectTransport` 对它只选一条 transport；
+- 跨介质打散（copy/move 只在 DRAM seg 之间，SSD/DFS 不参与）。
