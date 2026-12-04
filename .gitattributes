@@ -1,0 +1,7 @@
+kvcm/kvcm/engines/deepinfer/scripts/* text eol=lf
+kvcm/kvcm/engines/deepinfer/scripts/presets/* text eol=lf
+kvcm/kvcm/engines/deepinfer/deploy/a5-build/*.sh text eol=lf
+kvcm/kvcm/engines/deepinfer/deploy/a5-build/compat/*.sh text eol=lf
+kvcm/kvcm/engines/deepinfer/deploy/a5-build/patches/*.patch text eol=lf
+*.sh text eol=lf
+*.env text eol=lf

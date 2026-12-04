@@ -1,0 +1,49 @@
+From: lake Phase 1D A5 Build Kit
+Subject: [PATCH 1/4] DeepGEMM-Ascend: honor DG_BISHENG_* env vars in runtime JIT
+
+DeepJIT resolves `$ASCEND_HOME_PATH/bin/bisheng` directly without consulting
+PATH, so build-time bisheng wrappers do not protect runtime DeepGEMM JIT from
+the Clang 15.0.5 + GCC 13/14 libstdc++ C++20 stl_pair.h / std::format conflict
+(DeepInfer Discussion #308, DeepGEMM-Ascend Issue #31).
+
+Read optional environment variables in `deep_gemm::init_jit`:
+  - DG_BISHENG_GCC_TOOLCHAIN  -> --gcc-toolchain=<path>
+  - DG_BISHENG_COMPAT_INCLUDE -> -include <path>
+  - DG_BISHENG_EXTRA_FLAGS    -> whitespace-delimited extra flags
+
+Target repo: vendor/DeepGEMM-Ascend (pinned at fd5d22d8 in DeepInfer@68f0edbe).
+
+diff --git a/csrc/jit/jit.hpp b/csrc/jit/jit.hpp
+--- a/csrc/jit/jit.hpp
++++ b/csrc/jit/jit.hpp
+@@ -3,6 +3,7 @@
+ #include <array>
+ #include <cstring>
+ #include <filesystem>
+ #include <memory>
++#include <sstream>
+ #include <string>
+ #include <type_traits>
+@@ -88,6 +89,22 @@ inline void init_jit(const std::string& version, const std::string& library_root
+         jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back(
+             "--cce-disable-vf-stack-reserved-ubuf");
+         jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back("-std=c++20");
++        if (const auto gcc_toolchain = deep_jit::get_env<std::string>("DG_BISHENG_GCC_TOOLCHAIN");
++            not gcc_toolchain.empty()) {
++            jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back(
++                "--gcc-toolchain=" + gcc_toolchain);
++        }
++        if (const auto compat_include = deep_jit::get_env<std::string>("DG_BISHENG_COMPAT_INCLUDE");
++            not compat_include.empty()) {
++            jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back("-include");
++            jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back(compat_include);
++        }
++        if (const auto extra_flags = deep_jit::get_env<std::string>("DG_BISHENG_EXTRA_FLAGS");
++            not extra_flags.empty()) {
++            std::istringstream iss(extra_flags);
++            for (std::string token; iss >> token;)
++                jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back(token);
++        }
+         if (deep_jit::get_env<bool>("DG_JIT_WITH_LINEINFO"))
+             jit_runtime->default_compiler_options.debug_info = true;
+         return jit_runtime;
