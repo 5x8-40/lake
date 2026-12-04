@@ -6,18 +6,18 @@
 
 ## 1. 目标与架构
 
-面向昇腾 A5（Ascend 950），基于官方 [`deepseek-ai/DeepInfer`](https://github.com/deepseek-ai/DeepInfer/tree/68f0edbe7f273b2465303b014a5b763b0d3643df)（调研基线 `68f0edb`），首版沿用官方 DeepSeek V4.1-Flash 目标模型与并行配置，不采用内部 fork。官方生产 KV 存储相关代码未完整公开，不能假定可复用 SSD/3FS connector、key 或磁盘格式。首版只用 DRAM：block KV（非 SWA 的分页 KV）与 SWA KV（sliding window attention 的窗口状态）分别由两套独立的 Mooncake Store 管理。暂不接入 kvcm bridge、本地 SSD 或 3FS；PD 分离由另一条适配线负责，本方案不处理。这里是 DeepInfer 专用部署，不改变 lake 主线的分层或 KV 类型约定。
+面向昇腾 A5（Ascend 950），基于官方 [`deepseek-ai/DeepInfer`](https://github.com/deepseek-ai/DeepInfer/tree/68f0edbe7f273b2465303b014a5b763b0d3643df)（调研基线 `68f0edb`），首版沿用官方 DeepSeek V4.1-Flash 目标模型与并行配置，不采用内部 fork。官方生产 KV 存储相关代码未完整公开，不能假定可复用 SSD/3FS connector、key 或磁盘格式。首版 block KV（非 SWA 的分页 KV）与 SWA KV（sliding window attention 的窗口状态）分别由两套独立的 Mooncake Store 管理。SWA 池挂内存 segment。主 KV 池可以只挂 NoF SSD segment，不挂内存 segment。不接入 kvcm bridge 或 3FS；PD 分离由另一条适配线负责，本方案不处理。这里是 DeepInfer 专用部署，不改变 lake 主线的分层或 KV 类型约定。
 
 ```text
 官方 DeepInfer（写侧复用保存 hook，读侧薄适配）
   ├─ 按引擎契约选择 block / SWA checkpoint，并决定恢复或重算
   ├─ 调度 NPU HBM ↔ host staging buffer 数据拷贝
   └─ 按 KV 类型选择 StorageBackend
-       ├─ block → Master A + Store Service A 挂载的 block DRAM
-       └─ SWA   → Master B + Store Service B 挂载的 SWA DRAM
+       ├─ block → Master A + Store Service A 挂载的 NoF SSD（可不挂内存）
+       └─ SWA   → Master B + Store Service B 挂载的 SWA 内存
 ```
 
-DeepInfer 决定存取时机、对象集合与如何重算；存储层只处理不透明字节。每个 Master 管本池的元数据、分配和淘汰，不转发 payload；数据在 worker client 与持有 DRAM segment 的 Store Service 之间经 Transfer Engine 搬运。worker 只持有两个纯 client（`global_segment_size=0`），不向任一池贡献本机内存；worker 退出不带走 Store Service 持有的副本。DRAM 不是持久化或故障恢复点。
+DeepInfer 决定存取时机、对象集合与如何重算；存储层只处理不透明字节。每个 Master 管本池的元数据、分配和淘汰，不转发 payload；数据在 worker client 与持有 segment 的 Store Service 之间经 Transfer Engine 搬运。worker 只持有两个纯 client（`global_segment_size=0`），不向任一池贡献本机内存；worker 退出不带走 Store Service 持有的副本。DRAM 不是持久化或故障恢复点。
 
 ### 1.1 运行与构建基线
 
@@ -45,16 +45,20 @@ DeepInfer 决定存取时机、对象集合与如何重算；存储层只处理�
 |---|---|---|
 | Store 控制面 | 独立 master RPC 地址、管理/metrics 端口 | 另一套 master RPC 地址、管理/metrics 端口 |
 | Transfer Engine 发现 | 初测可用 `P2PHANDSHAKE`；若使用集中 metadata service，使用本池独立实例或已验证的隔离命名空间 | 同规则；同机部署不得复用冲突的 transport endpoint/监听端口 |
-| 数据面 | 一组只向 A 注册的 DRAM segments；独立容量、lease、淘汰策略和传输配额 | 一组只向 B 注册的 DRAM segments；分别配置、计量和告警 |
-| 副本与落盘 | 单 DRAM 副本、不启用 Master HA；关闭 master/client 磁盘 offload，不配置 SSD/DFS | 同左；不借用 A 的空间 |
+| 数据面 | 只向 A 注册的 NoF SSD segment，不要求内存 segment；独立容量、lease、淘汰和传输配额 | 一组只向 B 注册的内存 segment；分别配置、计量和告警 |
+| 副本与落盘 | 单副本、不启用 Master HA；不把对象另写成文件 | 同左；不借用 A 的空间 |
 
 骨架中的 `DeepInferConfig` 显式配置 `block` 和 `swa`。每个 `MooncakePoolConfig` 有 `master_address`（直连 `host:port`）、`metadata_server`（默认 `P2PHANDSHAKE`；这是发现机制，不是数据传输协议）和 `segment_bytes`（单个 Store Service 挂载的 DRAM 字节数，默认 1 GiB，不是 worker 的 staging buffer 或集群总容量）。启动实现需核验地址确实指向两个不同 Master（骨架只比较字符串），并核验 segment 挂到了预期池。
 
-单机 PoC 每池先挂一个 Store Service 节点，数据面走 host TCP；后续每池可以独立加存储节点和 DRAM segment，worker 的 key 和存储 API 不变。这不等于故障无感：单副本下，服务或节点故障会让相关缓存变冷，Master 不可用时绕过该池，回到引擎能安全执行的重算路径。独立 Master/segments 隔离容量和淘汰，不自动隔离主机故障、NUMA、内存带宽、staging buffer 或 NIC；两路分别限制 buffer 和在途请求。
+单机 PoC 每池先挂一个 Store Service 节点，数据面走 host TCP；后续每池可以独立加存储节点和内存 segment，worker 的 key 和存储 API 不变。这不等于故障无感：单副本下，服务或节点故障会让相关缓存变冷，Master 不可用时绕过该池，回到引擎能安全执行的重算路径。独立 Master/segments 隔离容量和淘汰，不自动隔离主机故障、NUMA、内存带宽、staging buffer 或 NIC；两路分别限制 buffer 和在途请求。
+
+主 KV 使用 Mooncake 的 NoF SSD 池。`MasterService::MountNoFSegment` 挂一段 `NoFSegment`（自带 `base` 和 `size`）。Put 设 `replica_num=0`、`nof_replica_num=1` 时，`AllocateReplicas` 不分配内存副本，只在已挂载的 NoF segment 上分配。这需要编译打开 `USE_NOF`（`CMakeLists.txt` 里默认 OFF）。引擎仍只调用 `put` / `get_into` / `exists`。首版冒烟可以先让主 KV 也挂内存；近期切到只挂 SSD。SWA 池继续挂内存。
+
+引擎固定两个槽，block 一个 `StorageBackend`，SWA 一个 `StorageBackend`。近期两个槽都接 Mooncake。以后每个槽可以独立换成 MemCache，四种组合走同一组调用。这是远期，不在近期实现。
 
 ## 3. 存储抽象与 kvcm 边界
 
-`StorageBackend` 的最小边界是单对象 `put` / `get_into` / `exists`。初版只接收连续的 host bytes buffer；`get_into` 成功表示目标 buffer 已完整填满，只有确认不存在才返回 `False`，miss/失败后的 buffer 不可消费；超时、传输失败或大小不符则抛错。同步调用返回（包括抛错）后，backend 不得再访问调用方的 buffer；仍在途的 native I/O 必须先 drain，或从一开始就使用 backend 自持的 buffer。`exists` 只是瞬时观测，可能续租，不保证随后读得到。`MooncakeDramStore` 是显式报 `NotImplementedError` 的占位，不连接服务、不返回假 miss。SSD、3FS 仅在这里保留替换 backend 的扩展点；首版不实现它们的 I/O 或 durability，也不预设 Mooncake offload 就是 DeepInfer 的 3FS 路径。
+`StorageBackend` 的最小边界是单对象 `put` / `get_into` / `exists`。初版只接收连续的 host bytes buffer；`get_into` 成功表示目标 buffer 已完整填满，只有确认不存在才返回 `False`，miss/失败后的 buffer 不可消费；超时、传输失败或大小不符则抛错。同步调用返回（包括抛错）后，backend 不得再访问调用方的 buffer；仍在途的 native I/O 必须先 drain，或从一开始就使用 backend 自持的 buffer。`exists` 只是瞬时观测，可能续租，不保证随后读得到。`MooncakeDramStore` 是显式报 `NotImplementedError` 的占位，不连接服务、不返回假 miss。换存储实现只发生在上面两个槽上。主 KV 的 SSD 是 NoF segment，不是把对象从内存副本另写成文件。
 
 骨架在 [`store.py`](store.py)，不注册到 kvcm，也不加载 kvcm 运行时、Mooncake Python 绑定或 NPU SDK。后续接线时，若复用现有 Mooncake 代码，仅复用 [`client.py::StoreClient`](../../backends/mooncake/client.py) 的连接生命周期封装（`connect` / `close`）。block 与 SWA 各自创建独立的 `StoreClient`，分别连接各自的 Master，不共享 client 或连接。该复用不接入 kvcm daemon、Ledger 或 `KvOps` bridge。
 
@@ -91,7 +95,7 @@ DeepInfer 决定存取时机、对象集合与如何重算；存储层只处理�
 1. **验证镜像与构建**：A5 上验证驱动、对照镜像的 Mooncake 写读、DeepInfer 源码编译与 import，跑通官方 V4.1-Flash 无外部缓存基线。
 2. **跑通单机双池 host staging**：起两套独立 Master + Store Service，每池 1 GiB、单副本、host TCP；先核对两池的单对象 I/O 和错误语义，再接保存 hook 和读侧薄适配，跑通 HBM ↔ staging ↔ DRAM 及单池掉线重算。
 3. **做精度与性能实测**：对照无缓存的 logits/输出、首 token 延迟和 ITL，核验重放不会覆盖已命中 block；用工作负载测 D2H、Store、H2D、重放分段耗时及 TTFT P50/P99，再按实际对象大小、耗时和命中率调整容量、水位与 lease。
-4. **按数据决定演进**：视拷贝在 TTFT P99 的占比评估 A5 直传；有多机容量需求时，按实测拓扑验证高速网络与独立加 segment；只有 DRAM 容量或成本确有瓶颈才评估 SSD。3FS 和 kvcm bridge 不进入首版计划。
+4. **按数据决定演进**：视拷贝在 TTFT P99 的占比评估 A5 直传；有多机容量需求时，按实测拓扑验证高速网络与独立加 segment。主 KV 容量走 NoF SSD，不挂内存 segment。MemCache 替换、3FS 和 kvcm bridge 不进入首版计划。
 
 ### 只待 A5 真机验证
 

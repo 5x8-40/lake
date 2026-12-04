@@ -31,8 +31,9 @@
 #### 1B. Mooncake 双池后端与部署脚本
 
 - 实现 `MooncakeStorageBackend`。若复用现有代码，只取 [`client.py`](../../backends/mooncake/client.py) 的 `StoreClient.connect` / `close`，不接 kvcm daemon、Ledger 或 `KvOps`；worker 各持一个 block/SWA client，均以 `global_segment_size=0` 接入，不贡献容量。
-- 为两池提供独立 Master、Store Service、端口、额度的启停脚本与配置模板；部署配置可按需为各池注册多个节点的 DRAM segment。
+- 为两池提供独立 Master、Store Service、端口、额度的启停脚本与配置模板；部署配置可按需为各池注册多个节点的内存 segment。
 - 验收：在无 NPU Linux 或现有 A2 上起真实双池（1 GiB/池），验证并发 `put` / `get`、按池淘汰与单池 Master 失联后的重算路径，不让缓存故障导致进程崩溃。
+- 主 KV 近期改为只挂 NoF SSD：编译打开 `USE_NOF`，`MountNoFSegment`，Put 使用 `replica_num=0`、`nof_replica_num=1`。不挂内存 segment。SWA 池仍挂内存。验收时主 KV 的副本类型是 `NOF_SSD`。
 
 #### 1C. DeepInfer 读写薄适配与 host staging
 
@@ -57,7 +58,7 @@
 - 硬件：8× Ascend 950DT（EP8 × CP1），建议预留 ≥256 GiB 主机 DRAM。双池可与计算同机；如需验证多机池化，可用现有 A2 或普通 Linux 主机挂外部 DRAM segment。
 - 加载完整 V4.1-Flash 权重，验证冷缓存写入、跨用户前缀共享、双池命中、仅 block 命中时的有界重放、Store Service 或 Master 故障后的重算。对照无外部缓存基线比较 logits/输出，按模型容差验收并检查重放不改写已命中的 block；如需复现官方 PPL 回归，再补 16 卡 EP16/CP8/DP2。
 - 小规模压测从 block 16–64 GiB、SWA 2–4 GiB 起，记录 TTFT P50/P99、host staging、TCP、重放分段耗时与各类命中率。
-- 验收：端到端功能与精度验证通过，产出性能基线。根据拷贝耗时、网络与容量瓶颈决定是否评估 A5 HBM 直传、RoCE/RDMA/UB 或 SSD/3FS；这些不进入首版交付。
+- 验收：端到端功能与精度验证通过，产出性能基线。根据拷贝耗时和网络决定是否评估 A5 HBM 直传或 RoCE/RDMA/UB。主 KV 的 SSD 只走 NoF segment。两个槽分别换成 MemCache，以及 3FS，不在本计划交付内。
 
 ## 关键风险与前置依赖
 
