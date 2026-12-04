@@ -38,6 +38,10 @@ flowchart TB
     CS -->|"字节"| SSB
 ```
 
+![DeepInfer 双池](deepinfer.svg)
+
+图源：[deepinfer.excalidraw](deepinfer.excalidraw)，在线稿 [excalidraw](https://excalidraw.com/#json=ZURj9Vdm1RfvshzZynm5x,pAtNQITMmMoDh6c4UgapPw)。主 KV 池是 SSD，SWA 池是 DRAM。block client 与 SWA client 的查询进各自的 Master，字节进各自的 Store Service。KVCM 管两池的生命周期、冷热和碎片，不搬运字节。
+
 DeepInfer 决定存取时机、对象集合与如何重算；存储层只处理不透明字节。每个 Master 管本池的元数据、分配和淘汰，不转发 payload；数据在 worker client 与持有 segment 的 Store Service 之间经 Transfer Engine 搬运。worker 只持有两个纯 client（`global_segment_size=0`），不向任一池贡献本机内存；worker 退出不带走 Store Service 持有的副本。DRAM 不是持久化或故障恢复点。
 
 ### 1.1 运行与构建基线
