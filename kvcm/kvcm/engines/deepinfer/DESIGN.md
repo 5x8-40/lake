@@ -1,4 +1,4 @@
-# deepinfer-a KV cache 存储后端设计
+# DeepInfer 引擎侧 KV 适配
 
 状态：首版方案已确认；本 PR 仅交付接口、配置和占位实现，不接入运行时，尚未做 A5 真机验证。
 
@@ -54,7 +54,7 @@ DeepInfer 决定存取时机、对象集合与如何重算；存储层只处理�
 
 `StorageBackend` 的最小边界是单对象 `put` / `get_into` / `exists`。初版只接收连续的 host bytes buffer；`get_into` 成功表示目标 buffer 已完整填满，只有确认不存在才返回 `False`，miss/失败后的 buffer 不可消费；超时、传输失败或大小不符则抛错。同步调用返回（包括抛错）后，backend 不得再访问调用方的 buffer；仍在途的 native I/O 必须先 drain，或从一开始就使用 backend 自持的 buffer。`exists` 只是瞬时观测，可能续租，不保证随后读得到。`MooncakeDramStore` 是显式报 `NotImplementedError` 的占位，不连接服务、不返回假 miss。SSD、3FS 仅在这里保留替换 backend 的扩展点；首版不实现它们的 I/O 或 durability，也不预设 Mooncake offload 就是 DeepInfer 的 3FS 路径。
 
-`deepinfer-a/` 是仓库目录名，Python 模块名是 `deepinfer_a`。当前没有安装或 `kvcm` 注册逻辑；可将 `deepinfer-a/` 放进 `PYTHONPATH` 做离线验证。存储抽象不依赖 `kvcm`、Mooncake Python 绑定或 NPU SDK。
+代码在 `kvcm/engines/deepinfer/`，Python 模块名是 `deepinfer_a`。当前没有安装或 `kvcm` 注册逻辑。存储抽象不依赖 `kvcm`、Mooncake Python 绑定或 NPU SDK。Mooncake 的连接用现有 `kvcm/backends/mooncake/`。
 
 [`KvOps`](../../ops/base.py) 仅作接口参考，不接 bridge、不注册 backend，不依赖 kvcm daemon、Ledger 或 vLLM key。其 `exists(Prefix)` 只接收模型名和 token，不能替 DeepInfer 推断 `layout-id`、实际 shard 或 SWA checkpoint；其 `copy/query_task` 的 DRAM 副本 `READY` 也不等于 DeepInfer 的 NPU HBM 已就绪。如后续确有编排需求，再单独定义两者的映射。
 
@@ -102,4 +102,4 @@ DeepInfer 决定存取时机、对象集合与如何重算；存储层只处理�
 - [DeepInfer `llm_engine.py`](https://github.com/deepseek-ai/DeepInfer/blob/68f0edbe7f273b2465303b014a5b763b0d3643df/deepinfer/engine/llm_engine.py) 的 `LLMEngine::{pe_prepare_save_kvcache,pe_do_save_kvcache,do_save_kvcache}`，[`cache_engine.py`](https://github.com/deepseek-ai/DeepInfer/blob/68f0edbe7f273b2465303b014a5b763b0d3643df/deepinfer/worker/cache_engine.py) 的 `StateBlock` / `GPUCacheInterface::{select_state_slice_to_store,load_state_from_store_to_prefill_cache}`，以及 [官方部署 Q&A](https://github.com/deepseek-ai/DeepInfer/blob/68f0edbe7f273b2465303b014a5b763b0d3643df/doc/inference_deployment_qa.md#swa-kv-cache)。沿用原生布局、checkpoint 和 bounded replay；外部存储换成独立的双 DRAM 池。
 - [Mooncake Store 设计](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/design/store/mooncake-store.md)、[部署指南](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/deployment/mooncake-store-deployment-guide.md)、[Python API](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/api-reference/python/mooncake-store.md) 和仓库的 [KV Store 研究](../../../../docs/research/mooncake/kv-store.md)。源码锚点：`mooncake-store/include/types.h::ObjectKey`，`mooncake-store/include/master_service.h::MasterService::{MountSegment,PutStart,PutEnd,GetReplicaList}`。借鉴 opaque key、单对象写发布和元数据/数据面分离；前缀/SWA 语义及跨池恢复判定不交给 Store。
 - [Ascend Direct Transport](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/design/transfer-engine/transport/ascend_direct_transport.md) 和仓库的 [Transfer Engine 研究](../../../../docs/research/mooncake/transfer-engine.md)。借鉴注册内存、设备 context 和传输生命周期约束；不从上游 transport 能力推导 A5 上的 Store 直传可用性。
-- 本仓库 [`backend.py::MooncakeBackend._verify_missing`](../mooncake/backend.py)、[`client.py::StoreClient.connect`](../mooncake/client.py)、[`keys.py::KeyComputer.keys_for_tokens`](../../engines/vllm/keys.py)。借鉴「引擎计算 key、client 按版本封装、控制面以实际副本判 READY」的分工；不继承绑定 vLLM key、单池和 kvcm 编排的实现。
+- 本仓库 [`backend.py::MooncakeBackend._verify_missing`](../../backends/mooncake/backend.py)、[`client.py::StoreClient.connect`](../../backends/mooncake/client.py)、[`keys.py::KeyComputer.keys_for_tokens`](../vllm/keys.py)。借鉴「引擎计算 key、client 按版本封装、控制面以实际副本判 READY」的分工；不继承绑定 vLLM key、单池和 kvcm 编排的实现。

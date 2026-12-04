@@ -1,4 +1,4 @@
-"""deepinfer-a 的独立存储接口；不加载运行时或 native 绑定。"""
+"""DeepInfer 引擎侧使用的存储接口；不加载运行时或 native 绑定。"""
 
 from __future__ import annotations
 
