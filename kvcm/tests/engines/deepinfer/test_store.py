@@ -602,8 +602,8 @@ def test_swa_only_hit_without_block_is_never_reused() -> None:
     assert plan.compute_start == 0
     assert plan.unhit_tokens == 300
     assert not plan.degraded
-    # 无可用 block 前缀时不应读 SWA 池。
-    assert swa_be.stats().get_hits == 0
+    # 即使并发预取已经命中了 SWA 池，最终门禁也必须丢弃，禁止单独复用 SWA。
+    assert swa_be.stats().get_hits == 1
     assert swa_be.stats().get_misses == 0
 
 
@@ -1007,3 +1007,247 @@ def test_concurrent_save_load_eviction_thread_safety() -> None:
     assert metrics.save_calls == 8 * 20
     assert metrics.load_calls == metrics.full_hits + metrics.bounded_replays + metrics.full_recomputes
     assert metrics.degraded_reads == 0
+
+
+# ---------------------------------------------------------------------------
+# 8. PR #93 评审补齐：global_segment_size 校验 & block/SWA 并发探测与加载
+# ---------------------------------------------------------------------------
+
+
+def test_mooncake_pool_config_global_segment_size_validation() -> None:
+    default_cfg = MooncakePoolConfig(master_address="127.0.0.1:50051")
+    assert default_cfg.global_segment_size == 0
+
+    for valid_size in (0, 1, 64 * 1024**2, 1024**3):
+        cfg = MooncakePoolConfig(
+            master_address="127.0.0.1:50051",
+            global_segment_size=valid_size,
+        )
+        assert cfg.global_segment_size == valid_size
+
+    for bad_size in (-1, -1024, True, False, "0", 1.5):
+        with pytest.raises(ValueError, match="global_segment_size"):
+            MooncakePoolConfig(
+                master_address="127.0.0.1:50051",
+                global_segment_size=bad_size,  # type: ignore[arg-type]
+            )
+
+
+def test_parallel_load_starts_swa_before_block_finishes() -> None:
+    store, blk_be, swa_be = _make_dual_store()
+    blk_sizes = {"s0": 64}
+    swa_sizes = {"s0": 80}
+    toks = _tokens(300, seed=201)
+
+    assert store.save(
+        toks,
+        block_pages=_build_block_pages(300, blk_sizes, tag_prefix="par"),
+        swa_shards=_build_swa_shards(256, swa_sizes, tag_prefix="par"),
+    ).ok
+
+    # 场景 A（FULL_HIT）：Barrier(2) 强证 block 与 SWA 并发进入 get_into；
+    # 若实现为串行等待 block 完成再查 SWA，barrier.wait 必然超时抛 BrokenBarrierError。
+    barrier = threading.Barrier(2)
+    events: list[str] = []
+    ev_lock = threading.Lock()
+
+    def block_hook(_key: str) -> None:
+        with ev_lock:
+            events.append("block_enter")
+        barrier.wait(timeout=2.0)
+        with ev_lock:
+            events.append("block_after_barrier")
+        return None
+
+    def swa_hook(_key: str) -> None:
+        with ev_lock:
+            events.append("swa_enter")
+        barrier.wait(timeout=2.0)
+        with ev_lock:
+            events.append("swa_after_barrier")
+        return None
+
+    blk_be.inject_fault("get_into", block_hook, remaining=1)
+    swa_be.inject_fault("get_into", swa_hook, remaining=1)
+
+    plan_hit = store.load(toks, block_shard_sizes=blk_sizes, swa_shard_sizes=swa_sizes)
+    assert plan_hit.mode is RecoveryMode.FULL_HIT
+    assert plan_hit.hit_tokens == 256
+    assert plan_hit.swa_hit is True
+    assert bytes(plan_hit.block_payloads[0]["s0"]) == _payload("par:blk:p0:s0", 64)
+    assert bytes(plan_hit.swa_payloads["s0"]) == _payload("par:swa:a256:s0", 80)
+    # 双方均先进入 get_into 后才跨过屏障，证明 SWA 在 block 搬运结束前已启动。
+    assert set(events[:2]) == {"block_enter", "swa_enter"}
+
+    # 场景 B（SWA miss）：同样并发发起，SWA miss 后回退最后 128 token bounded replay。
+    swa_be.clear()
+    barrier_miss = threading.Barrier(2)
+    blk_be.inject_fault("get_into", lambda _k: (barrier_miss.wait(timeout=2.0), None)[1], remaining=1)
+    swa_be.inject_fault("get_into", lambda _k: (barrier_miss.wait(timeout=2.0), None)[1], remaining=1)
+    plan_replay = store.load(toks, block_shard_sizes=blk_sizes, swa_shard_sizes=swa_sizes)
+    assert plan_replay.mode is RecoveryMode.BOUNDED_REPLAY
+    assert plan_replay.hit_tokens == 256
+    assert plan_replay.replay_start == 128
+    assert plan_replay.replay_end == 256
+    assert plan_replay.replay_tokens == PAGE_SIZE
+    assert plan_replay.overwrite_hit_blocks is False
+    assert plan_replay.swa_payloads == {}
+
+    # 场景 C（block miss + 并发预取命中 SWA）：并发启动，但最终门禁必须丢弃 SWA，禁止单独复用。
+    assert store.save(toks, swa_shards=_build_swa_shards(256, swa_sizes, tag_prefix="par")).ok
+    blk_be.clear()
+    barrier_blk_miss = threading.Barrier(2)
+    blk_be.inject_fault("get_into", lambda _k: (barrier_blk_miss.wait(timeout=2.0), None)[1], remaining=1)
+    swa_be.inject_fault("get_into", lambda _k: (barrier_blk_miss.wait(timeout=2.0), None)[1], remaining=1)
+    before_swa_hits = swa_be.stats().get_hits
+    plan_blk_miss = store.load(toks, block_shard_sizes=blk_sizes, swa_shard_sizes=swa_sizes)
+    assert swa_be.stats().get_hits == before_swa_hits + 1
+    assert plan_blk_miss.mode is RecoveryMode.FULL_RECOMPUTE
+    assert plan_blk_miss.hit_tokens == 0
+    assert plan_blk_miss.swa_hit is False
+    assert plan_blk_miss.swa_payloads == {}
+    assert plan_blk_miss.block_payloads == {}
+    assert not plan_blk_miss.degraded
+
+
+def test_parallel_probe_starts_swa_before_block_finishes() -> None:
+    store, blk_be, swa_be = _make_dual_store()
+    blk_sizes = {"s0": 32}
+    swa_sizes = {"s0": 48}
+    toks = _tokens(300, seed=202)
+
+    assert store.save(
+        toks,
+        block_pages=_build_block_pages(300, blk_sizes),
+        swa_shards=_build_swa_shards(256, swa_sizes),
+    ).ok
+
+    barrier = threading.Barrier(2)
+    blk_be.inject_fault("exists", lambda _k: (barrier.wait(timeout=2.0), None)[1], remaining=1)
+    swa_be.inject_fault("exists", lambda _k: (barrier.wait(timeout=2.0), None)[1], remaining=1)
+
+    res = store.probe(toks, block_shards=("s0",), swa_shards=("s0",))
+    assert res.mode is RecoveryMode.FULL_HIT
+    assert res.hit_tokens == 256
+    assert res.swa_hit is True
+
+    # block 清空后并发 probe 仍须丢弃 SWA 命中。
+    blk_be.clear()
+    barrier2 = threading.Barrier(2)
+    blk_be.inject_fault("exists", lambda _k: (barrier2.wait(timeout=2.0), None)[1], remaining=1)
+    swa_be.inject_fault("exists", lambda _k: (barrier2.wait(timeout=2.0), None)[1], remaining=1)
+    res_miss = store.probe(toks, block_shards=("s0",), swa_shards=("s0",))
+    assert res_miss.mode is RecoveryMode.FULL_RECOMPUTE
+    assert res_miss.hit_tokens == 0
+    assert res_miss.swa_hit is False
+
+
+def test_parallel_load_partial_block_hit_discards_speculative_swa_and_matches_boundary() -> None:
+    store, blk_be, swa_be = _make_dual_store()
+    blk_sizes = {"s0": 32}
+    swa_sizes = {"s0": 48}
+    toks = _tokens(520, seed=203)
+
+    # 先写入 256 对齐的 block + SWA@256，再额外写入一个 512 对齐的 SWA@512（模拟候选锚点有残留但 block 只有前 2 页）。
+    assert store.save(
+        toks[:260],
+        block_pages=_build_block_pages(260, blk_sizes, tag_prefix="p256"),
+        swa_shards=_build_swa_shards(256, swa_sizes, tag_prefix="p256"),
+    ).ok
+    assert store.save(
+        toks,
+        block_pages={},
+        swa_shards=_build_swa_shards(512, swa_sizes, tag_prefix="stale512"),
+        swa_anchor=512,
+    ).ok
+    assert blk_be.object_count == 2
+    assert swa_be.object_count == 2
+
+    # 读 520 token：并发预取候选锚点 512，但 block 实际只命中 256 → 必须丢弃 SWA@512 并补查精确边界 SWA@256。
+    plan = store.load(toks, block_shard_sizes=blk_sizes, swa_shard_sizes=swa_sizes)
+    assert plan.mode is RecoveryMode.FULL_HIT
+    assert plan.hit_tokens == 256
+    assert plan.swa_checkpoint_anchor == 256
+    assert bytes(plan.swa_payloads["s0"]) == _payload("p256:swa:a256:s0", 48)
+
+    # 删除 SWA@256 后保留 SWA@512 → 不得错配 SWA@512，必须回退 128-token bounded replay [128, 256)。
+    _, swa_keys_256 = swa_keys_for_tokens(store.namespace, toks[:260], shards=("s0",))
+    assert swa_be.delete(swa_keys_256["s0"])
+    plan_replay = store.load(toks, block_shard_sizes=blk_sizes, swa_shard_sizes=swa_sizes)
+    assert plan_replay.mode is RecoveryMode.BOUNDED_REPLAY
+    assert plan_replay.hit_tokens == 256
+    assert plan_replay.replay_start == 128
+    assert plan_replay.replay_end == 256
+    assert plan_replay.swa_payloads == {}
+    assert plan_replay.overwrite_hit_blocks is False
+
+
+def test_parallel_load_discards_prefetched_swa_when_block_errors() -> None:
+    store, blk_be, swa_be = _make_dual_store()
+    blk_sizes = {"s0": 32}
+    swa_sizes = {"s0": 48}
+    toks = _tokens(300, seed=204)
+
+    assert store.save(
+        toks,
+        block_pages=_build_block_pages(300, blk_sizes),
+        swa_shards=_build_swa_shards(256, swa_sizes),
+    ).ok
+
+    barrier = threading.Barrier(2)
+
+    def block_fail_after_barrier(_key: str) -> Exception:
+        barrier.wait(timeout=2.0)
+        return StorageUnavailableError("block pool down mid-flight")
+
+    blk_be.inject_fault("get_into", block_fail_after_barrier, remaining=1)
+    swa_be.inject_fault("get_into", lambda _k: (barrier.wait(timeout=2.0), None)[1], remaining=1)
+
+    before_hits = swa_be.stats().get_hits
+    plan = store.load(toks, block_shard_sizes=blk_sizes, swa_shard_sizes=swa_sizes)
+    assert swa_be.stats().get_hits == before_hits + 1
+    assert plan.mode is RecoveryMode.FULL_RECOMPUTE
+    assert plan.degraded is True
+    assert plan.degraded_pool == "block"
+    assert plan.hit_tokens == 0
+    assert plan.swa_hit is False
+    assert plan.swa_payloads == {}
+    assert plan.block_payloads == {}
+
+
+def test_dual_pool_store_custom_executor_lifecycle_and_validation() -> None:
+    blk_be = FakeStorageBackend(name="block-exec")
+    swa_be = FakeStorageBackend(name="swa-exec")
+    ns = _make_namespace()
+
+    with pytest.raises(TypeError, match="Executor"):
+        DualPoolStore(
+            block_store=blk_be,
+            swa_store=swa_be,
+            namespace=ns,
+            executor="not-an-executor",  # type: ignore[arg-type]
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as custom_exec:
+        store = DualPoolStore(
+            block_store=blk_be,
+            swa_store=swa_be,
+            namespace=ns,
+            executor=custom_exec,
+        )
+        blk_sizes = {"s0": 32}
+        swa_sizes = {"s0": 48}
+        toks = _tokens(300, seed=205)
+        assert store.save(
+            toks,
+            block_pages=_build_block_pages(300, blk_sizes),
+            swa_shards=_build_swa_shards(256, swa_sizes),
+        ).ok
+
+        barrier = threading.Barrier(2)
+        blk_be.inject_fault("get_into", lambda _k: (barrier.wait(timeout=2.0), None)[1], remaining=1)
+        swa_be.inject_fault("get_into", lambda _k: (barrier.wait(timeout=2.0), None)[1], remaining=1)
+        plan = store.load(toks, block_shard_sizes=blk_sizes, swa_shard_sizes=swa_sizes)
+        assert plan.mode is RecoveryMode.FULL_HIT
+        # 调用完成后不得关闭调用方注入的 executor。
+        assert custom_exec.submit(lambda: 42).result(timeout=2.0) == 42
