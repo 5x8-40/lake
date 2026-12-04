@@ -8,13 +8,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Executor, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
 import logging
 import struct
 import threading
-from typing import TypeAlias
+from typing import TypeAlias, TypeVar
 from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,9 @@ BufferLike: TypeAlias = bytes | bytearray | memoryview
 BufferFactory: TypeAlias = Callable[[int, str, int], bytearray | memoryview]
 SwaBufferFactory: TypeAlias = Callable[[int, str, int], bytearray | memoryview]
 FaultHook: TypeAlias = Callable[[str], Exception | None]
+
+_T1 = TypeVar("_T1")
+_T2 = TypeVar("_T2")
 
 _PREFIX_ROOT_DOMAIN = b"deepinfer:prefix:v1\0"
 _BLOCK_PAGE_DOMAIN = b"deepinfer:block:v1\0"
@@ -126,18 +130,20 @@ class MooncakePoolConfig:
     """单副本 DRAM 测试配置。
 
     segment_bytes 是存储进程挂到 Master 的 DRAM 容量，默认 1 GiB。
-    worker 的 global_segment_size 另配，默认 0。
+    global_segment_size 配置本端 client 本地段容量，默认 0（纯 client），允许任意非负整数。
     metadata_server 用来找传输端点，不选择 TCP 或 RDMA。
     """
 
     master_address: str
     segment_bytes: int = 1024**3
     metadata_server: str = "P2PHANDSHAKE"
+    global_segment_size: int = 0
 
     def __post_init__(self) -> None:
         _validate_non_empty_trimmed("master_address", self.master_address)
         _validate_non_empty_trimmed("metadata_server", self.metadata_server)
         _validate_positive_int("segment_bytes", self.segment_bytes)
+        _validate_non_negative_int("global_segment_size", self.global_segment_size)
 
 
 @dataclass(frozen=True)
@@ -866,11 +872,12 @@ class DualPoolStore:
     """DeepInfer 双池（block KV + SWA KV）核心状态机与存储编排器。
 
     - ``block_store`` 与 ``swa_store`` 必须为独立后端实例，隔离容量与淘汰。
-    - 读侧先验证最长连续完整 block 前缀，再查同锚点 SWA checkpoint：
-      - 双命中 → ``FULL_HIT``；
-      - 仅 block 命中 → ``BOUNDED_REPLAY``（回放最后 ``page_size`` 个命中 token + 未命中后缀，
-        ``overwrite_hit_blocks=False`` 保护已命中 block KV 不被覆写）；
-      - 无可用 block 命中（即使 SWA 存在） → ``FULL_RECOMPUTE``（绝不单独复用 SWA）；
+    - 读侧并发发起 block KV 前缀读取/探测与候选 SWA checkpoint 拉取/探测（不等待 block
+      搬运完再启动 SWA），最后经严格正确性门禁裁决：
+      - block 命中有效前缀且 SWA 命中该边界对应 checkpoint → ``FULL_HIT``；
+      - 仅 block 命中而 SWA miss → ``BOUNDED_REPLAY``（回放最后 ``page_size`` 个命中 token +
+        未命中后缀，``overwrite_hit_blocks=False`` 保护已命中 block KV 不被覆写）；
+      - block 未命中（即使并发预取命中了 SWA） → 必须丢弃 SWA，返回 ``FULL_RECOMPUTE``（绝不单独复用 SWA）；
       - 任一池异常 → 记录错误指标并优雅降级为 ``FULL_RECOMPUTE``，不抛未捕获异常。
     - 写侧按 ``page_size`` 写 block 页，按 ``C = ((L - 1) // page_size) * page_size``
       （或 decode 完成副本的显式对齐锚点）写 SWA；写入失败只记录并降级，不影响推理。
@@ -884,16 +891,20 @@ class DualPoolStore:
         namespace: KeyNamespace,
         page_size: int = PAGE_SIZE,
         swa_window: int = PAGE_SIZE,
+        executor: Executor | None = None,
     ) -> None:
         if block_store is swa_store:
             raise ValueError("block_store and swa_store must be distinct backend instances")
         _validate_positive_int("page_size", page_size)
         _validate_positive_int("swa_window", swa_window)
+        if executor is not None and not isinstance(executor, Executor):
+            raise TypeError("executor must be None or a concurrent.futures.Executor instance")
         self._block_store = block_store
         self._swa_store = swa_store
         self._namespace = namespace
         self._page_size = page_size
         self._swa_window = swa_window
+        self._executor = executor
 
         self._metrics_lock = threading.Lock()
         self._load_calls = 0
@@ -991,55 +1002,36 @@ class DualPoolStore:
             degraded_error=degraded_error,
         )
 
-    def load(
+    def _run_concurrently(
         self,
-        token_ids: Sequence[int],
-        *,
-        block_shard_sizes: Mapping[str, int],
-        swa_shard_sizes: Mapping[str, int],
-        max_hit_tokens: int | None = None,
-        swa_window: int | None = None,
-        swa_valid_len: int | None = None,
-        block_buffer_factory: BufferFactory | None = None,
-        swa_buffer_factory: SwaBufferFactory | None = None,
-    ) -> RecoveryPlan:
-        """执行双池读取与恢复计划决策。
+        fn_a: Callable[[], _T1],
+        fn_b: Callable[[], _T2],
+    ) -> tuple[_T1, _T2]:
+        """并发执行 block 与 SWA 任务，并在返回或抛错前确保双方线程全部退出。"""
+        if self._executor is not None:
+            fut_a = self._executor.submit(fn_a)
+            fut_b = self._executor.submit(fn_b)
+            wait((fut_a, fut_b))
+            return fut_a.result(), fut_b.result()
 
-        仅参数校验错误抛异常；任一存储池读写异常均被捕获、计入错误指标并优雅降级为
-        ``RecoveryMode.FULL_RECOMPUTE``。
-        """
-        norm_block_shards = _validate_shard_sizes("block_shard_sizes", block_shard_sizes)
-        norm_swa_shards = _validate_shard_sizes("swa_shard_sizes", swa_shard_sizes)
-        resolved_window = (
-            self._swa_window
-            if swa_window is None
-            else _validate_positive_int("swa_window", swa_window)
-        )
-        if swa_valid_len is not None:
-            _validate_positive_int("swa_valid_len", swa_valid_len)
+        with ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="deepinfer-dual-read",
+        ) as pool:
+            fut_a = pool.submit(fn_a)
+            fut_b = pool.submit(fn_b)
+            wait((fut_a, fut_b))
+            return fut_a.result(), fut_b.result()
 
-        seq_len = len(token_ids)
-        max_hit_pages = self._resolve_max_hit_pages(seq_len, max_hit_tokens)
-        blk_alloc = block_buffer_factory or _default_buffer_factory
-        swa_alloc = swa_buffer_factory or _default_buffer_factory
-
-        # 先计算哈希链（可提前校验 token_ids 合法性）。
-        if max_hit_pages == 0:
-            hash_block_prefix_chain(token_ids, page_size=self._page_size)
-            with self._metrics_lock:
-                self._load_calls += 1
-                self._full_recomputes += 1
-            return self._full_recompute_plan(seq_len)
-
-        prefix_hashes = hash_block_prefix_chain(
-            token_ids[: max_hit_pages * self._page_size],
-            page_size=self._page_size,
-        )
-
-        # 阶段 1：读取最长连续且全部必需 shard 均完整的 block 前缀。
+    def _load_block_prefix(
+        self,
+        prefix_hashes: Sequence[str],
+        norm_block_shards: tuple[tuple[str, int], ...],
+        blk_alloc: BufferFactory,
+    ) -> tuple[dict[int, dict[str, memoryview]], Exception | None]:
+        """读取最长连续且全部必需 shard 均完整的 block 前缀。"""
         block_payloads: dict[int, dict[str, memoryview]] = {}
-        for page_idx in range(max_hit_pages):
-            prefix_hash = prefix_hashes[page_idx]
+        for page_idx, prefix_hash in enumerate(prefix_hashes):
             page_shards: dict[str, memoryview] = {}
             page_complete = True
             for shard, expected_size in norm_block_shards:
@@ -1068,17 +1060,7 @@ class DualPoolStore:
                         key,
                         exc,
                     )
-                    with self._metrics_lock:
-                        self._load_calls += 1
-                        self._full_recomputes += 1
-                        self._degraded_reads += 1
-                        self._block_read_errors += 1
-                    return self._full_recompute_plan(
-                        seq_len,
-                        degraded=True,
-                        degraded_pool=KIND_BLOCK,
-                        degraded_error=str(exc),
-                    )
+                    return {}, exc
                 if not found:
                     page_complete = False
                     break
@@ -1087,28 +1069,19 @@ class DualPoolStore:
                 # 丢弃当前不完整页已读到的部分 shard，最长连续前缀在此截断。
                 break
             block_payloads[page_idx] = page_shards
+        return block_payloads, None
 
-        hit_pages = len(block_payloads)
-        if hit_pages == 0:
-            # 无可用 block 前缀：绝不单独复用 SWA，也不必触碰 SWA 池。
-            with self._metrics_lock:
-                self._load_calls += 1
-                self._full_recomputes += 1
-            return self._full_recompute_plan(seq_len)
-
-        hit_tokens = hit_pages * self._page_size
-
-        # 阶段 2：在精确对齐锚点 C = hit_tokens 查找完整 SWA checkpoint。
-        anchor = hit_tokens
-        resolved_valid = min(anchor, resolved_window) if swa_valid_len is None else swa_valid_len
-        if resolved_valid > resolved_window or resolved_valid > anchor:
-            raise ValueError(
-                f"swa_valid_len ({resolved_valid}) exceeds min(anchor={anchor}, swa_window={resolved_window})"
-            )
-
+    def _load_swa_checkpoint(
+        self,
+        anchor: int,
+        anchor_prefix_hash: str,
+        resolved_window: int,
+        resolved_valid: int,
+        norm_swa_shards: tuple[tuple[str, int], ...],
+        swa_alloc: SwaBufferFactory,
+    ) -> tuple[dict[str, memoryview] | None, Exception | None]:
+        """读取单个精确对齐锚点的全部 SWA shard；任一 shard miss 返回 (None, None)。"""
         swa_payloads: dict[str, memoryview] = {}
-        swa_complete = True
-        anchor_prefix_hash = prefix_hashes[hit_pages - 1]
         for shard, expected_size in norm_swa_shards:
             swa_key = encode_swa_key(
                 self._namespace,
@@ -1137,6 +1110,172 @@ class DualPoolStore:
                     swa_key,
                     exc,
                 )
+                return None, exc
+            if not found:
+                return None, None
+            swa_payloads[shard] = target_view
+        return swa_payloads, None
+
+    def _probe_block_prefix(
+        self,
+        prefix_hashes: Sequence[str],
+        norm_block: tuple[str, ...],
+    ) -> tuple[int, Exception | None]:
+        hit_pages = 0
+        for page_idx, prefix_hash in enumerate(prefix_hashes):
+            page_ok = True
+            for shard in norm_block:
+                key = encode_block_key(
+                    self._namespace,
+                    page_idx=page_idx,
+                    prefix_hash=prefix_hash,
+                    shard=shard,
+                )
+                try:
+                    present = self._block_store.exists(key)
+                except Exception as exc:
+                    logger.warning(
+                        "deepinfer block pool probe failed; degrading to full recompute "
+                        "(page=%d shard=%s key=%s): %s",
+                        page_idx,
+                        shard,
+                        key,
+                        exc,
+                    )
+                    return 0, exc
+                if not present:
+                    page_ok = False
+                    break
+            if not page_ok:
+                break
+            hit_pages += 1
+        return hit_pages, None
+
+    def _probe_swa_checkpoint(
+        self,
+        anchor: int,
+        anchor_prefix_hash: str,
+        resolved_window: int,
+        resolved_valid: int,
+        norm_swa: tuple[str, ...],
+    ) -> tuple[bool, Exception | None]:
+        for shard in norm_swa:
+            swa_key = encode_swa_key(
+                self._namespace,
+                anchor=anchor,
+                prefix_hash=anchor_prefix_hash,
+                window_size=resolved_window,
+                valid_len=resolved_valid,
+                shard=shard,
+            )
+            try:
+                present = self._swa_store.exists(swa_key)
+            except Exception as exc:
+                logger.warning(
+                    "deepinfer SWA pool probe failed; degrading to full recompute "
+                    "(anchor=%d shard=%s key=%s): %s",
+                    anchor,
+                    shard,
+                    swa_key,
+                    exc,
+                )
+                return False, exc
+            if not present:
+                return False, None
+        return True, None
+
+    def load(
+        self,
+        token_ids: Sequence[int],
+        *,
+        block_shard_sizes: Mapping[str, int],
+        swa_shard_sizes: Mapping[str, int],
+        max_hit_tokens: int | None = None,
+        swa_window: int | None = None,
+        swa_valid_len: int | None = None,
+        block_buffer_factory: BufferFactory | None = None,
+        swa_buffer_factory: SwaBufferFactory | None = None,
+    ) -> RecoveryPlan:
+        """执行双池并发读取与恢复计划决策。
+
+        并发发起 block KV 前缀加载与候选 SWA checkpoint（上界对齐点）预取，再经最终
+        正确性门禁裁决：
+        - 仅当 block 命中有效前缀且 SWA 命中该命中边界对应 checkpoint 时返回 ``FULL_HIT``；
+        - 若 block 为部分命中（命中边界小于候选锚点），丢弃错位候选 SWA 并补查实际边界 SWA；
+        - 若 block 未命中或异常，即使并发预取命中了 SWA 也必须丢弃（禁止单独复用 SWA）；
+        - 仅参数校验错误抛异常；任一存储池读写异常均被捕获、计入错误指标并优雅降级为
+          ``RecoveryMode.FULL_RECOMPUTE``。
+        """
+        norm_block_shards = _validate_shard_sizes("block_shard_sizes", block_shard_sizes)
+        norm_swa_shards = _validate_shard_sizes("swa_shard_sizes", swa_shard_sizes)
+        resolved_window = (
+            self._swa_window
+            if swa_window is None
+            else _validate_positive_int("swa_window", swa_window)
+        )
+        if swa_valid_len is not None:
+            _validate_positive_int("swa_valid_len", swa_valid_len)
+
+        seq_len = len(token_ids)
+        max_hit_pages = self._resolve_max_hit_pages(seq_len, max_hit_tokens)
+        blk_alloc = block_buffer_factory or _default_buffer_factory
+        swa_alloc = swa_buffer_factory or _default_buffer_factory
+
+        # 先计算哈希链（可提前校验 token_ids 合法性）。
+        if max_hit_pages == 0:
+            hash_block_prefix_chain(token_ids, page_size=self._page_size)
+            with self._metrics_lock:
+                self._load_calls += 1
+                self._full_recomputes += 1
+            return self._full_recompute_plan(seq_len)
+
+        candidate_anchor = max_hit_pages * self._page_size
+        candidate_valid = (
+            min(candidate_anchor, resolved_window) if swa_valid_len is None else swa_valid_len
+        )
+        if candidate_valid > resolved_window or candidate_valid > candidate_anchor:
+            raise ValueError(
+                f"swa_valid_len ({candidate_valid}) exceeds "
+                f"min(anchor={candidate_anchor}, swa_window={resolved_window})"
+            )
+
+        prefix_hashes = hash_block_prefix_chain(
+            token_ids[:candidate_anchor],
+            page_size=self._page_size,
+        )
+
+        # 阶段 1：并发发起 block KV 读取与候选 SWA checkpoint 拉取（不等待 block 搬运完）。
+        (block_payloads, block_exc), (cand_swa_payloads, cand_swa_exc) = self._run_concurrently(
+            lambda: self._load_block_prefix(prefix_hashes, norm_block_shards, blk_alloc),
+            lambda: self._load_swa_checkpoint(
+                candidate_anchor,
+                prefix_hashes[max_hit_pages - 1],
+                resolved_window,
+                candidate_valid,
+                norm_swa_shards,
+                swa_alloc,
+            ),
+        )
+
+        # 阶段 2：最终正确性门禁裁决。
+        if block_exc is not None:
+            # block 异常时丢弃任何并发预取到的 SWA 数据。
+            with self._metrics_lock:
+                self._load_calls += 1
+                self._full_recomputes += 1
+                self._degraded_reads += 1
+                self._block_read_errors += 1
+            return self._full_recompute_plan(
+                seq_len,
+                degraded=True,
+                degraded_pool=KIND_BLOCK,
+                degraded_error=str(block_exc),
+            )
+
+        hit_pages = len(block_payloads)
+        if hit_pages == 0:
+            # 无可用 block 前缀：即便并发预取命中了 SWA 也必须丢弃，绝不单独复用 SWA。
+            if cand_swa_exc is not None:
                 with self._metrics_lock:
                     self._load_calls += 1
                     self._full_recomputes += 1
@@ -1146,14 +1285,55 @@ class DualPoolStore:
                     seq_len,
                     degraded=True,
                     degraded_pool=KIND_SWA,
-                    degraded_error=str(exc),
+                    degraded_error=str(cand_swa_exc),
                 )
-            if not found:
-                swa_complete = False
-                break
-            swa_payloads[shard] = target_view
+            with self._metrics_lock:
+                self._load_calls += 1
+                self._full_recomputes += 1
+            return self._full_recompute_plan(seq_len)
 
-        if swa_complete:
+        hit_tokens = hit_pages * self._page_size
+
+        if hit_tokens == candidate_anchor:
+            swa_payloads = cand_swa_payloads
+            swa_exc = cand_swa_exc
+        else:
+            # block 部分前缀命中：丢弃与 hit_tokens 不匹配的候选 SWA，查精确命中边界。
+            if cand_swa_exc is not None:
+                swa_payloads = None
+                swa_exc = cand_swa_exc
+            else:
+                resolved_valid = (
+                    min(hit_tokens, resolved_window) if swa_valid_len is None else swa_valid_len
+                )
+                if resolved_valid > resolved_window or resolved_valid > hit_tokens:
+                    raise ValueError(
+                        f"swa_valid_len ({resolved_valid}) exceeds "
+                        f"min(anchor={hit_tokens}, swa_window={resolved_window})"
+                    )
+                swa_payloads, swa_exc = self._load_swa_checkpoint(
+                    hit_tokens,
+                    prefix_hashes[hit_pages - 1],
+                    resolved_window,
+                    resolved_valid,
+                    norm_swa_shards,
+                    swa_alloc,
+                )
+
+        if swa_exc is not None:
+            with self._metrics_lock:
+                self._load_calls += 1
+                self._full_recomputes += 1
+                self._degraded_reads += 1
+                self._swa_read_errors += 1
+            return self._full_recompute_plan(
+                seq_len,
+                degraded=True,
+                degraded_pool=KIND_SWA,
+                degraded_error=str(swa_exc),
+            )
+
+        if swa_payloads is not None:
             with self._metrics_lock:
                 self._load_calls += 1
                 self._full_hits += 1
@@ -1164,7 +1344,7 @@ class DualPoolStore:
                 hit_tokens=hit_tokens,
                 hit_pages=hit_pages,
                 swa_hit=True,
-                swa_checkpoint_anchor=anchor,
+                swa_checkpoint_anchor=hit_tokens,
                 compute_start=hit_tokens,
                 replay_start=hit_tokens,
                 replay_end=hit_tokens,
@@ -1203,6 +1383,33 @@ class DualPoolStore:
             swa_payloads={},
         )
 
+    def _full_recompute_probe(
+        self,
+        seq_len: int,
+        *,
+        degraded: bool = False,
+        degraded_pool: str | None = None,
+        degraded_error: str | None = None,
+    ) -> ProbeResult:
+        return ProbeResult(
+            mode=RecoveryMode.FULL_RECOMPUTE,
+            seq_len=seq_len,
+            hit_tokens=0,
+            hit_pages=0,
+            swa_hit=False,
+            swa_checkpoint_anchor=None,
+            compute_start=0,
+            replay_start=0,
+            replay_end=0,
+            replay_tokens=0,
+            unhit_start=0,
+            unhit_tokens=seq_len,
+            overwrite_hit_blocks=False,
+            degraded=degraded,
+            degraded_pool=degraded_pool,
+            degraded_error=degraded_error,
+        )
+
     def probe(
         self,
         token_ids: Sequence[int],
@@ -1213,7 +1420,7 @@ class DualPoolStore:
         swa_window: int | None = None,
         swa_valid_len: int | None = None,
     ) -> ProbeResult:
-        """基于 ``exists`` 的轻量探测（仅作瞬时观测，权威恢复请使用 ``load``）。"""
+        """基于 ``exists`` 的并发轻量探测（仅作瞬时观测，权威恢复请使用 ``load``）。"""
         if not block_shards:
             raise ValueError("block_shards must be non-empty")
         if not swa_shards:
@@ -1232,138 +1439,85 @@ class DualPoolStore:
         max_hit_pages = self._resolve_max_hit_pages(seq_len, max_hit_tokens)
         if max_hit_pages == 0:
             hash_block_prefix_chain(token_ids, page_size=self._page_size)
-            return ProbeResult(
-                mode=RecoveryMode.FULL_RECOMPUTE,
-                seq_len=seq_len,
-                hit_tokens=0,
-                hit_pages=0,
-                swa_hit=False,
-                swa_checkpoint_anchor=None,
-                compute_start=0,
-                replay_start=0,
-                replay_end=0,
-                replay_tokens=0,
-                unhit_start=0,
-                unhit_tokens=seq_len,
-                overwrite_hit_blocks=False,
+            return self._full_recompute_probe(seq_len)
+
+        candidate_anchor = max_hit_pages * self._page_size
+        candidate_valid = (
+            min(candidate_anchor, resolved_window) if swa_valid_len is None else swa_valid_len
+        )
+        if candidate_valid > resolved_window or candidate_valid > candidate_anchor:
+            raise ValueError(
+                f"swa_valid_len ({candidate_valid}) exceeds "
+                f"min(anchor={candidate_anchor}, swa_window={resolved_window})"
             )
 
         prefix_hashes = hash_block_prefix_chain(
-            token_ids[: max_hit_pages * self._page_size],
+            token_ids[:candidate_anchor],
             page_size=self._page_size,
         )
-        hit_pages = 0
-        for page_idx in range(max_hit_pages):
-            page_ok = True
-            for shard in norm_block:
-                key = encode_block_key(
-                    self._namespace,
-                    page_idx=page_idx,
-                    prefix_hash=prefix_hashes[page_idx],
-                    shard=shard,
-                )
-                try:
-                    present = self._block_store.exists(key)
-                except Exception as exc:
-                    logger.warning(
-                        "deepinfer block pool probe failed; degrading to full recompute "
-                        "(page=%d shard=%s key=%s): %s",
-                        page_idx,
-                        shard,
-                        key,
-                        exc,
-                    )
-                    return ProbeResult(
-                        mode=RecoveryMode.FULL_RECOMPUTE,
-                        seq_len=seq_len,
-                        hit_tokens=0,
-                        hit_pages=0,
-                        swa_hit=False,
-                        swa_checkpoint_anchor=None,
-                        compute_start=0,
-                        replay_start=0,
-                        replay_end=0,
-                        replay_tokens=0,
-                        unhit_start=0,
-                        unhit_tokens=seq_len,
-                        overwrite_hit_blocks=False,
-                        degraded=True,
-                        degraded_pool=KIND_BLOCK,
-                        degraded_error=str(exc),
-                    )
-                if not present:
-                    page_ok = False
-                    break
-            if not page_ok:
-                break
-            hit_pages += 1
+
+        # 并发探测 block 前缀与候选 SWA checkpoint。
+        (hit_pages, block_exc), (cand_swa_ok, cand_swa_exc) = self._run_concurrently(
+            lambda: self._probe_block_prefix(prefix_hashes, norm_block),
+            lambda: self._probe_swa_checkpoint(
+                candidate_anchor,
+                prefix_hashes[max_hit_pages - 1],
+                resolved_window,
+                candidate_valid,
+                norm_swa,
+            ),
+        )
+
+        if block_exc is not None:
+            return self._full_recompute_probe(
+                seq_len,
+                degraded=True,
+                degraded_pool=KIND_BLOCK,
+                degraded_error=str(block_exc),
+            )
 
         if hit_pages == 0:
-            return ProbeResult(
-                mode=RecoveryMode.FULL_RECOMPUTE,
-                seq_len=seq_len,
-                hit_tokens=0,
-                hit_pages=0,
-                swa_hit=False,
-                swa_checkpoint_anchor=None,
-                compute_start=0,
-                replay_start=0,
-                replay_end=0,
-                replay_tokens=0,
-                unhit_start=0,
-                unhit_tokens=seq_len,
-                overwrite_hit_blocks=False,
-            )
-
-        hit_tokens = hit_pages * self._page_size
-        resolved_valid = min(hit_tokens, resolved_window) if swa_valid_len is None else swa_valid_len
-        if resolved_valid > resolved_window or resolved_valid > hit_tokens:
-            raise ValueError(
-                f"swa_valid_len ({resolved_valid}) exceeds min(anchor={hit_tokens}, swa_window={resolved_window})"
-            )
-
-        swa_ok = True
-        for shard in norm_swa:
-            swa_key = encode_swa_key(
-                self._namespace,
-                anchor=hit_tokens,
-                prefix_hash=prefix_hashes[hit_pages - 1],
-                window_size=resolved_window,
-                valid_len=resolved_valid,
-                shard=shard,
-            )
-            try:
-                present = self._swa_store.exists(swa_key)
-            except Exception as exc:
-                logger.warning(
-                    "deepinfer SWA pool probe failed; degrading to full recompute "
-                    "(anchor=%d shard=%s key=%s): %s",
-                    hit_tokens,
-                    shard,
-                    swa_key,
-                    exc,
-                )
-                return ProbeResult(
-                    mode=RecoveryMode.FULL_RECOMPUTE,
-                    seq_len=seq_len,
-                    hit_tokens=0,
-                    hit_pages=0,
-                    swa_hit=False,
-                    swa_checkpoint_anchor=None,
-                    compute_start=0,
-                    replay_start=0,
-                    replay_end=0,
-                    replay_tokens=0,
-                    unhit_start=0,
-                    unhit_tokens=seq_len,
-                    overwrite_hit_blocks=False,
+            if cand_swa_exc is not None:
+                return self._full_recompute_probe(
+                    seq_len,
                     degraded=True,
                     degraded_pool=KIND_SWA,
-                    degraded_error=str(exc),
+                    degraded_error=str(cand_swa_exc),
                 )
-            if not present:
+            return self._full_recompute_probe(seq_len)
+
+        hit_tokens = hit_pages * self._page_size
+        if hit_tokens == candidate_anchor:
+            swa_ok = cand_swa_ok
+            swa_exc = cand_swa_exc
+        else:
+            if cand_swa_exc is not None:
                 swa_ok = False
-                break
+                swa_exc = cand_swa_exc
+            else:
+                resolved_valid = (
+                    min(hit_tokens, resolved_window) if swa_valid_len is None else swa_valid_len
+                )
+                if resolved_valid > resolved_window or resolved_valid > hit_tokens:
+                    raise ValueError(
+                        f"swa_valid_len ({resolved_valid}) exceeds "
+                        f"min(anchor={hit_tokens}, swa_window={resolved_window})"
+                    )
+                swa_ok, swa_exc = self._probe_swa_checkpoint(
+                    hit_tokens,
+                    prefix_hashes[hit_pages - 1],
+                    resolved_window,
+                    resolved_valid,
+                    norm_swa,
+                )
+
+        if swa_exc is not None:
+            return self._full_recompute_probe(
+                seq_len,
+                degraded=True,
+                degraded_pool=KIND_SWA,
+                degraded_error=str(swa_exc),
+            )
 
         if swa_ok:
             return ProbeResult(
