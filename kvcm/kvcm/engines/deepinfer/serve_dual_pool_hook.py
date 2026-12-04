@@ -911,6 +911,7 @@ def create_dual_pool_proxy_from_env(
 
         from kvcm.backends.mooncake.client import (
             _ensure_npu_acl_context,
+            _preload_openssl_globally,
             load_ascend_local_comm_res,
         )
 
@@ -918,6 +919,7 @@ def create_dual_pool_proxy_from_env(
         if protocol == "ascend":
             load_ascend_local_comm_res(device_id, overwrite=False)
         _ensure_npu_acl_context(protocol, device_id)
+        _preload_openssl_globally()
 
         factory = store_factory or _default_mooncake_store_factory
         block_store = factory()
