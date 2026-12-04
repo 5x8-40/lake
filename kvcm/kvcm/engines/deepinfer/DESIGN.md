@@ -99,6 +99,17 @@ DeepInfer 决定存取时机、对象集合与如何重算；存储层只处理�
 - **恢复与精度**：原生页和 ring 映射、跨 shard 同步、命中组合及故障降级是否正确；以无缓存基线和官方 bounded replay 行为确认 logits/输出的验收容差，验证已命中 block 不被覆写。
 - **资源与收益**：同进程双 client 是否能独立运行和收尾，两池真实对象大小、容量与水位/lease 如何校准，分段耗时是否表明直传或多机高速网络有收益。
 
+## 8. 未合入 PR（实现参考）
+
+这些改动不在本仓库 submodule 的 `68f0edb` 里。2026-12-04 查阅时 [#144](https://github.com/deepseek-ai/DeepInfer/pull/144)、[#214](https://github.com/deepseek-ai/DeepInfer/pull/214)、[#216](https://github.com/deepseek-ai/DeepInfer/pull/216) 都是 open。文件路径是各 PR 分支上的，不是已发布树。
+
+- **[#144](https://github.com/deepseek-ai/DeepInfer/pull/144)**：进程内 host 前缀缓存。`deepinfer/hicache/host_cache.py::HostPrefixCache`。两块 pinned host 内存：KV 页（一页一个 128-token block，字节与 GPU block 相同）和 SWA 的 stored region（`select_state_slice_to_store` / `load_state_from_store_to_prefill_cache`）。前缀是 token 哈希链，页 `i` 覆盖 `[0, 128·(i+1))`，两块内存各自 LRU。prefill 结束写入，调用方把 `on_prefill_step` 挂到 `pe_do_save_kvcache`。命中取最长页链，先留出 `DEEPINFER_YOCO_PREFILL_KEEP_TOKENS`，再退到已存 state 的 128 边界；需要 `DEEPINFER_YOCO_PREFILL_TRUNCATION_MODE=compact` 和 `DEEPINFER_PREFILL_STORE_EXTRA_STATE=1`。decode 新产生的 token 不存，下一轮作为 prompt 再存。缓存不出本进程。
+- **[#216](https://github.com/deepseek-ai/DeepInfer/pull/216)**：叠在 #144 上，在 host 池下面加一层 Mooncake Store，不替换 host 池。`deepinfer/hicache/mooncake_store.py`。路径是 GPU → 每 rank 的 host 池 → 一个共享 Store。环境变量 `DEEPINFER_HICACHE_MOONCAKE_STORE` 不设则没有这一层。示例配置一个 `master_server_addr`，`global_segment_size` 为 0。页组 key 形如 `dsv4kv/.../g.../`，SWA state key 形如 `state/.../`，进同一个 Store。host 未命中时从 Store 拉回 host 池，再走原来的 host 查找。
+- **[#214](https://github.com/deepseek-ai/DeepInfer/pull/214)**：叠在 #197 上，给 PD 分离加 Mooncake Transfer Engine。`deepinfer/hicache/pd_mooncake.py` 的 `GpuArena` / `MooncakeLink`。Prefill 把 KV 页和完整 `TO_CE` state 一次 `transfer_sync_write` 到 decode 的显存区域。默认 `--kv-transport tcp` 不变。这是 P→D 搬运，不是前缀缓存。
+- **同一条栈上被这两笔 PR 点名的**：[#147](https://github.com/deepseek-ai/DeepInfer/pull/147) 是离线引擎上的 OpenAI 兼容服务，#144 写明由它构造 `HostPrefixCache`、挂保存 hook，并在入队前调用 `try_resume`。[#195](https://github.com/deepseek-ai/DeepInfer/pull/195) 露出 `Scheduler.add_prompted_sequence` 和 `free_finished_seqs`。[#197](https://github.com/deepseek-ai/DeepInfer/pull/197) 是 `pd_server.py` 的两机 PD 分离；#214 不改它的控制 socket，只换数据面。这三笔的合入状态以各 PR 页为准。
+
+和本方案的差别：block KV 与 SWA 没有各用一个 master。#144 的两块 host 内存各自 LRU，但是进程私有。#216 只有一个 Store。恢复点退到已经存了 state 的边界，不是 block 命中保留、只重放最后 128。
+
 ## 参考与差异
 
 - [DeepInfer `llm_engine.py`](https://github.com/deepseek-ai/DeepInfer/blob/68f0edbe7f273b2465303b014a5b763b0d3643df/deepinfer/engine/llm_engine.py) 的 `LLMEngine::{pe_prepare_save_kvcache,pe_do_save_kvcache,do_save_kvcache}`，[`cache_engine.py`](https://github.com/deepseek-ai/DeepInfer/blob/68f0edbe7f273b2465303b014a5b763b0d3643df/deepinfer/worker/cache_engine.py) 的 `StateBlock` / `GPUCacheInterface::{select_state_slice_to_store,load_state_from_store_to_prefill_cache}`，以及 [官方部署 Q&A](https://github.com/deepseek-ai/DeepInfer/blob/68f0edbe7f273b2465303b014a5b763b0d3643df/doc/inference_deployment_qa.md#swa-kv-cache)。沿用原生布局、checkpoint 和 bounded replay；外部存储换成独立的双 DRAM 池。
