@@ -1,6 +1,6 @@
 # DeepInfer 双池 Mooncake 部署与实测脚本
 
-本目录提供 DeepInfer 双池（**主 KV / block 池** + **SWA 池**）的独立启停脚本、容量与介质预设模板、多节点 DRAM segment 扩容脚本，以及可在 RDMA/昇腾 A2 或无 NPU Linux 上运行的实测冒烟脚本。
+本目录提供 DeepInfer 双池（**主 KV / block 池** + **SWA 池**）的独立启停脚本、容量与介质预设模板、多节点 DRAM segment 扩容脚本，以及可在 RDMA/昇腾 A2/A5 或无 NPU Linux 上运行的实测冒烟与 Phase 3 评估脚本（8 卡 A5 实测结果与冷启动手册见 [EVAL_A5.md](../EVAL_A5.md)）。
 
 核心约束（见 [DESIGN.md](../DESIGN.md)）：
 - block 与 SWA 各用一套独立 `mooncake_master` + 存储介质（block 支持 **NoF SSD** 或 **DRAM**；SWA 保持 **DRAM**），端口、配额、水位与租约完全隔离。
@@ -214,4 +214,23 @@ python3 smoke_dual_pool.py --protocol rdma --device-name mlx5_0 --host-ip 10.0.0
 # 昇腾 A2（使用空闲卡 6 作为 worker client，卡 4/5 作为两池 Store Service）
 python3 smoke_dual_pool.py --manage-cluster --preset smoke --protocol ascend \
   --host-ip <本机非环回IP> --ascend-device 6 --hccl-port-range 26300-26334
+```
+
+## 7. 昇腾 A5 8 卡 Phase 3 一键评估与驱逐隔离脚本
+
+`eval_a5_phase3.sh` 用于在 8 卡 Ascend 950DT 上一键复现 [EVAL_A5.md](../EVAL_A5.md) 的全部 Phase 3 验收项：
+1. 清理残留 `serve.py` / `multiprocessing.spawn` 进程，重启双池 Mooncake 与 8 卡 `serve.py`（自动探测模型路径变量、在非 `set -eu` 环境下 `source` CANN `set_env.sh`、`PD_TRANSFER=off`、`sitecustomize.py` 零侵入挂载）；
+2. 执行 4.5k / 10k / 16k × 3 轮流式 TTFT 与精确字段召回基准（DP0 / DP1 / DP2）；
+3. 核验 `put_batch unavailable count == 0` 与 Block / SWA Master 双池指标完全隔离；
+4. 初始化 NPU ACL 上下文 + OpenSSL 3 `RTLD_GLOBAL` 预加载后，以 4 MiB 注册缓冲区通过 `put_from` 向 Block 池灌入 >16 GiB，断言 Block Master `master_evicted_key_count > 0` 且 SWA Master `master_evicted_key_count == 0`、`master_key_count` 增量为 0。
+
+```bash
+# 干跑校验（不重启服务、不占 NPU）
+HOST_IP=172.18.158.71 MODEL_PATH=/data/models/DeepSeek-V4.1-Flash-1017 \
+  bash eval_a5_phase3.sh --dry-run
+
+# 真机执行（CANN 9.2/9.3 与驱动 HIXL ABI 对齐后改为 PROTOCOL=ascend）
+HOST_IP=172.18.158.71 MODEL_PATH=/data/models/DeepSeek-V4.1-Flash-1017 \
+  DEEPINFER_DIR=/home/ma-user/AscendCloud/DeepInfer PRESET=small-16g PROTOCOL=tcp \
+  bash eval_a5_phase3.sh
 ```
