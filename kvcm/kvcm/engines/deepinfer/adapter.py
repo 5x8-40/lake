@@ -40,7 +40,6 @@ import hashlib
 import struct
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import Any
 
 from kvcm.engines.deepinfer.staging import (
@@ -58,7 +57,7 @@ from kvcm.engines.deepinfer.staging import (
     serialize_swa_state_to_staging,
     zero_swa_stored_region,
 )
-from kvcm.engines.deepinfer.store import StorageBackend
+from kvcm.engines.deepinfer.store import RecoveryMode, StorageBackend
 
 DEEPINFER_BASELINE_COMMIT = "68f0edbe7f273b2465303b014a5b763b0d3643df"
 
@@ -284,14 +283,6 @@ class AdapterConfig:
             raise ValueError("reserved_tail_tokens must be >= 1")
         if self.lookahead_tokens < 1:
             raise ValueError("lookahead_tokens must be >= 1")
-
-
-class RecoveryMode(str, Enum):
-    """读侧恢复决策。"""
-
-    FULL_HIT = "full_hit"
-    BOUNDED_REPLAY = "bounded_replay"
-    FULL_RECOMPUTE = "full_recompute"
 
 
 @dataclass(frozen=True)

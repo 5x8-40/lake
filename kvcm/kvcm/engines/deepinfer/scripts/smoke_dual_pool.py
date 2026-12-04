@@ -599,6 +599,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     block_segment_bytes = int(cluster_env.get("BLOCK_SEGMENT_BYTES", str(1024**3)))
     block_media = args.block_media or cluster_env.get("BLOCK_SEGMENT_TYPE", STORAGE_MEDIA_DRAM)
+    block_pool_segment_bytes = (
+        block_segment_bytes
+        if block_segment_bytes > 0
+        else (1024**3 if block_media == STORAGE_MEDIA_NOF_SSD else block_segment_bytes)
+    )
     block_metadata = (
         cluster_env.get("BLOCK_METADATA_SERVER", args.block_metadata)
         if managed and args.block_metadata == "P2PHANDSHAKE"
@@ -613,7 +618,7 @@ def main(argv: list[str] | None = None) -> int:
     pools = DeepInferConfig(
         block=MooncakePoolConfig(
             master_address=block_master,
-            segment_bytes=block_segment_bytes,
+            segment_bytes=block_pool_segment_bytes,
             metadata_server=block_metadata,
         ),
         swa=MooncakePoolConfig(
