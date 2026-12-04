@@ -1135,6 +1135,7 @@ def test_shell_scripts_syntax_and_dry_run() -> None:
         _SCRIPTS_DIR / "start_dual_pool.sh",
         _SCRIPTS_DIR / "stop_dual_pool.sh",
         _SCRIPTS_DIR / "add_segment_node.sh",
+        _SCRIPTS_DIR / "eval_a5_phase3.sh",
         _SCRIPTS_DIR / "presets" / "smoke.env",
         _SCRIPTS_DIR / "presets" / "small_16g.env",
         _SCRIPTS_DIR / "presets" / "small_64g.env",
@@ -1142,8 +1143,38 @@ def test_shell_scripts_syntax_and_dry_run() -> None:
     ]
     for path in shell_files:
         assert path.is_file(), f"missing script file: {path}"
+        assert b"\r\n" not in path.read_bytes(), f"CRLF detected in {path}"
         proc = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
         assert proc.returncode == 0, f"bash -n failed for {path}: {proc.stderr}"
+
+    eval_script = _SCRIPTS_DIR / "eval_a5_phase3.sh"
+    assert os.access(eval_script, os.X_OK), f"eval_a5_phase3.sh is not executable: {eval_script}"
+    eval_help = subprocess.run(
+        ["bash", str(eval_script), "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert eval_help.returncode == 0, f"eval_a5_phase3.sh --help failed: {eval_help.stderr}"
+    assert "--eviction-gib" in eval_help.stdout
+
+    eval_dry = subprocess.run(
+        [
+            "bash",
+            str(eval_script),
+            "--host-ip",
+            "127.0.0.1",
+            "--preset",
+            "small-16g",
+            "--protocol",
+            "tcp",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert eval_dry.returncode == 0, f"eval_a5_phase3.sh --dry-run failed: {eval_dry.stderr}\n{eval_dry.stdout}"
+    assert "eval_a5_phase3 configuration validated cleanly" in eval_dry.stdout
+    assert "put_batch unavailable count == 0" in eval_dry.stdout
 
     # 三套 DRAM 预设干跑通过（完全向后兼容）
     for preset in ("smoke", "small-16g", "small-64g"):

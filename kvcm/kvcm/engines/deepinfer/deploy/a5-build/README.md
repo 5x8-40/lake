@@ -1,6 +1,6 @@
 # Ascend A5 (950DT) DeepInfer 源码编译与上机手册
 
-本目录提供面向 **昇腾 A5（Ascend 950DT / `dav-3510`）+ CANN 9.3 + Python 3.12** 的 [`deepseek-ai/DeepInfer`](https://github.com/deepseek-ai/DeepInfer/tree/68f0edbe7f273b2465303b014a5b763b0d3643df)（基线 `68f0edbe`）可复现源码编译工具包，与双池 Mooncake DRAM 适配设计（见 [`../../DESIGN.md`](../../DESIGN.md)）对齐。
+本目录提供面向 **昇腾 A5（Ascend 950DT / `dav-3510`）+ CANN 9.3 + Python 3.12** 的 [`deepseek-ai/DeepInfer`](https://github.com/deepseek-ai/DeepInfer/tree/68f0edbe7f273b2465303b014a5b763b0d3643df)（基线 `68f0edbe`）可复现源码编译工具包，与双池 Mooncake DRAM 适配设计（见 [`../../DESIGN.md`](../../DESIGN.md)）对齐；8 卡 A5 真机评估报告与冷启动 Runbook 见 [`../../EVAL_A5.md`](../../EVAL_A5.md)。
 
 > **重要边界**：本工具包用于离线准备与 A5 真机上机执行，**不修改系统 `libstdc++` 头文件**、**不修改 CANN 安装目录**、**不静默吞错**；所有补丁均可独立开关、预检（`--check`）与回滚（`--reverse`）。镜像存在不代表宿主驱动、CANN/HIXL 动态库与 NPU wheel 的 ABI 已验证，最终组合须在目标 A5 机器上完成实机核验并记录镜像 digest。
 

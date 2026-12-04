@@ -2,6 +2,8 @@
 
 以[已确认设计](./DESIGN.md)和 [PR #93](https://github.com/5x8-40/lake/pull/93)中的骨架为起点，适配官方 DeepInfer（`3rdparty/deepinfer@68f0edb`）。单机 PoC 用两套独立的 Mooncake Store 管理 block KV 和 SWA KV，均用 DRAM；近期验证主 KV 切到 NoF-only，SWA 保持 DRAM。[架构主图](./deepinfer.svg)展示演进形态，不代表 PoC 已有 NDS 或 KVCM。计划不涉及 PD 分离。
 
+8 卡昇腾 A5 真机实测数据、驱逐隔离实证与新机冷启动 Runbook 见 [A5 评估报告与冷启动手册](./EVAL_A5.md)（可复现一键脚本见 [`scripts/eval_a5_phase3.sh`](./scripts/eval_a5_phase3.sh)）。
+
 ## 阶段总览
 
 | 阶段 | 目标 | 硬件前提 | 启动条件 |
@@ -60,6 +62,7 @@
 - 加载完整 V4.1-Flash 权重，验证冷缓存写入、跨用户前缀共享、双池命中、仅 block 命中时的有界重放、Store Service 或 Master 故障后的重算。对照无外部缓存基线比较 logits/输出，按模型容差验收并检查重放不改写已命中的 block；如需复现官方 PPL 回归，再补 16 卡 EP16/CP8/DP2。
 - 小规模压测从 block 16–64 GiB、SWA 2–4 GiB 起，按介质独立预算（NoF-only 下 block 计 SSD）。记录 TTFT P50/P99、DMA、Store I/O、重放分段耗时及命中率；多机时验证目标 RDMA 与两池争用。
 - 验收：端到端功能与精度通过，产出性能基线；切 NoF-only 前验证 SSD ↔ host staging ↔ NPU 数据与故障路径。根据数据分别评估 DRAM ↔ HBM 直传和 NoF SSD ↔ NPU 的 NDS；用 A5 实机 CANN/驱动/Mooncake 验证，不把 NVIDIA `nvmeof_transport` + `cuFile` 当作昇腾支持证明。
+- **阶段进展（2026-12-04）**：8 卡 Ascend 950DT（`DeepSeek-V4.1-Flash-1017` + `small-16g` 双 DRAM 池）Phase 3 端到端评估与 16 GiB 驱逐隔离验证已完成，详细数据与新机冷启动 Runbook 见 [EVAL_A5.md](./EVAL_A5.md)，一键复现脚本见 [`scripts/eval_a5_phase3.sh`](./scripts/eval_a5_phase3.sh)。
 - 后续两套 Master 可向上接 KVCM 做生命周期、冷热及碎片管理，KVCM 不搬运字节，不把其运行时接进客户端。MemCache 替换、3FS 和客户端 bridge 均不在首版交付内。
 
 ## 关键风险与前置依赖
