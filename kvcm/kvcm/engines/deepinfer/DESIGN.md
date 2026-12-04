@@ -2,6 +2,8 @@
 
 状态：首版方案已确认；本 PR 仅交付接口、配置和占位实现，不接入运行时，尚未做 A5 真机验证。
 
+实施顺序、硬件前提和验收标准见 [实施计划](./PLAN.md)。
+
 ## 1. 目标与架构
 
 面向昇腾 A5（Ascend 950），基于官方 [`deepseek-ai/DeepInfer`](https://github.com/deepseek-ai/DeepInfer/tree/68f0edbe7f273b2465303b014a5b763b0d3643df)（调研基线 `68f0edb`），首版沿用官方 DeepSeek V4.1-Flash 目标模型与并行配置，不采用内部 fork。官方生产 KV 存储相关代码未完整公开，不能假定可复用 SSD/3FS connector、key 或磁盘格式。首版只用 DRAM：block KV（非 SWA 的分页 KV）与 SWA KV（sliding window attention 的窗口状态）分别由两套独立的 Mooncake Store 管理。暂不接入 kvcm bridge、本地 SSD 或 3FS；PD 分离由另一条适配线负责，本方案不处理。这里是 DeepInfer 专用部署，不改变 lake 主线的分层或 KV 类型约定。
