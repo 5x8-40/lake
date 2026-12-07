@@ -2,6 +2,8 @@
 
 先在单机跑通主 KV 和 SWA 两个 DRAM 池，再验证主 KV 改用 NoF SSD。DeepInfer 固定为 `3rdparty/deepinfer@68f0edb`，不改 PD 分离。架构和读写规则见 [DESIGN.md](./DESIGN.md)。
 
+8 卡昇腾 A5 真机实测数据、驱逐隔离实证与新机冷启动 Runbook 见 [EVAL_A5.md](./EVAL_A5.md)（可复现一键脚本见 [`scripts/eval_a5_phase3.sh`](./scripts/eval_a5_phase3.sh)）。
+
 ## 阶段总览
 
 | 阶段 | 做什么 | 需要什么 |
@@ -51,5 +53,6 @@
 - 用 EP8 × CP1 跑完整 V4.1-Flash。测冷缓存写入、跨用户前缀命中、只命中 block 时的重放、存储进程或 Master 停止后的重算。和关闭缓存时的 logits/输出比，确认重放不改已有 block。要复跑官方 PPL 再用 16 卡 EP16/CP8/DP2。
 - 压测从主 KV 16–64 GiB、SWA 2–4 GiB 起，记录命中率、TTFT P50/P99、ITL 和 DMA、存储 I/O、重放的分段耗时。多机可加 A2 或 Linux DRAM 节点，测 RDMA 和两池争用。
 - 主 KV 切 SSD 前，确认副本类型是 `NOF_SSD`，用 host buffer 验证读写和故障重算。DRAM ↔ HBM 直传和 NoF SSD ↔ NPU 的 NDS 分开评估，按实测收益决定是否做。
+- 8 卡 Ascend 950DT（`DeepSeek-V4.1-Flash-1017` + `small-16g` 双 DRAM 池）Phase 3 端到端评估与 16 GiB 驱逐隔离验证记录见 [EVAL_A5.md](./EVAL_A5.md)，一键复现脚本见 [`scripts/eval_a5_phase3.sh`](./scripts/eval_a5_phase3.sh)。
 
 MemCache、3FS 和 KVCM 接入不在这次交付里。以后若接 KVCM，从两套 Master 接，不改 worker 读写。

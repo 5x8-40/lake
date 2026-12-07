@@ -1,0 +1,52 @@
+From: lake Phase 1D A5 Build Kit
+Subject: [PATCH 2/4] scripts/build_shmem.sh: fix ld.lld __tunable_is_initialized@GLIBC_PRIVATE
+
+On Ubuntu 22.04 / newer glibc with CANN 9.3.0-beta.1, hicann/shmem's CMake
+probes `bisheng`, whose bundled ld.lld defaults to --no-allow-shlib-undefined
+and rejects glibc's internal `__tunable_is_initialized@GLIBC_PRIVATE` symbol
+(AndyLi429/DeepInfer#2 Comment 1).
+
+Fixes:
+  1. Pass configurable SHMEM_LINKER_FIX_FLAGS (default:
+     `-Wl,--allow-shlib-undefined`, override to `-fuse-ld=bfd` or empty string
+     to disable) via both LDFLAGS (picked up during CMake project() compiler
+     detection) and single-token CMake flags inside COMPILE_OPTIONS (required
+     because hicann/shmem/setup.py splits COMPILE_OPTIONS on whitespace).
+  2. Allow optional SHMEM_CMAKE_C_COMPILER / SHMEM_CMAKE_CXX_COMPILER and
+     offline mirror overrides SHMEM_GIT_URL / JSON_GIT_URL.
+
+Target repo: DeepInfer root (pinned at 68f0edbe).
+
+diff --git a/scripts/build_shmem.sh b/scripts/build_shmem.sh
+--- a/scripts/build_shmem.sh
++++ b/scripts/build_shmem.sh
+@@ -14,13 +14,26 @@ checkout() {
+   git -C "$dest" checkout -q --detach "$revision"
+ }
+ 
+-checkout "$work_dir/shmem" https://github.com/hicann/shmem.git "$shmem_revision"
+-checkout "$work_dir/shmem/3rdparty/json" https://github.com/nlohmann/json.git "$json_revision"
++shmem_git_url="${SHMEM_GIT_URL:-https://github.com/hicann/shmem.git}"
++json_git_url="${JSON_GIT_URL:-https://github.com/nlohmann/json.git}"
++checkout "$work_dir/shmem" "$shmem_git_url" "$shmem_revision"
++checkout "$work_dir/shmem/3rdparty/json" "$json_git_url" "$json_revision"
++
++linker_fix_flags="${SHMEM_LINKER_FIX_FLAGS--Wl,--allow-shlib-undefined}"
++compile_options="-DACLSHMEM_MULTI_LINK_SUPPORT=ON"
++if [ -n "$linker_fix_flags" ]; then
++  export LDFLAGS="${LDFLAGS:+${LDFLAGS} }${linker_fix_flags}"
++  compile_options="${compile_options} -DCMAKE_EXE_LINKER_FLAGS=${linker_fix_flags}"
++  compile_options="${compile_options} -DCMAKE_SHARED_LINKER_FLAGS=${linker_fix_flags}"
++  compile_options="${compile_options} -DCMAKE_MODULE_LINKER_FLAGS=${linker_fix_flags}"
++fi
++[ -n "${SHMEM_CMAKE_C_COMPILER:-}" ] && compile_options="${compile_options} -DCMAKE_C_COMPILER=${SHMEM_CMAKE_C_COMPILER}"
++[ -n "${SHMEM_CMAKE_CXX_COMPILER:-}" ] && compile_options="${compile_options} -DCMAKE_CXX_COMPILER=${SHMEM_CMAKE_CXX_COMPILER}"
+ 
+ mkdir -p "$wheel_dir"
+ cd "$work_dir/shmem"
+ VERSION="1.7.0+multilink.g${shmem_revision:0:8}" SOC_TYPE=Ascend950 ACLSHMEM_UDMA_SUPPORT=ON \
+-  COMPILE_OPTIONS=-DACLSHMEM_MULTI_LINK_SUPPORT=ON \
++  COMPILE_OPTIONS="$compile_options" \
+   python -m pip wheel --no-build-isolation --no-deps --wheel-dir "$work_dir/wheels" .
+ python -m pip install --no-index --no-deps --force-reinstall "$work_dir"/wheels/cann_shmem-*.whl
+ mv "$work_dir"/wheels/cann_shmem-*.whl "$wheel_dir/"
