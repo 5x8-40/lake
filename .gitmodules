@@ -55,3 +55,6 @@
 [submodule "3rdparty/tair-kvcache"]
 	path = 3rdparty/tair-kvcache
 	url = https://github.com/alibaba/tair-kvcache.git
+[submodule "3rdparty/deepinfer"]
+	path = 3rdparty/deepinfer
+	url = https://github.com/deepseek-ai/DeepInfer.git
