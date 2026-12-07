@@ -1,4 +1,4 @@
-"""DeepInfer 引擎侧使用的存储接口；不加载运行时或 native 绑定。"""
+"""DeepInfer 的存储接口，只有 Python 骨架。"""
 
 from __future__ import annotations
 
@@ -8,11 +8,11 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class MooncakePoolConfig:
-    """单副本、无 HA 的 DRAM PoC；每个 Store Service 默认挂载 1 GiB。
+    """单副本 DRAM 测试配置。
 
-    segment_bytes 是 Store Service 容量，不是 worker 的 global_segment_size。
-    后者由客户端部署独立配置，默认 0，不贡献本机 segment。
-    metadata_server 只配置发现机制，不选择数据面协议。
+    segment_bytes 是存储进程挂到 Master 的 DRAM 容量，默认 1 GiB。
+    worker 的 global_segment_size 另配，默认 0。
+    metadata_server 用来找传输端点，不选择 TCP 或 RDMA。
     """
 
     master_address: str
