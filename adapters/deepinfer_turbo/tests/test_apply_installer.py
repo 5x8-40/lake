@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pure-CPU unit tests for apply_to_deepinfer_turbo.py and dual-master scripts."""
+"""Pure-CPU unit tests for apply_to_deepinfer_turbo.py, patches, and scripts."""
 
 from __future__ import annotations
 
 import json
 import subprocess
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -15,12 +17,37 @@ pytestmark = pytest.mark.cpu
 
 _ADAPTER_ROOT = Path(__file__).resolve().parents[1]
 _OVERLAY_DIR = _ADAPTER_ROOT / "overlay"
+_PATCHES_DIR = _ADAPTER_ROOT / "patches"
 _SCRIPTS_DIR = _ADAPTER_ROOT / "scripts"
+
+
+def _make_probe4_env_check_content() -> str:
+    """Build an env_check.py matching Probe 4 lines 315-327 at exact line numbers."""
+    prefix = "".join(f"# pad line {i}\n" for i in range(1, 315))
+    body = (
+        "def check_transfer_engine(cfg: ServeConfig) -> str | None:\n"
+        '    """P/D 形态要求 Mooncake 传输引擎可导入（混部单实例跳过，4.2.3 传输引擎行）。"""\n'
+        "    if not cfg.is_pd and not cfg.kv_pool:\n"
+        "        return None\n"
+        "    import importlib\n"
+        "\n"
+        "    try:\n"
+        '        importlib.import_module("mooncake.engine")\n'
+        "    except Exception as exc:  # noqa: BLE001 - 缺件统一转成 EnvCheckError\n"
+        '        raise EnvCheckError(f"role={cfg.role} requires the Mooncake transfer engine but \'import mooncake.engine\' failed: {exc}") from exc\n'
+        '    return "mooncake.engine"\n'
+        "\n"
+        "\n"
+        "def assert_engine_modules_not_imported() -> None:\n"
+        "    pass\n"
+    )
+    return prefix + body
 
 
 def test_installer_check_apply_idempotent_drift_and_revert(tmp_path: Path) -> None:
     target = tmp_path / "DeepInfer-turbo"
     target.mkdir()
+    assert not (target / ".git").exists()
     patches_dir = tmp_path / "empty_patches"
 
     # Seed a pre-existing file that will be overwritten by overlay to verify backup/restore.
@@ -76,43 +103,92 @@ def test_installer_check_apply_idempotent_drift_and_revert(tmp_path: Path) -> No
     assert not (target / installer.BACKUP_DIR_NAME).exists()
 
 
-def test_installer_applies_and_reverts_unified_patch(tmp_path: Path) -> None:
-    target = tmp_path / "DeepInfer-turbo"
-    (target / "deepinfer_turbo").mkdir(parents=True)
-    sample = target / "deepinfer_turbo" / "sample.py"
-    sample.write_text("line1\nvalue = False\nline3\n", encoding="utf-8")
+@pytest.mark.parametrize("prefer_patch_bin", [True, False])
+def test_non_git_env_check_patch_apply_idempotent_revert_and_behavior(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prefer_patch_bin: bool,
+) -> None:
+    target = tmp_path / "DeepInfer-turbo-nongit"
+    env_check_path = target / "deepinfer_turbo" / "entrypoints" / "cli" / "env_check.py"
+    env_check_path.parent.mkdir(parents=True)
+    original_text = _make_probe4_env_check_content()
+    env_check_path.write_text(original_text, encoding="utf-8")
+    assert not (target / ".git").exists()
 
-    patches_dir = tmp_path / "patches"
-    patches_dir.mkdir()
-    patch_file = patches_dir / "0001-enable-sample.patch"
-    patch_file.write_text(
-        "--- a/deepinfer_turbo/sample.py\n"
-        "+++ b/deepinfer_turbo/sample.py\n"
-        "@@ -1,3 +1,3 @@\n"
-        " line1\n"
-        "-value = False\n"
-        "+value = True\n"
-        " line3\n",
-        encoding="utf-8",
+    # Check reports applicable before apply.
+    rep_before = installer.check_installation(
+        target, _OVERLAY_DIR, _PATCHES_DIR, prefer_patch_bin=prefer_patch_bin
+    )
+    assert not rep_before.all_ok
+    assert any(
+        p.patch_name == "0002-env-check-mooncake-store.patch" and p.status == "applicable"
+        for p in rep_before.patches
     )
 
-    rep_before = installer.check_installation(target, _OVERLAY_DIR, patches_dir)
-    assert rep_before.patches[0].status == "applicable"
+    # Apply overlay + real 0002-env-check-mooncake-store.patch on non-git dir.
+    res1 = installer.apply_installation(
+        target, _OVERLAY_DIR, _PATCHES_DIR, prefer_patch_bin=prefer_patch_bin
+    )
+    assert "0002-env-check-mooncake-store.patch" in res1["patches_applied"]
+    patched_text = env_check_path.read_text(encoding="utf-8")
+    assert 'importlib.import_module("mooncake.store")' in patched_text
+    assert 'return "mooncake.engine+store"' in patched_text
 
-    res = installer.apply_installation(target, _OVERLAY_DIR, patches_dir)
-    assert res["patches_applied"] == ["0001-enable-sample.patch"]
-    assert "value = True" in sample.read_text(encoding="utf-8")
+    # Verify backup manifest recorded patched original file.
+    manifest_path = target / installer.BACKUP_DIR_NAME / installer.MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "deepinfer_turbo/entrypoints/cli/env_check.py" in manifest["patched_files"]
 
-    # Idempotent check & re-apply.
-    rep_after = installer.check_installation(target, _OVERLAY_DIR, patches_dir)
+    # Idempotent check & second apply.
+    rep_after = installer.check_installation(
+        target, _OVERLAY_DIR, _PATCHES_DIR, prefer_patch_bin=prefer_patch_bin
+    )
     assert rep_after.all_ok is True
-    assert rep_after.patches[0].status == "applied"
-    assert installer.apply_installation(target, _OVERLAY_DIR, patches_dir)["patches_applied"] == []
+    assert all(p.status == "applied" for p in rep_after.patches)
+    res2 = installer.apply_installation(
+        target, _OVERLAY_DIR, _PATCHES_DIR, prefer_patch_bin=prefer_patch_bin
+    )
+    assert res2["copied"] == []
+    assert res2["patches_applied"] == []
 
-    # Revert restores original sample.py.
-    rev = installer.revert_installation(target, patches_dir)
-    assert rev["patches_reverted"] == ["0001-enable-sample.patch"]
-    assert "value = False" in sample.read_text(encoding="utf-8")
+    # Execute the patched check_transfer_engine function directly to verify runtime semantics.
+    class EnvCheckError(RuntimeError):
+        pass
+
+    ns: dict[str, object] = {"ServeConfig": object, "EnvCheckError": EnvCheckError}
+    exec(compile(patched_text, str(env_check_path), "exec"), ns)
+    check_fn = ns["check_transfer_engine"]
+    assert callable(check_fn)
+
+    fake_mc = types.ModuleType("mooncake")
+    fake_engine = types.ModuleType("mooncake.engine")
+    fake_store = types.ModuleType("mooncake.store")
+    monkeypatch.setitem(sys.modules, "mooncake", fake_mc)
+    monkeypatch.setitem(sys.modules, "mooncake.engine", fake_engine)
+    monkeypatch.delitem(sys.modules, "mooncake.store", raising=False)
+
+    # 1) Neither PD nor kv_pool -> None
+    assert check_fn(types.SimpleNamespace(is_pd=False, kv_pool=False, role="N")) is None
+    # 2) PD without kv_pool -> "mooncake.engine"
+    assert check_fn(types.SimpleNamespace(is_pd=True, kv_pool=False, role="P")) == "mooncake.engine"
+    # 3) role=N with kv_pool=True and missing mooncake.store -> raises EnvCheckError
+    with pytest.raises(EnvCheckError, match="mooncake.store"):
+        check_fn(types.SimpleNamespace(is_pd=False, kv_pool=True, role="N"))
+    # 4) role=N with kv_pool=True and mooncake.store present -> "mooncake.engine+store"
+    monkeypatch.setitem(sys.modules, "mooncake.store", fake_store)
+    assert (
+        check_fn(types.SimpleNamespace(is_pd=False, kv_pool=True, role="N"))
+        == "mooncake.engine+store"
+    )
+
+    # Full revert restores env_check.py byte-for-byte and removes backup dir.
+    rev = installer.revert_installation(
+        target, _PATCHES_DIR, prefer_patch_bin=prefer_patch_bin
+    )
+    assert "0002-env-check-mooncake-store.patch" in rev["patches_reverted"]
+    assert env_check_path.read_text(encoding="utf-8") == original_text
+    assert not (target / installer.BACKUP_DIR_NAME).exists()
 
 
 def test_dual_master_scripts_syntax_and_dry_run() -> None:
@@ -144,6 +220,3 @@ def test_dual_master_scripts_syntax_and_dry_run() -> None:
         text=True,
     )
     assert bad.returncode == 2
-
-    # Ensure JSON CLI check output is valid JSON.
-    _ = json.dumps({"ok": True})

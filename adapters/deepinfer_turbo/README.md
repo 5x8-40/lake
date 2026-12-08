@@ -20,7 +20,9 @@ adapters/deepinfer_turbo/
 │   ├── start_dual_mooncake_masters.sh  # Isolated block (:50151) + swa (:50251) launcher
 │   ├── stop_dual_mooncake_masters.sh   # Clean shutdown (segment holders -> masters)
 │   ├── store_segment_holder.py         # Pure DRAM segment holder process
-│   └── apply_to_deepinfer_turbo.py     # Idempotent --check / --apply / --revert installer
+│   └── apply_to_deepinfer_turbo.py     # Idempotent non-git --check / --apply / --revert installer
+├── patches/
+│   └── 0002-env-check-mooncake-store.patch  # Verify mooncake.store when cfg.kv_pool is enabled
 └── tests/                              # Pure-CPU pytest suite (pytest -m cpu)
 ```
 
@@ -29,6 +31,12 @@ adapters/deepinfer_turbo/
 > **Important**: **DO NOT** run `pip install mooncake-transfer-engine` — the default
 > package is compiled with CUDA (`-DUSE_CUDA=ON`) and dynamically links `libcuda.so.1`,
 > which fails to import on Ascend containers.
+>
+> **Container probe confirmation (`deepinfer-turbo:v5`)**: CANN 9.3.0 in
+> `deepinfer-turbo:v5` on HCE 3.0 (`glibc 2.38`) ships `libascendcl.so`,
+> `libcann_hixl.so`, `libllm_datadist.so`, and `libmetadef.so`, confirming full
+> eligibility for the primary `mooncake-transfer-engine-npu==0.3.14.post1`
+> (`manylinux_2_35_aarch64`) wheel.
 
 Check whether `libllm_datadist.so` is present in CANN 9.3.0 first:
 

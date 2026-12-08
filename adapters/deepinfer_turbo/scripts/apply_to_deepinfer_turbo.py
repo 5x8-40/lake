@@ -2,10 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Idempotent overlay and patch installer/checker for DeepInfer-turbo.
 
-Copies Apache 2.0 drop-in modules from ``adapters/deepinfer_turbo/overlay/``
-into a target ``DeepInfer-turbo`` directory (default ``/opt/DeepInfer-turbo``),
-optionally applies any unified diffs in ``adapters/deepinfer_turbo/patches/``,
-and supports ``--check`` and full ``--revert`` using a manifest backup.
+Works cleanly on non-git target directories (such as ``/opt/DeepInfer-turbo``
+inside container images where ``.git`` is absent):
+- Copies Apache 2.0 drop-in modules from ``adapters/deepinfer_turbo/overlay/``.
+- Applies unified diffs from ``adapters/deepinfer_turbo/patches/`` using GNU
+  ``patch -p1`` when available, with a pure-Python unified-diff fallback when
+  the ``patch`` binary is absent.
+- Records every created, overwritten, and patched file in a backup manifest
+  under ``<target>/.deepinfer-turbo-kvcm-backup/`` for deterministic
+  ``--check``, idempotent ``--apply``, and byte-exact ``--revert``.
 """
 
 from __future__ import annotations
@@ -13,14 +18,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
-import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 BACKUP_DIR_NAME = ".deepinfer-turbo-kvcm-backup"
 MANIFEST_NAME = "manifest.json"
+
+_HUNK_HEADER_RE = re.compile(
+    r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -50,6 +59,213 @@ def _iter_patch_files(patches_dir: Path) -> list[Path]:
     return sorted(p for p in patches_dir.glob("*.patch") if p.is_file())
 
 
+# ---------------------------------------------------------------------------
+# Pure-Python unified diff parser / applier (zero .git / patch binary needed)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _DiffHunk:
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    lines: list[tuple[str, str]]  # (tag in {' ', '-', '+'}, line_with_nl)
+
+
+@dataclass
+class _FilePatch:
+    old_path: str
+    new_path: str
+    hunks: list[_DiffHunk]
+
+    @property
+    def target_relpath(self) -> str:
+        raw = self.new_path if self.new_path != "/dev/null" else self.old_path
+        # Strip -p1 prefix (e.g. a/ or b/).
+        if "/" in raw:
+            return raw.split("/", 1)[1]
+        return raw
+
+
+def _strip_header_path(raw: str) -> str:
+    # Header format: "--- a/path/to/file\t2026-..." or "--- a/path/to/file"
+    token = raw.split("\t", 1)[0].strip()
+    if token.startswith('"') and token.endswith('"') and len(token) >= 2:
+        token = token[1:-1]
+    return token
+
+
+def parse_unified_diff(text: str) -> list[_FilePatch]:
+    """Parse a standard unified diff into a list of ``_FilePatch`` objects."""
+    raw_lines = text.splitlines(keepends=True)
+    idx = 0
+    n = len(raw_lines)
+    file_patches: list[_FilePatch] = []
+
+    while idx < n:
+        line = raw_lines[idx]
+        if line.startswith("--- ") and idx + 1 < n and raw_lines[idx + 1].startswith("+++ "):
+            old_path = _strip_header_path(line[4:])
+            new_path = _strip_header_path(raw_lines[idx + 1][4:])
+            idx += 2
+            hunks: list[_DiffHunk] = []
+            while idx < n:
+                hline = raw_lines[idx]
+                m = _HUNK_HEADER_RE.match(hline)
+                if not m:
+                    if hline.startswith("--- ") or hline.startswith("diff --git "):
+                        break
+                    idx += 1
+                    continue
+                old_start = int(m.group(1))
+                old_count = int(m.group(2)) if m.group(2) is not None else 1
+                new_start = int(m.group(3))
+                new_count = int(m.group(4)) if m.group(4) is not None else 1
+                idx += 1
+
+                hunk_lines: list[tuple[str, str]] = []
+                seen_old = 0
+                seen_new = 0
+                while idx < n and (seen_old < old_count or seen_new < new_count):
+                    cur = raw_lines[idx]
+                    if cur.startswith("\\ No newline at end of file"):
+                        if hunk_lines:
+                            tag, prev = hunk_lines[-1]
+                            hunk_lines[-1] = (tag, prev.rstrip("\r\n"))
+                        idx += 1
+                        continue
+                    if not cur:
+                        break
+                    tag = cur[0]
+                    if tag == " ":
+                        hunk_lines.append((" ", cur[1:]))
+                        seen_old += 1
+                        seen_new += 1
+                    elif tag == "-":
+                        hunk_lines.append(("-", cur[1:]))
+                        seen_old += 1
+                    elif tag == "+":
+                        hunk_lines.append(("+", cur[1:]))
+                        seen_new += 1
+                    elif cur in ("\n", "\r\n"):
+                        # Tolerate stripped empty context line.
+                        hunk_lines.append((" ", cur))
+                        seen_old += 1
+                        seen_new += 1
+                    else:
+                        break
+                    idx += 1
+
+                # Consume trailing "\ No newline at end of file" right after hunk end.
+                if idx < n and raw_lines[idx].startswith("\\ No newline at end of file"):
+                    if hunk_lines:
+                        tag, prev = hunk_lines[-1]
+                        hunk_lines[-1] = (tag, prev.rstrip("\r\n"))
+                    idx += 1
+
+                hunks.append(
+                    _DiffHunk(
+                        old_start=old_start,
+                        old_count=old_count,
+                        new_start=new_start,
+                        new_count=new_count,
+                        lines=hunk_lines,
+                    )
+                )
+            file_patches.append(_FilePatch(old_path=old_path, new_path=new_path, hunks=hunks))
+        else:
+            idx += 1
+
+    return file_patches
+
+
+def _apply_hunks_to_lines(
+    src_lines: list[str],
+    hunks: list[_DiffHunk],
+    *,
+    reverse: bool = False,
+) -> list[str] | None:
+    """Apply *hunks* to *src_lines*; return updated lines or None on mismatch."""
+    lines = list(src_lines)
+    delta = 0
+
+    for hunk in hunks:
+        if not reverse:
+            expected = [txt for tag, txt in hunk.lines if tag in (" ", "-")]
+            replacement = [txt for tag, txt in hunk.lines if tag in (" ", "+")]
+            hint = max(0, hunk.old_start - 1 + delta)
+        else:
+            expected = [txt for tag, txt in hunk.lines if tag in (" ", "+")]
+            replacement = [txt for tag, txt in hunk.lines if tag in (" ", "-")]
+            hint = max(0, hunk.new_start - 1 + delta)
+
+        exp_len = len(expected)
+        match_pos: int | None = None
+
+        if hint + exp_len <= len(lines) and lines[hint : hint + exp_len] == expected:
+            match_pos = hint
+        else:
+            # Search outward from hint to tolerate line-number drift from other edits.
+            max_offset = len(lines)
+            for dist in range(1, max_offset + 1):
+                for cand in (hint - dist, hint + dist):
+                    if 0 <= cand and cand + exp_len <= len(lines):
+                        if lines[cand : cand + exp_len] == expected:
+                            match_pos = cand
+                            break
+                if match_pos is not None:
+                    break
+
+        if match_pos is None:
+            return None
+
+        lines[match_pos : match_pos + exp_len] = replacement
+        delta += len(replacement) - exp_len
+
+    return lines
+
+
+def _python_apply_patch(
+    target_dir: Path,
+    patch_file: Path,
+    *,
+    reverse: bool = False,
+    dry_run: bool = False,
+) -> bool:
+    """Apply or dry-run a unified diff purely in Python (no git / patch binary)."""
+    file_patches = parse_unified_diff(patch_file.read_text(encoding="utf-8"))
+    if not file_patches:
+        return False
+
+    staged_writes: list[tuple[Path, str]] = []
+    for fp in file_patches:
+        dst = target_dir / fp.target_relpath
+        if not dst.is_file():
+            return False
+        src_lines = dst.read_text(encoding="utf-8").splitlines(keepends=True)
+        updated = _apply_hunks_to_lines(src_lines, fp.hunks, reverse=reverse)
+        if updated is None:
+            return False
+        staged_writes.append((dst, "".join(updated)))
+
+    if not dry_run:
+        for dst, content in staged_writes:
+            dst.write_text(content, encoding="utf-8")
+    return True
+
+
+def _patch_target_relpaths(patch_file: Path) -> list[str]:
+    return [
+        fp.target_relpath
+        for fp in parse_unified_diff(patch_file.read_text(encoding="utf-8"))
+    ]
+
+
+def _has_patch_binary() -> bool:
+    return shutil.which("patch") is not None
+
+
 @dataclass
 class CheckEntry:
     rel_path: str
@@ -75,32 +291,78 @@ class CheckReport:
         return files_ok and patches_ok
 
 
-def _probe_patch_status(target_dir: Path, patch_file: Path) -> str:
+def _probe_patch_status(
+    target_dir: Path,
+    patch_file: Path,
+    *,
+    prefer_patch_bin: bool = True,
+) -> str:
     """Check whether *patch_file* is already applied, applicable, or conflicting."""
-    # Try reverse dry-run first: if reverse succeeds, patch is already applied.
-    rev = subprocess.run(
-        ["patch", "--dry-run", "-p1", "-R", "-N", "-i", str(patch_file)],
-        cwd=str(target_dir),
-        capture_output=True,
-        text=True,
-    )
-    if rev.returncode == 0:
+    if prefer_patch_bin and _has_patch_binary():
+        rev = subprocess.run(
+            ["patch", "--dry-run", "-p1", "-R", "-N", "-i", str(patch_file)],
+            cwd=str(target_dir),
+            capture_output=True,
+            text=True,
+        )
+        if rev.returncode == 0:
+            return "applied"
+        fwd = subprocess.run(
+            ["patch", "--dry-run", "-p1", "-N", "-i", str(patch_file)],
+            cwd=str(target_dir),
+            capture_output=True,
+            text=True,
+        )
+        if fwd.returncode == 0:
+            return "applicable"
+        return "conflict"
+
+    if _python_apply_patch(target_dir, patch_file, reverse=True, dry_run=True):
         return "applied"
-    fwd = subprocess.run(
-        ["patch", "--dry-run", "-p1", "-N", "-i", str(patch_file)],
-        cwd=str(target_dir),
-        capture_output=True,
-        text=True,
-    )
-    if fwd.returncode == 0:
+    if _python_apply_patch(target_dir, patch_file, reverse=False, dry_run=True):
         return "applicable"
     return "conflict"
+
+
+def _run_apply_patch(
+    target_dir: Path,
+    patch_file: Path,
+    *,
+    reverse: bool = False,
+    prefer_patch_bin: bool = True,
+) -> None:
+    if prefer_patch_bin and _has_patch_binary():
+        cmd = ["patch", "-p1", "-N"]
+        if reverse:
+            cmd.append("-R")
+        cmd.extend(["-i", str(patch_file)])
+        res = subprocess.run(
+            cmd,
+            cwd=str(target_dir),
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            op = "revert" if reverse else "apply"
+            raise RuntimeError(
+                f"failed to {op} patch {patch_file.name}: {res.stderr or res.stdout}"
+            )
+        return
+
+    ok = _python_apply_patch(target_dir, patch_file, reverse=reverse, dry_run=False)
+    if not ok:
+        op = "revert" if reverse else "apply"
+        raise RuntimeError(
+            f"pure-Python fallback failed to {op} patch {patch_file.name} against {target_dir}"
+        )
 
 
 def check_installation(
     target_dir: Path,
     overlay_dir: Path,
     patches_dir: Path,
+    *,
+    prefer_patch_bin: bool = True,
 ) -> CheckReport:
     file_entries: list[CheckEntry] = []
     for rel in _iter_overlay_files(overlay_dir):
@@ -115,7 +377,7 @@ def check_installation(
 
     patch_entries: list[PatchCheckEntry] = []
     for pf in _iter_patch_files(patches_dir):
-        status = _probe_patch_status(target_dir, pf)
+        status = _probe_patch_status(target_dir, pf, prefer_patch_bin=prefer_patch_bin)
         patch_entries.append(PatchCheckEntry(pf.name, status))
 
     return CheckReport(
@@ -129,8 +391,10 @@ def apply_installation(
     target_dir: Path,
     overlay_dir: Path,
     patches_dir: Path,
+    *,
+    prefer_patch_bin: bool = True,
 ) -> dict[str, list[str]]:
-    """Idempotently install overlay files and optional patches with backup manifest."""
+    """Idempotently install overlay files and patches on a git or non-git target."""
     if not target_dir.is_dir():
         raise FileNotFoundError(f"target directory does not exist: {target_dir}")
 
@@ -142,12 +406,14 @@ def apply_installation(
         manifest = {
             "created_files": [],
             "overwritten_files": [],
+            "patched_files": [],
             "applied_patches": [],
         }
 
-    created_set = set(manifest["created_files"])
-    overwritten_set = set(manifest["overwritten_files"])
-    applied_patches = list(manifest["applied_patches"])
+    created_set = set(manifest.get("created_files", []))
+    overwritten_set = set(manifest.get("overwritten_files", []))
+    patched_files_set = set(manifest.get("patched_files", []))
+    applied_patches = list(manifest.get("applied_patches", []))
 
     copied: list[str] = []
     unchanged: list[str] = []
@@ -177,19 +443,22 @@ def apply_installation(
         copied.append(rel_str)
 
     for pf in _iter_patch_files(patches_dir):
-        status = _probe_patch_status(target_dir, pf)
+        status = _probe_patch_status(target_dir, pf, prefer_patch_bin=prefer_patch_bin)
         if status == "applied":
             continue
         if status != "applicable":
             raise RuntimeError(f"patch conflict for {pf.name} against {target_dir}")
-        res = subprocess.run(
-            ["patch", "-p1", "-N", "-i", str(pf)],
-            cwd=str(target_dir),
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode != 0:
-            raise RuntimeError(f"failed to apply patch {pf.name}: {res.stderr or res.stdout}")
+
+        # Back up original target files before patching so --revert is always exact.
+        for rel_str in _patch_target_relpaths(pf):
+            src_file = target_dir / rel_str
+            if src_file.is_file() and rel_str not in patched_files_set:
+                bak_file = backup_dir / "patched" / rel_str
+                bak_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, bak_file)
+                patched_files_set.add(rel_str)
+
+        _run_apply_patch(target_dir, pf, reverse=False, prefer_patch_bin=prefer_patch_bin)
         if pf.name not in applied_patches:
             applied_patches.append(pf.name)
         patches_done.append(pf.name)
@@ -197,6 +466,7 @@ def apply_installation(
     backup_dir.mkdir(parents=True, exist_ok=True)
     manifest["created_files"] = sorted(created_set)
     manifest["overwritten_files"] = sorted(overwritten_set)
+    manifest["patched_files"] = sorted(patched_files_set)
     manifest["applied_patches"] = applied_patches
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
@@ -210,6 +480,8 @@ def apply_installation(
 def revert_installation(
     target_dir: Path,
     patches_dir: Path,
+    *,
+    prefer_patch_bin: bool = True,
 ) -> dict[str, list[str]]:
     """Revert overlay files and applied patches recorded in the backup manifest."""
     backup_dir = target_dir / BACKUP_DIR_NAME
@@ -222,25 +494,33 @@ def revert_installation(
     restored: list[str] = []
     patches_reverted: list[str] = []
 
-    # Reverse patches in reverse application order.
+    patched_files_restored: set[str] = set()
+    # Prefer restoring backed-up pre-patch originals for guaranteed byte-exact revert.
+    for rel_str in manifest.get("patched_files", []):
+        bak_file = backup_dir / "patched" / rel_str
+        dst = target_dir / rel_str
+        if bak_file.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bak_file, dst)
+            restored.append(rel_str)
+            patched_files_restored.add(rel_str)
+
+    # Reverse any applied patches whose targets were not already restored from backup.
     for patch_name in reversed(manifest.get("applied_patches", [])):
         pf = patches_dir / patch_name
         if not pf.is_file():
+            if patched_files_restored:
+                patches_reverted.append(patch_name)
             continue
-        if _probe_patch_status(target_dir, pf) == "applied":
-            res = subprocess.run(
-                ["patch", "-p1", "-R", "-N", "-i", str(pf)],
-                cwd=str(target_dir),
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(
-                    f"failed to revert patch {patch_name}: {res.stderr or res.stdout}"
-                )
+        targets = set(_patch_target_relpaths(pf))
+        if targets and targets.issubset(patched_files_restored):
+            patches_reverted.append(patch_name)
+            continue
+        if _probe_patch_status(target_dir, pf, prefer_patch_bin=prefer_patch_bin) == "applied":
+            _run_apply_patch(target_dir, pf, reverse=True, prefer_patch_bin=prefer_patch_bin)
             patches_reverted.append(patch_name)
 
-    # Restore overwritten files from backup.
+    # Restore overwritten overlay files from backup.
     for rel_str in manifest.get("overwritten_files", []):
         bak_file = backup_dir / "files" / rel_str
         dst = target_dir / rel_str

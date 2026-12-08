@@ -1,0 +1,15 @@
+--- a/deepinfer_turbo/entrypoints/cli/env_check.py
++++ b/deepinfer_turbo/entrypoints/cli/env_check.py
+@@ -321,6 +321,12 @@ def check_transfer_engine(cfg: ServeConfig) -> str | None:
+     try:
+         importlib.import_module("mooncake.engine")
+     except Exception as exc:  # noqa: BLE001 - 缺件统一转成 EnvCheckError
+         raise EnvCheckError(f"role={cfg.role} requires the Mooncake transfer engine but 'import mooncake.engine' failed: {exc}") from exc
++    if cfg.kv_pool:
++        try:
++            importlib.import_module("mooncake.store")
++        except Exception as exc:  # noqa: BLE001 - 缺件统一转成 EnvCheckError
++            raise EnvCheckError(f"role={cfg.role} with kv_pool requires Mooncake Store but 'import mooncake.store' failed: {exc}") from exc
++        return "mooncake.engine+store"
+     return "mooncake.engine"
+ 
