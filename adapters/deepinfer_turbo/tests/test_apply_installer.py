@@ -1057,3 +1057,78 @@ def test_dual_master_scripts_syntax_and_dry_run() -> None:
         text=True,
     )
     assert bad.returncode == 2
+
+
+@pytest.mark.parametrize("hang_close", [False, True])
+def test_store_segment_holder_sigterm_exits_cleanly_under_1s(
+    tmp_path: Path,
+    hang_close: bool,
+) -> None:
+    """Verify store_segment_holder.py exits with code 0 within <1s on SIGTERM even if close() hangs."""
+    import os
+    import signal
+
+    fake_pkg = tmp_path / "fake_site" / "mooncake"
+    fake_pkg.mkdir(parents=True)
+    (fake_pkg / "__init__.py").write_text("", encoding="utf-8")
+    close_body = "import time; time.sleep(30)" if hang_close else "return 0"
+    (fake_pkg / "store.py").write_text(
+        "import signal\n"
+        "class MooncakeDistributedStore:\n"
+        "    def setup(self, *args, **kwargs):\n"
+        "        # Simulate a C++ extension clobbering SIGTERM during setup().\n"
+        "        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "        return 0\n"
+        "    def close(self):\n"
+        f"        {close_body}\n",
+        encoding="utf-8",
+    )
+
+    ready_file = tmp_path / "block_store.ready"
+    holder_py = _SCRIPTS_DIR / "store_segment_holder.py"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(tmp_path / "fake_site") + os.pathsep + env.get("PYTHONPATH", "")
+
+    with subprocess.Popen(
+        [
+            sys.executable,
+            str(holder_py),
+            "--pool",
+            "block",
+            "--master",
+            "127.0.0.1:50151",
+            "--local-hostname",
+            "127.0.0.1:18101",
+            "--segment-bytes",
+            "4096",
+            "--local-buffer-bytes",
+            "1024",
+            "--close-timeout",
+            "0.2",
+            "--ready-file",
+            str(ready_file),
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready_file.exists() and time.monotonic() < deadline:
+                assert proc.poll() is None, f"holder exited early: {proc.communicate()}"
+                time.sleep(0.02)
+            assert ready_file.exists()
+
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            assert rc == 0
+            assert elapsed < 1.0
+            assert not ready_file.exists()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+

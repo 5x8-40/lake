@@ -462,3 +462,158 @@ def test_from_engine_core_and_controller_hook_callbacks() -> None:
 
     hook.drain_and_close()
 
+
+def test_collective_rpc_dispatch_omits_unpicklable_on_hbm_copied() -> None:
+    """When dispatching over model_executor.collective_rpc, kwargs must be 100% pickleable."""
+    import pickle
+
+    from deepinfer_turbo.kv_cache.l2_cascade import _resolve_kv_ext_call
+
+    rpc_calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+    rpc_started = threading.Event()
+    allow_rpc_return = threading.Event()
+
+    def collective_rpc(method: str, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None) -> list[Any]:
+        kw = dict(kwargs or {})
+        # Must be strictly pickleable (no local closures like on_hbm_copied).
+        pickle.dumps((method, args, kw))
+        rpc_calls.append((method, args, kw))
+        action = args[0]
+        if action == "store":
+            assert "on_hbm_copied" not in kw
+            rpc_started.set()
+            assert allow_rpc_return.wait(timeout=5.0)
+            return [{"ok": True, "stored_blocks": len(kw["block_ids"]), "stored_state": True}]
+        if action == "close":
+            return [{"ok": True}]
+        return [{"ok": True}]
+
+    engine = types.SimpleNamespace(
+        model_executor=types.SimpleNamespace(collective_rpc=collective_rpc)
+    )
+    adapter = types.SimpleNamespace(engine=engine)
+    engine_core = types.SimpleNamespace()
+
+    call_fn = _resolve_kv_ext_call(engine_core, adapter)
+    assert getattr(call_fn, "_is_rpc", False) is True
+
+    hook = L2CascadeHook(
+        fingerprint="fp-rpc",
+        sync_write=False,
+        kv_ext_call=call_fn,
+    )
+    tokens = list(range(KVSTORE_GRAIN * 2 + 5))
+    digests = compute_chained_digests(tokens)
+    handle = hook.on_register_segment(
+        digests=digests,
+        already=0,
+        count=2,
+        block_ids=[41, 42],
+        state_slot=6,
+        has_state=True,
+    )
+    assert handle is not None
+    assert rpc_started.wait(timeout=5.0)
+
+    # Trigger deferred eviction while RPC store is in flight.
+    unpinned: list[list[int]] = []
+    released_states: list[int] = []
+    hook.on_evict_request(
+        [41, 42],
+        [6],
+        unpin_fn=lambda blks: unpinned.append(list(blks)),
+        release_state_fn=lambda slot: released_states.append(slot),
+    )
+    assert unpinned == []
+    assert released_states == []
+
+    # Returning from RPC triggers finally: _release_pins() cleanly.
+    allow_rpc_return.set()
+    assert handle.future is not None
+    handle.future.result(timeout=5.0)
+    assert sorted(b for batch in unpinned for b in batch) == [41, 42]
+    assert released_states == [6]
+    assert any(args == ("store",) for _, args, _ in rpc_calls)
+
+    hook.drain_and_close()
+
+
+def test_resolve_kv_ext_call_deepinfer_run_workers() -> None:
+    """DeepInfer LLMEngine dispatches via _run_workers('kv_ext_call', action=..., **kwargs)."""
+    import pickle
+
+    from deepinfer_turbo.kv_cache.l2_cascade import _resolve_kv_ext_call
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_run_workers(method: str, driver_kwargs: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        assert method == "kv_ext_call"
+        pickle.dumps((method, driver_kwargs, kwargs))
+        action = kwargs["action"]
+        calls.append((action, dict(kwargs)))
+        if action == "init":
+            # 0002-worker-py.patch returns bool True on init, not a dict!
+            return True
+        if action == "info":
+            return {
+                "ok": True,
+                "block_nbytes": 114048,
+                "state_nbytes": 3059232,
+                "dtype": "uint8",
+                "tp_size": 1,
+                "cp_size": 1,
+                "has_state": True,
+            }
+        if action == "store":
+            assert "on_hbm_copied" not in kwargs
+            return [{"ok": True, "stored_blocks": len(kwargs["block_ids"]), "stored_state": True}]
+        if action == "close":
+            return [True]
+        return {"ok": True}
+
+    engine = types.SimpleNamespace(_run_workers=fake_run_workers)
+    adapter = types.SimpleNamespace(engine=engine)
+    engine_core = types.SimpleNamespace(model="DeepSeek-V4.1-Flash")
+
+    call_fn = _resolve_kv_ext_call(engine_core, adapter)
+    assert getattr(call_fn, "_is_rpc", False) is True
+    assert call_fn("init", config={"kv_connector": "MooncakeStoreConnector"}) == {"ok": True}
+
+    # Build L2CascadeHook via from_engine_core using _run_workers end-to-end.
+    ctrl = types.SimpleNamespace(_grain=KVSTORE_GRAIN, _hasher=None)
+    hook = L2CascadeHook.from_engine_core(
+        engine_core=engine_core,
+        adapter=adapter,
+        controller=ctrl,
+        kv_transfer_config={"kv_connector": "MooncakeStoreConnector", "kv_pool": {"sync_write": True}},
+    )
+    tokens = list(range(KVSTORE_GRAIN * 2 + 3))
+    digests = compute_chained_digests(tokens)
+    handle = hook.on_register_segment(
+        digests=digests,
+        already=0,
+        count=2,
+        block_ids=[11, 12],
+        state_slot=3,
+        has_state=True,
+    )
+    assert handle is not None and handle.ok is True
+    assert hook.tracker.inflight_count == 0
+    hook.drain_and_close()
+
+    # Also verify driver_worker.run_workers fallback when engine._run_workers is absent.
+    dw_calls: list[str] = []
+
+    def dw_run_workers(method: str, driver_kwargs: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        assert method == "kv_ext_call"
+        dw_calls.append(kwargs["action"])
+        return True if kwargs["action"] == "init" else {"ok": True}
+
+    engine_dw = types.SimpleNamespace(driver_worker=types.SimpleNamespace(run_workers=dw_run_workers))
+    call_dw = _resolve_kv_ext_call(types.SimpleNamespace(), types.SimpleNamespace(engine=engine_dw))
+    assert getattr(call_dw, "_is_rpc", False) is True
+    assert call_dw("init") == {"ok": True}
+    assert dw_calls == ["init"]
+
+
+

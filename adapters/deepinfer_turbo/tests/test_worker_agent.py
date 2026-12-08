@@ -264,3 +264,104 @@ def test_direct_hbm_adapter_enforces_2mib_alignment(
         assert (8 << 20) not in blk.registered and (8 << 20) not in swa.registered
     finally:
         backend.close()
+
+
+def test_worker_base_0002_patch_contract_verbatim(
+    fake_store_pair: tuple[FakeMooncakeStore, FakeMooncakeStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the exact verbatim WorkerBase.kv_ext_call body from 0002-worker-py.patch."""
+    blk, swa = fake_store_pair
+
+    class PatchedWorkerBase(FakeWorker):
+        def kv_ext_call(self, action: str, **kwargs: object) -> object:
+            if action == "init":
+                from deepinfer_turbo.kv_cache.worker_agent import WorkerKVAgent
+
+                self._kv_ext_agent = WorkerKVAgent.from_worker(self, **kwargs)
+                return True
+            agent = getattr(self, "_kv_ext_agent", None)
+            if agent is None:
+                from deepinfer_turbo.kv_cache.worker_agent import (
+                    participate_collective_fallback,
+                )
+
+                participate_collective_fallback(action)
+                return None
+            return agent.handle_action(action, **kwargs)
+
+    # 1. Failed/uninitialized agent invokes module-level participate_collective_fallback(action)
+    #    with a single positional argument and returns None safely for CP==1.
+    uninit_worker = PatchedWorkerBase(cp_size=1)
+    assert uninit_worker.kv_ext_call("exists") is None
+    assert uninit_worker.kv_ext_call("load") is None
+    assert uninit_worker.kv_ext_call("info") is None
+
+    # Also verify best-effort CP>1 fallback discovery via deepinfer PG when called with 1 arg.
+    reduced_calls: list[list[int]] = []
+
+    class _MockCpuCpGroup:
+        def all_reduce_min(self, vals: list[int]) -> list[int]:
+            reduced_calls.append(list(vals))
+            return list(vals)
+
+    sys_mod = __import__("sys")
+    for mod_name in (
+        "deepinfer",
+        "deepinfer.model_executor",
+        "deepinfer.model_executor.parallel_utils",
+        "deepinfer.model_executor.parallel_utils.parallel_state",
+    ):
+        monkeypatch.setitem(sys_mod.modules, mod_name, types.ModuleType(mod_name))
+    sys_mod.modules[
+        "deepinfer.model_executor.parallel_utils.parallel_state"
+    ].PG = types.SimpleNamespace(cp_size=2, cpu_cp_group=_MockCpuCpGroup())  # type: ignore[attr-defined]
+    assert uninit_worker.kv_ext_call("load") is None
+    assert reduced_calls == [[0]]
+
+    # 2. Full init (including unexpected extra kwargs!) -> handle_action dispatch.
+    worker = PatchedWorkerBase(num_blocks=4, block_bytes=128, num_states=2, state_bytes=256)
+    worker.cache_engine.gpu_blocks[0][:] = bytes([0x3C] * 128)
+    worker.cache_engine.gpu_states[0][:] = bytes([0x5A] * 256)
+
+    init_ret = worker.kv_ext_call(
+        "init",
+        backend=_make_backend(blk, swa),
+        unexpected_upstream_kwarg="ignored",
+        another_extra=42,
+    )
+    assert init_ret is True
+    try:
+        info = worker.kv_ext_call("info")
+        assert isinstance(info, dict) and info["ok"] is True and info["block_nbytes"] == 128
+
+        st = worker.kv_ext_call(
+            "store",
+            block_ids=[0],
+            kv_keys=["di_v41:kv:fp:0:aa"],
+            state_slot=0,
+            state_key="di_v41:st:fp:0:aa",
+        )
+        assert st == {"ok": True, "stored_blocks": 1, "stored_state": True}
+
+        ex = worker.kv_ext_call(
+            "exists",
+            kv_keys=["di_v41:kv:fp:0:aa"],
+            state_keys=["di_v41:st:fp:0:aa"],
+            require_state=True,
+        )
+        assert ex == {"ok": True, "kv_exists": [1], "state_exists": [1]}
+
+        ld = worker.kv_ext_call(
+            "load",
+            block_ids=[1],
+            kv_keys=["di_v41:kv:fp:0:aa"],
+            state_slot=1,
+            state_key="di_v41:st:fp:0:aa",
+        )
+        assert ld == {"ok": True, "loaded_blocks": 1, "loaded_state": True}
+        assert bytes(worker.cache_engine.gpu_blocks[1]) == bytes([0x3C] * 128)
+        assert bytes(worker.cache_engine.gpu_states[1]) == bytes([0x5A] * 256)
+    finally:
+        assert worker.kv_ext_call("close") == {"ok": True}
+

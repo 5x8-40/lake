@@ -601,8 +601,14 @@ class WorkerKVAgent:
         transport: TransportAdapter | None = None,
         cp_all_reduce_min: Callable[[list[int], Any], list[int]] | None = None,
         auto_init: bool = True,
+        **extra_kwargs: Any,
     ) -> WorkerKVAgent:
         """Factory called lazily by ``WorkerBase.kv_ext_call``."""
+        if extra_kwargs:
+            logger.debug(
+                "[WorkerKVAgent] ignoring unexpected from_worker kwargs: %s",
+                sorted(extra_kwargs),
+            )
         if backend is None:
             raw_cfg = config
             if raw_cfg is None:
@@ -646,6 +652,19 @@ class WorkerKVAgent:
             _, w_cp_size, w_cp_group = _resolve_cp_info(worker)
             cp_size = w_cp_size if cp_size is None else cp_size
             cp_group = w_cp_group if cp_group is None else cp_group
+        elif cp_group is None:
+            # Best-effort lookup when invoked as participate_collective_fallback(action)
+            # from 0002-worker-py.patch without a worker reference.
+            try:
+                from deepinfer.model_executor.parallel_utils.parallel_state import PG
+
+                pg_cp_size = int(getattr(PG, "cp_size", 1) or 1)
+                pg_cp_group = getattr(PG, "cpu_cp_group", None)
+                if pg_cp_size > 1 and pg_cp_group is not None:
+                    cp_size = pg_cp_size if cp_size is None else cp_size
+                    cp_group = pg_cp_group
+            except Exception:
+                pass
         if (cp_size or 1) <= 1 or cp_group is None:
             return
         reducer = cp_all_reduce_min or _default_cpu_all_reduce_min
@@ -665,6 +684,10 @@ class WorkerKVAgent:
         return getattr(ce, "gpu_blocks", None), getattr(ce, "gpu_states", None)
 
     def __call__(self, action: str, **kwargs: Any) -> dict[str, Any]:
+        return self.handle(action, **kwargs)
+
+    def handle_action(self, action: str, **kwargs: Any) -> dict[str, Any]:
+        """Alias invoked by ``0002-worker-py.patch`` (``agent.handle_action``)."""
         return self.handle(action, **kwargs)
 
     def handle(self, action: str, **kwargs: Any) -> dict[str, Any]:
@@ -881,3 +904,9 @@ class WorkerKVAgent:
             finally:
                 self.backend.close()
         return {"ok": True}
+
+
+def participate_collective_fallback(action: str, **kwargs: Any) -> None:
+    """Module-level fallback matching ``0002-worker-py.patch``."""
+    WorkerKVAgent.participate_collective_fallback(action, **kwargs)
+

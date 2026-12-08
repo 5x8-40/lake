@@ -9,6 +9,7 @@ restarts never take down shared L2 replicas.
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
 import threading
@@ -39,10 +40,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--device-name", default="")
     p.add_argument("--ascend-device", type=int, default=0)
     p.add_argument("--ready-file", default="")
+    p.add_argument(
+        "--close-timeout",
+        type=float,
+        default=0.5,
+        help="Max seconds to wait for client.close() on shutdown before exiting cleanly.",
+    )
     return p.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _close_with_timeout(client: MooncakePoolClient, timeout_s: float) -> bool:
+    """Run ``client.close()`` on a daemon thread so a hung C++ teardown never blocks exit."""
+    done = threading.Event()
+
+    def _do_close() -> None:
+        try:
+            client.close()
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_do_close, name="mooncake-holder-close", daemon=True)
+    t.start()
+    return done.wait(timeout=max(0.05, float(timeout_s)))
+
+
+def main(argv: list[str] | None = None, *, _force_os_exit_on_hang: bool = False) -> int:
     args = parse_args(argv)
     if args.segment_bytes <= 0:
         print("[ERROR] --segment-bytes must be > 0", file=sys.stderr)
@@ -64,16 +86,25 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     stop_event = threading.Event()
+    received_signal: list[int] = []
 
     def _on_signal(signum: int, _frame: object) -> None:
-        print(f"[INFO] [{args.pool}] received signal {signum}, shutting down", flush=True)
+        # Keep signal handler reentrant-safe (no stdio I/O inside signal frame).
+        if not received_signal:
+            received_signal.append(signum)
         stop_event.set()
 
-    signal.signal(signal.SIGTERM, _on_signal)
-    signal.signal(signal.SIGINT, _on_signal)
+    def _install_signal_handlers() -> None:
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+
+    _install_signal_handlers()
 
     client = MooncakePoolClient(cfg)
     client.connect()
+    # Re-install handlers in case C++ Mooncake/TransferEngine setup overrode SIGTERM.
+    _install_signal_handlers()
+
     print(
         f"[INFO] [{args.pool}] mounted DRAM segment ({args.segment_bytes} B) to "
         f"{args.master} via protocol={args.protocol}",
@@ -84,16 +115,34 @@ def main(argv: list[str] | None = None) -> int:
         ready_path.parent.mkdir(parents=True, exist_ok=True)
         ready_path.write_text("ready\n", encoding="utf-8")
 
+    close_finished = True
     try:
         while not stop_event.is_set():
-            stop_event.wait(timeout=1.0)
+            stop_event.wait(timeout=0.2)
     finally:
-        client.close()
+        if received_signal:
+            print(
+                f"[INFO] [{args.pool}] received signal {received_signal[0]}, shutting down",
+                flush=True,
+            )
         if args.ready_file:
             Path(args.ready_file).unlink(missing_ok=True)
-        print(f"[INFO] [{args.pool}] segment holder exited cleanly", flush=True)
+        close_finished = _close_with_timeout(client, args.close_timeout)
+        if close_finished:
+            print(f"[INFO] [{args.pool}] segment holder exited cleanly", flush=True)
+        else:
+            print(
+                f"[WARN] [{args.pool}] client.close() exceeded {args.close_timeout:.2f}s; exiting cleanly",
+                flush=True,
+            )
+        sys.stdout.flush()
+        sys.stderr.flush()
+
+    if _force_os_exit_on_hang and (not close_finished or bool(received_signal)):
+        # Avoid blocking in Py_FinalizeEx on lingering C++ Mooncake/TransferEngine threads.
+        os._exit(0)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(_force_os_exit_on_hang=True))

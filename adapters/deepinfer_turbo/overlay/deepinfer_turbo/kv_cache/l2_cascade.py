@@ -168,6 +168,20 @@ def longest_contiguous_hit(
     return 0
 
 
+def _normalize_kv_ext_result(res: Any) -> dict[str, Any]:
+    """Normalize return values from ``_run_workers`` / ``collective_rpc`` / ``kv_ext_call``."""
+    if isinstance(res, dict):
+        return res
+    if isinstance(res, Sequence) and not isinstance(res, (str, bytes, bytearray)):
+        if not res:
+            return {"ok": False}
+        first = res[0]
+        return first if isinstance(first, dict) else {"ok": bool(first)}
+    if isinstance(res, bool):
+        return {"ok": res}
+    return {"ok": False}
+
+
 def _resolve_kv_ext_call(engine_core: Any, adapter: Any) -> Callable[..., dict[str, Any]]:
     """Resolve the worker ``kv_ext_call(action, **kwargs)`` dispatcher."""
     for owner in (adapter, engine_core):
@@ -180,23 +194,46 @@ def _resolve_kv_ext_call(engine_core: Any, adapter: Any) -> Callable[..., dict[s
         fn = getattr(engine, "kv_ext_call", None)
         if callable(fn):
             return fn
+
+        # DeepInfer LLMEngine dispatches across workers via _run_workers / driver_worker.run_workers.
+        run_workers = getattr(engine, "_run_workers", None)
+        if callable(run_workers):
+            def _run_workers_call(action: str, **kwargs: Any) -> dict[str, Any]:
+                return _normalize_kv_ext_result(
+                    run_workers("kv_ext_call", action=action, **kwargs)
+                )
+
+            _run_workers_call._is_rpc = True  # type: ignore[attr-defined]
+            return _run_workers_call
+
         executor = getattr(engine, "model_executor", None)
+        driver_worker = getattr(engine, "driver_worker", None) or (
+            getattr(executor, "driver_worker", None) if executor is not None else None
+        )
+        if driver_worker is not None:
+            dw_run_workers = getattr(driver_worker, "run_workers", None)
+            if callable(dw_run_workers):
+                def _driver_run_workers_call(action: str, **kwargs: Any) -> dict[str, Any]:
+                    return _normalize_kv_ext_result(
+                        dw_run_workers("kv_ext_call", action=action, **kwargs)
+                    )
+
+                _driver_run_workers_call._is_rpc = True  # type: ignore[attr-defined]
+                return _driver_run_workers_call
+
         if executor is not None:
             rpc = getattr(executor, "collective_rpc", None)
             if callable(rpc):
                 def _collective_call(action: str, **kwargs: Any) -> dict[str, Any]:
-                    results = rpc("kv_ext_call", args=(action,), kwargs=kwargs)
-                    if isinstance(results, Sequence) and results:
-                        return results[0]
-                    return results if isinstance(results, dict) else {"ok": False}
+                    return _normalize_kv_ext_result(
+                        rpc("kv_ext_call", args=(action,), kwargs=kwargs)
+                    )
 
+                _collective_call._is_rpc = True  # type: ignore[attr-defined]
                 return _collective_call
-            worker = getattr(executor, "driver_worker", None)
-            if worker is not None and callable(getattr(worker, "kv_ext_call", None)):
-                return worker.kv_ext_call
-        worker = getattr(engine, "driver_worker", None)
-        if worker is not None and callable(getattr(worker, "kv_ext_call", None)):
-            return worker.kv_ext_call
+
+        if driver_worker is not None and callable(getattr(driver_worker, "kv_ext_call", None)):
+            return driver_worker.kv_ext_call
 
     raise RuntimeError(
         "unable to resolve WorkerBase.kv_ext_call on adapter/engine_core/engine"
@@ -888,14 +925,15 @@ class L2CascadeHook:
 
         def _run_store() -> dict[str, Any]:
             try:
-                resp = call_fn(
-                    "store",
-                    block_ids=write_block_ids,
-                    kv_keys=write_kv_keys,
-                    state_slot=protected_state,
-                    state_key=write_st_key,
-                    on_hbm_copied=_release_pins,
-                )
+                store_kwargs: dict[str, Any] = {
+                    "block_ids": write_block_ids,
+                    "kv_keys": write_kv_keys,
+                    "state_slot": protected_state,
+                    "state_key": write_st_key,
+                }
+                if not getattr(call_fn, "_is_rpc", False):
+                    store_kwargs["on_hbm_copied"] = _release_pins
+                resp = call_fn("store", **store_kwargs)
                 ok = bool(resp and resp.get("ok", False))
                 if ok:
                     done_keys = list(write_kv_keys)
