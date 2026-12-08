@@ -347,3 +347,118 @@ def test_inflight_tracker_shared_block_refcount() -> None:
     blks2, sts2 = tracker.complete(t2)
     assert sorted(blks2) == [11, 12]
     assert sts2 == [1]
+
+
+def test_from_engine_core_and_controller_hook_callbacks() -> None:
+    stored_kv: set[str] = set()
+    stored_st: set[str] = set()
+    copy_started = threading.Event()
+    allow_copy = threading.Event()
+
+    def kv_ext_call(action: str, **kwargs: Any) -> dict[str, Any]:
+        if action == "init":
+            return {"ok": True}
+        if action == "info":
+            return {
+                "ok": True,
+                "block_nbytes": 114048,
+                "state_nbytes": 3059232,
+                "dtype": "uint8",
+                "tp_size": 1,
+                "cp_size": 1,
+                "has_state": True,
+            }
+        if action == "store":
+            copy_started.set()
+            assert allow_copy.wait(timeout=5.0)
+            stored_kv.update(kwargs["kv_keys"])
+            if kwargs.get("state_key"):
+                stored_st.add(kwargs["state_key"])
+            if kwargs.get("on_hbm_copied"):
+                kwargs["on_hbm_copied"]()
+            return {"ok": True, "stored_blocks": len(kwargs["block_ids"]), "stored_state": True}
+        if action == "exists":
+            return {
+                "ok": True,
+                "kv_exists": [1 if k in stored_kv else 0 for k in kwargs["kv_keys"]],
+                "state_exists": [1 if k in stored_st else 0 for k in kwargs["state_keys"]],
+            }
+        if action == "load":
+            return {"ok": True, "loaded_blocks": len(kwargs["block_ids"]), "loaded_state": True}
+        if action == "close":
+            return {"ok": True}
+        raise AssertionError(action)
+
+    adapter = FakeAdapter()
+    adapter.engine = types.SimpleNamespace(state_manager=object())
+    adapter.kv_ext_call = kv_ext_call
+    engine_core = types.SimpleNamespace(model="DeepSeek-V4.1-Flash")
+
+    class MiniController:
+        def __init__(self) -> None:
+            self._grain = KVSTORE_GRAIN
+            self._hit_tokens: dict[str, int] = {}
+            self._pending: dict[str, tuple[tuple[bytes, ...], Any]] = {}
+
+        def _digests(self, ids: list[int]) -> tuple[bytes, ...]:
+            return tuple(compute_chained_digests(ids, grain=self._grain))
+
+        def _track_pending(self, internal: str, digests: tuple[bytes, ...], seq: Any) -> None:
+            self._pending[internal] = (digests, seq)
+
+    ctrl = MiniController()
+    hook = L2CascadeHook.from_engine_core(
+        engine_core=engine_core,
+        adapter=adapter,
+        controller=ctrl,
+        kv_transfer_config={"kv_connector": "MooncakeStoreConnector"},
+    )
+    assert hook.fingerprint
+
+    # 1. Controller-mode on_register_segment + callback-mode on_evict_request deferral.
+    tokens = list(range(KVSTORE_GRAIN * 2 + 3))
+    digests = ctrl._digests(tokens)
+    seq = FakeSeq("r1", num_blocks=3, state_id=4)
+    handle = hook.on_register_segment(
+        ctrl,
+        seq=seq,
+        digests=digests,
+        already=0,
+        count=2,
+        block_ids=(30, 31),
+        state_slot=4,
+    )
+    assert handle is not None
+    assert copy_started.wait(timeout=5.0)
+
+    unpinned: list[list[int]] = []
+    released_states: list[int] = []
+    hook.on_evict_request(
+        [30, 31, 99],
+        [4, 8],
+        unpin_fn=lambda blks: unpinned.append(list(blks)),
+        release_state_fn=lambda slot: released_states.append(slot),
+    )
+    # Non-inflight block 99 and state 8 are released immediately; 30/31/4 are deferred.
+    assert unpinned == [[99]]
+    assert released_states == [8]
+
+    allow_copy.set()
+    assert handle.future is not None
+    handle.future.result(timeout=5.0)
+    assert sorted(b for batch in unpinned for b in batch) == [30, 31, 99]
+    assert sorted(released_states) == [4, 8]
+
+    # 2. Controller-mode admit_with_l2 hits L2 and updates controller hit/pending state.
+    seq_hit = hook.admit_with_l2(ctrl, adapter, "ext-1", tokens, {}, {})
+    assert seq_hit is not None
+    assert seq_hit.num_cached_tokens == KVSTORE_GRAIN * 2
+    assert ctrl._hit_tokens["ext-1"] == KVSTORE_GRAIN * 2
+    assert "int-ext-1" in ctrl._pending
+
+    # 3. Controller-mode admit_with_l2 returns None on L2 miss (fail-open to _cold_add).
+    miss_tokens = list(range(5000, 5000 + KVSTORE_GRAIN * 2 + 3))
+    assert hook.admit_with_l2(ctrl, adapter, "ext-miss", miss_tokens, {}, {}) is None
+
+    hook.drain_and_close()
+

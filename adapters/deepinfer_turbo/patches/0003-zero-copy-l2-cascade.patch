@@ -1,0 +1,87 @@
+--- a/deepinfer_turbo/kv_cache/zero_copy.py
++++ b/deepinfer_turbo/kv_cache/zero_copy.py
+@@ -167,4 +167,5 @@ class ZeroCopyController:
+         self._recent: OrderedDict[str, int] = OrderedDict()
+         self._stats = ZeroCopyStats()
+         self._disabled_reason = ""
++        self._l2_hook: Any = None
+         self._diag_seen: set[str] = set()
+@@ -200,4 +201,13 @@ class ZeroCopyController:
+ 
++    def set_l2_hook(self, hook: Any, *, model_fingerprint: str | None = None) -> None:
++        self._l2_hook = hook
++        if model_fingerprint:
++            self._hasher = PrefixHasher(
++                model_fingerprint,
++                block_size=self._grain,
++                namespace=self._hasher.namespace,
++            )
++
+     # ------------------------------------------------------------------ 准入
+     def admit(
+         self,
+@@ -214,6 +224,10 @@ class ZeroCopyController:
+         if not self._disabled_reason:
+             try:
+                 adopted = self._try_adopt(adapter, external_rid, ids, sampling_params, extra)
++                if adopted is None and self._l2_hook is not None:
++                    adopted = self._l2_hook.admit_with_l2(
++                        self, adapter, external_rid, ids, sampling_params, extra
++                    )
+                 if adopted is not None:
+                     _admit_ms = (time.perf_counter() - _t_admit) * 1000
+                     if _admit_ms > 50:
+@@ -648,6 +662,19 @@ class ZeroCopyController:
+         new_blocks = block_ids[already:count]
+         self._cache.register(new_digests, new_blocks, state_slot=state_slot)
+         self._registered.append(APCRegistration(new_digests, new_blocks, state_slot))
++        if self._l2_hook is not None:
++            try:
++                self._l2_hook.on_register_segment(
++                    self,
++                    seq=seq,
++                    digests=digests,
++                    already=already,
++                    count=count,
++                    block_ids=block_ids,
++                    state_slot=state_slot,
++                )
++            except Exception:  # noqa: BLE001 - L2 回写是优化，失败不影响本地 APC 登记
++                _logger.exception("l2 cascade register segment failed")
+         self._stats.registrations_total += 1
+         # WARNING 而不是 INFO：真机实测 kv_cache 组件的 INFO 被运行时级别过滤，而这条是
+         # "登记是否发生"的唯一直接证据（98k 场景每个前缀只出现一次，不吵）。
+@@ -667,14 +694,31 @@ class ZeroCopyController:
+         if not released:
+             return
+         engine = _engine_of(self._adapter)
+-        _unpin_blocks(engine, released)
+         released_set = set(released)
+         kept: list[APCRegistration] = []
++        evicted_states: list[int] = []
+         for item in self._registered:
+             remaining = tuple(block_id for block_id in item.block_ids if block_id not in released_set)
+             if remaining:
+                 kept.append(APCRegistration(item.digests[: len(remaining)], remaining, item.state_slot))
+             elif item.state_slot >= 0:
+-                self._release_state_slot(engine, item.state_slot)
++                evicted_states.append(item.state_slot)
+         self._registered = kept
++        if self._l2_hook is not None:
++            try:
++                self._l2_hook.on_evict_request(
++                    released,
++                    evicted_states,
++                    unpin_fn=lambda blks: _unpin_blocks(engine, blks),
++                    release_state_fn=lambda slot: self._release_state_slot(engine, slot),
++                )
++            except Exception:  # noqa: BLE001 - 兜底立即归还，避免块/槽泄漏
++                _logger.exception("l2 cascade evict hook failed; releasing immediately")
++                _unpin_blocks(engine, released)
++                for slot in evicted_states:
++                    self._release_state_slot(engine, slot)
++        else:
++            _unpin_blocks(engine, released)
++            for slot in evicted_states:
++                self._release_state_slot(engine, slot)
+         self._stats.evictions_total += len(released)

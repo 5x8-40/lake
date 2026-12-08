@@ -23,7 +23,9 @@ adapters/deepinfer_turbo/
 │   └── apply_to_deepinfer_turbo.py     # Idempotent non-git --check / --apply / --revert installer
 ├── patches/
 │   ├── 0001-serve-role-n-kv-pool.patch      # Unlock role=N + MooncakeStoreConnector in serve.py
-│   └── 0002-env-check-mooncake-store.patch  # Verify mooncake.store when cfg.kv_pool is enabled
+│   ├── 0002-env-check-mooncake-store.patch  # Verify mooncake.store when cfg.kv_pool is enabled
+│   ├── 0003-zero-copy-l2-cascade.patch      # Hook L2CascadeHook into ZeroCopyController
+│   └── 0004-engine-core-l2-hook.patch       # Attach L2CascadeHook in EngineCore._build_prefix_cache
 └── tests/                              # Pure-CPU pytest suite (pytest -m cpu)
 ```
 
