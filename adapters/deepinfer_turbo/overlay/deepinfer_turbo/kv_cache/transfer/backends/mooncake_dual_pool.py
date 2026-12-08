@@ -536,19 +536,38 @@ class MooncakePoolClient:
 
             if self.config.protocol == "ascend":
                 self._comm_res_loader(self.config.ascend_device)
-            self._acl_init_fn(self.config.protocol, self.config.ascend_device)
+                self._acl_init_fn(self.config.protocol, self.config.ascend_device)
             self._openssl_preload_fn()
 
-            store = self._store_factory()
-            rc = store.setup(
-                self.config.local_hostname,
-                self.config.metadata_server,
-                self.config.global_segment_size,
-                self.config.local_buffer_size,
-                self.config.protocol,
-                self.config.device_name,
-                self.config.master_server_address,
-            )
+            def _do_setup() -> tuple[Any, Any]:
+                st = self._store_factory()
+                code = st.setup(
+                    self.config.local_hostname,
+                    self.config.metadata_server,
+                    self.config.global_segment_size,
+                    self.config.local_buffer_size,
+                    self.config.protocol,
+                    self.config.device_name,
+                    self.config.master_server_address,
+                )
+                return st, code
+
+            store, rc = _do_setup()
+            if (
+                self.config.protocol != "ascend"
+                and isinstance(rc, int)
+                and rc == int(MooncakeErrorCode.INVALID_PARAMS)
+            ):
+                # Legacy NPU Mooncake wheels require an active ACL context even on TCP
+                # (returning -600 / EE1001). Lazily initialize ACL and retry setup once.
+                if self._acl_init_fn(self.config.protocol, self.config.ascend_device):
+                    if hasattr(store, "close"):
+                        try:
+                            store.close()
+                        except Exception:
+                            pass
+                    store, rc = _do_setup()
+
             if isinstance(rc, int) and rc != 0:
                 self._healthy = False
                 self._last_error = f"setup failed with rc={rc}"

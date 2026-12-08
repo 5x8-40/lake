@@ -1088,6 +1088,7 @@ def test_store_segment_holder_sigterm_exits_cleanly_under_1s(
     holder_py = _SCRIPTS_DIR / "store_segment_holder.py"
     env = dict(os.environ)
     env["PYTHONPATH"] = str(tmp_path / "fake_site") + os.pathsep + env.get("PYTHONPATH", "")
+    env["ASCEND_RT_VISIBLE_DEVICES"] = ""
 
     with subprocess.Popen(
         [
@@ -1118,7 +1119,12 @@ def test_store_segment_holder_sigterm_exits_cleanly_under_1s(
             while not ready_file.exists() and time.monotonic() < deadline:
                 assert proc.poll() is None, f"holder exited early: {proc.communicate()}"
                 time.sleep(0.02)
-            assert ready_file.exists()
+            if not ready_file.exists():
+                proc.kill()
+                out, err = proc.communicate(timeout=2.0)
+                pytest.fail(
+                    f"ready_file not created within 5.0s; stdout={out!r} stderr={err!r}"
+                )
 
             t0 = time.monotonic()
             proc.send_signal(signal.SIGTERM)

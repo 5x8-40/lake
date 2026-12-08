@@ -240,3 +240,76 @@ def test_runtime_guards_openssl_acl_and_comm_res(
     loaded = load_ascend_local_comm_res(2, comm_res_dir=tmp_path)
     assert loaded == '{"device": 2}'
     assert MooncakePoolClient(MooncakeTenantConfig(tenant="block", master_server_address="127.0.0.1:50151")).tenant == "block"
+
+
+def test_connect_lazy_acl_init_for_tcp_and_eager_for_ascend() -> None:
+    # 1. protocol="tcp" with rc=0 must NOT invoke acl_init_fn eagerly.
+    acl_calls: list[tuple[str, int]] = []
+    tcp_store = FakeMooncakeStore(setup_rc=0)
+    tcp_client = MooncakePoolClient(
+        MooncakeTenantConfig(tenant="block", master_server_address="127.0.0.1:50151", protocol="tcp"),
+        store_factory=lambda: tcp_store,
+        acl_init_fn=lambda proto, dev: (acl_calls.append((proto, dev)), True)[1],
+        openssl_preload_fn=lambda: [],
+    )
+    tcp_client.connect()
+    try:
+        assert acl_calls == []
+        assert len(tcp_store.setup_calls) == 1
+    finally:
+        tcp_client.close()
+
+    # 2. protocol="tcp" hitting legacy rc=-600 lazily invokes acl_init_fn and retries once.
+    acl_retry_calls: list[tuple[str, int]] = []
+    attempts = [FakeMooncakeStore(setup_rc=int(MooncakeErrorCode.INVALID_PARAMS)), FakeMooncakeStore(setup_rc=0)]
+    attempt_idx = {"n": 0}
+
+    def _next_store() -> FakeMooncakeStore:
+        st = attempts[attempt_idx["n"]]
+        attempt_idx["n"] += 1
+        return st
+
+    retry_client = MooncakePoolClient(
+        MooncakeTenantConfig(
+            tenant="block",
+            master_server_address="127.0.0.1:50151",
+            protocol="tcp",
+            ascend_device=1,
+        ),
+        store_factory=_next_store,
+        acl_init_fn=lambda proto, dev: (acl_retry_calls.append((proto, dev)), True)[1],
+        openssl_preload_fn=lambda: [],
+    )
+    retry_client.connect()
+    try:
+        assert acl_retry_calls == [("tcp", 1)]
+        assert attempts[0].closed is True
+        assert retry_client.connected is True and retry_client.healthy is True
+    finally:
+        retry_client.close()
+
+    # 3. protocol="ascend" eagerly invokes comm_res_loader and acl_init_fn before setup().
+    ascend_events: list[str] = []
+
+    class _RecordingStore(FakeMooncakeStore):
+        def setup(self, *args: object, **kwargs: object) -> int:
+            ascend_events.append("setup")
+            return super().setup(*args, **kwargs)
+
+    ascend_client = MooncakePoolClient(
+        MooncakeTenantConfig(
+            tenant="block",
+            master_server_address="127.0.0.1:50151",
+            protocol="ascend",
+            ascend_device=2,
+        ),
+        store_factory=_RecordingStore,
+        acl_init_fn=lambda proto, dev: (ascend_events.append(f"acl:{proto}:{dev}"), True)[1],
+        openssl_preload_fn=lambda: [],
+        comm_res_loader=lambda dev: (ascend_events.append(f"comm_res:{dev}"), None)[1],
+    )
+    ascend_client.connect()
+    try:
+        assert ascend_events == ["comm_res:2", "acl:ascend:2", "setup"]
+    finally:
+        ascend_client.close()
