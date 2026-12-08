@@ -153,13 +153,16 @@ launch_pool() {
     --metrics_port="$metrics_port"
     --rpc_address="$HOST_IP"
     --rpc_thread_num="$MASTER_RPC_THREADS"
-    --client_live_ttl_sec="$MASTER_CLIENT_TTL_SEC"
+    --client_active_ttl_sec="$MASTER_CLIENT_TTL_SEC"
     --default_kv_lease_ttl="$lease_ttl_ms"
     --eviction_high_watermark_ratio="$evict_hw"
     --eviction_ratio="$evict_ratio"
     --enable_ha=false
     --enable_offload=false
   )
+  if [[ "$METADATA_SERVER" == "P2PHANDSHAKE" ]]; then
+    master_cmd+=(--enable_http_metadata_server=false)
+  fi
 
   local ready_file="$PID_DIR/${pool}_store.ready"
   local store_cmd=(

@@ -1038,6 +1038,17 @@ def test_dual_master_scripts_syntax_and_dry_run() -> None:
     assert "--rpc_port=50251" in dry.stdout
     assert "--metrics_port=9103" in dry.stdout
     assert "--metrics_port=9203" in dry.stdout
+    assert "--client_active_ttl_sec=60" in dry.stdout
+    assert "--client_live_ttl_sec" not in dry.stdout
+    assert dry.stdout.count("--enable_http_metadata_server=false") == 2
+
+    dry_http = subprocess.run(
+        ["bash", str(start_sh), "--dry-run", "--metadata-server", "http://127.0.0.1:8080/metadata"],
+        capture_output=True,
+        text=True,
+    )
+    assert dry_http.returncode == 0, dry_http.stderr
+    assert "--enable_http_metadata_server=false" not in dry_http.stdout
 
     bad = subprocess.run(
         ["bash", str(start_sh), "--dry-run"],
