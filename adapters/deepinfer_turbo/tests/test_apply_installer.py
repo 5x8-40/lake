@@ -644,12 +644,52 @@ def test_non_git_all_four_patches_apply_idempotent_revert_and_e2e_runtime(
     monkeypatch.setitem(sys.modules, "mooncake.engine", fake_engine)
     monkeypatch.delitem(sys.modules, "mooncake.store", raising=False)
 
+    # Verify RTLD_GLOBAL OpenSSL 3 preload runs strictly BEFORE importing mooncake.engine/store.
+    import ctypes
+    import importlib
+
+    events: list[str] = []
+    real_import = importlib.import_module
+
+    def _spy_cdll(name: str, mode: int = 0) -> object:
+        if mode == ctypes.RTLD_GLOBAL and name in (
+            "/usr/lib64/libcrypto.so.3",
+            "/usr/lib64/libssl.so.3",
+        ):
+            events.append(f"preload:{name}")
+        raise OSError("not present in unit test")
+
+    def _spy_import(name: str, package: str | None = None) -> Any:
+        if name.startswith("mooncake."):
+            events.append(f"import:{name}")
+        return real_import(name, package)
+
+    monkeypatch.setattr(ctypes, "CDLL", _spy_cdll)
+    monkeypatch.setattr(importlib, "import_module", _spy_import)
+
     assert check_fn(types.SimpleNamespace(is_pd=False, kv_pool=False, role="N")) is None
+    assert events == []
+
     assert check_fn(types.SimpleNamespace(is_pd=True, kv_pool=False, role="P")) == "mooncake.engine"
+    assert events == [
+        "preload:/usr/lib64/libcrypto.so.3",
+        "preload:/usr/lib64/libssl.so.3",
+        "import:mooncake.engine",
+    ]
+
+    events.clear()
     with pytest.raises(EnvCheckError, match="mooncake.store"):
         check_fn(types.SimpleNamespace(is_pd=False, kv_pool=True, role="N"))
     monkeypatch.setitem(sys.modules, "mooncake.store", fake_store)
+    events.clear()
     assert check_fn(types.SimpleNamespace(is_pd=False, kv_pool=True, role="N")) == "mooncake.engine+store"
+    assert events == [
+        "preload:/usr/lib64/libcrypto.so.3",
+        "preload:/usr/lib64/libssl.so.3",
+        "import:mooncake.engine",
+        "import:mooncake.store",
+    ]
+    monkeypatch.undo()
 
     # ------------------------------------------------------------------
     # Runtime check 2: patched serve.py (0001)
