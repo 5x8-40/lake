@@ -22,6 +22,7 @@ adapters/deepinfer_turbo/
 │   ├── store_segment_holder.py         # Pure DRAM segment holder process
 │   └── apply_to_deepinfer_turbo.py     # Idempotent non-git --check / --apply / --revert installer
 ├── patches/
+│   ├── 0001-serve-role-n-kv-pool.patch      # Unlock role=N + MooncakeStoreConnector in serve.py
 │   └── 0002-env-check-mooncake-store.patch  # Verify mooncake.store when cfg.kv_pool is enabled
 └── tests/                              # Pure-CPU pytest suite (pytest -m cpu)
 ```
@@ -36,7 +37,10 @@ adapters/deepinfer_turbo/
 > `deepinfer-turbo:v5` on HCE 3.0 (`glibc 2.38`) ships `libascendcl.so`,
 > `libcann_hixl.so`, `libllm_datadist.so`, and `libmetadef.so`, confirming full
 > eligibility for the primary `mooncake-transfer-engine-npu==0.3.14.post1`
-> (`manylinux_2_35_aarch64`) wheel.
+> (`manylinux_2_35_aarch64`) wheel. Note that minimal HCE 3.0 images may need
+> `libibverbs` and `libnl3` RPMs installed, and standalone Mooncake smoke tests
+> outside `MooncakePoolClient` (which handles lazy OpenSSL 3 preload) can set
+> `LD_PRELOAD=/usr/lib64/libcrypto.so.3:/usr/lib64/libssl.so.3`.
 
 Check whether `libllm_datadist.so` is present in CANN 9.3.0 first:
 
