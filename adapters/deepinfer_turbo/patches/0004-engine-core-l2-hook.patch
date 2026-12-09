@@ -1,0 +1,31 @@
+--- a/deepinfer_turbo/entrypoints/engine_core/engine_core.py
++++ b/deepinfer_turbo/entrypoints/engine_core/engine_core.py
+@@ -1529,8 +1529,28 @@
+             )
+             return
+         self.prefix_cache = controller
++        if getattr(self, "kv_transfer_config", None):
++            try:
++                from deepinfer_turbo.kv_cache.transfer.config import MoRIIOConfig
++
++                parsed_kv = MoRIIOConfig.parse(self.kv_transfer_config)
++                if parsed_kv and parsed_kv.kv_pool_enabled:
++                    from deepinfer_turbo.kv_cache.l2_cascade import L2CascadeHook
++
++                    l2_hook = L2CascadeHook.from_engine_core(
++                        engine_core=self,
++                        adapter=adapter,
++                        controller=controller,
++                        kv_transfer_config=self.kv_transfer_config,
++                    )
++                    controller.set_l2_hook(
++                        l2_hook,
++                        model_fingerprint=l2_hook.fingerprint,
++                    )
++            except Exception:  # noqa: BLE001 - L2 池化初始化失败不阻断本地 APC 与引擎启动
++                logger.exception("L2 cascade hook init failed; continuing with local L1 APC only")
+         # APC 命中数经 done 帧上报（cached_tokens / usage 口径）。
+         adapter.apc_hit_provider = controller.cached_tokens_of
+         self._apc_official_hook = self._install_official_save_hook(controller)
+         timing = self._apc_timing_label()
+         self.apc_capability_report = describe_apc_capabilities(caps, status="已启用", timing=timing)

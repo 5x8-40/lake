@@ -1,0 +1,48 @@
+--- a/deepinfer_turbo/entrypoints/cli/serve.py
++++ b/deepinfer_turbo/entrypoints/cli/serve.py
+@@ -237,6 +237,8 @@
+ def resolve_kv_role(config: dict[str, Any], role: str) -> dict[str, Any]:
+     """``kv_role`` 由 ``--role`` 推导（P→kv_producer / D→kv_consumer）；显式给出时必须一致。"""
+     expected = ROLE_TO_KV_ROLE[role]
++    if role == "N" and config.get("kv_connector") == "MooncakeStoreConnector":
++        expected = "kv_both"
+     given = config.get("kv_role")
+     if given is None:
+         return dict(config) if expected is None else {**config, "kv_role": expected}
+@@ -263,6 +265,12 @@ def fill_derived_kv_fields(cfg: ServeConfig) -> dict[str, Any]:
+     extra.setdefault("notify_port", cfg.notify_port)
+     extra.setdefault("use_ascend_direct", True)
+     # prefill/decode 由用户在 JSON 里给出（布局无独立参数），这里不补
++    if cfg.role == "N":
++        local_layout = {"dp_size": cfg.data_parallel_size, "tp_size": cfg.context_parallel_size}
++        extra.setdefault("prefill", dict(local_layout))
++        extra.setdefault("decode", dict(local_layout))
++        if config.get("kv_connector") == "MooncakeStoreConnector":
++            extra.setdefault("store", {"tenant": ["block", "swa"], "ttl": 3600})
+     config["kv_connector_extra_config"] = extra
+     return config
+ 
+@@ -499,13 +507,20 @@
+     kv_transfer_config = parse_kv_transfer_config(args.kv_transfer_config)
+     if kv_transfer_config is not None and not kv_transfer_config:
+         kv_transfer_config = None  # 空对象等价于没给（P/D 由校验层报"必须提供"）
+-    if kv_transfer_config is not None and args.role == "N":
+-        raise ConfigError("--kv-transfer-config requires role=P or role=D (role=N has no KV hand-off)")
++    if (
++        kv_transfer_config is not None
++        and args.role == "N"
++        and kv_transfer_config.get("kv_connector") != "MooncakeStoreConnector"
++    ):
++        raise ConfigError(
++            "--kv-transfer-config on role=N requires kv_connector=MooncakeStoreConnector "
++            "(P/D peer transfer requires role=P or role=D)"
++        )
+     if kv_transfer_config is not None:
+         kv_transfer_config = resolve_kv_role(kv_transfer_config, args.role)
+ 
+     # 布局只由 kv-transfer-config 定义（P/D 必填，N 无 KV 交接）
+-    pd_layout = pd_layout_from_kv_config(kv_transfer_config) if kv_transfer_config else None
++    pd_layout = pd_layout_from_kv_config(kv_transfer_config) if (kv_transfer_config and args.role != "N") else None
+ 
+     cfg = ServeConfig(
+         model=model,
