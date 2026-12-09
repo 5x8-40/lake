@@ -20,7 +20,8 @@ adapters/deepinfer_turbo/
 │   ├── start_dual_mooncake_masters.sh  # Isolated block (:50151) + swa (:50251) launcher
 │   ├── stop_dual_mooncake_masters.sh   # Clean shutdown (segment holders -> masters)
 │   ├── store_segment_holder.py         # Pure DRAM segment holder process
-│   └── apply_to_deepinfer_turbo.py     # Idempotent non-git --check / --apply / --revert installer
+│   ├── apply_to_deepinfer_turbo.py     # Idempotent non-git --check / --apply / --revert installer
+│   └── verify_l2_benchmark.py          # Reusable 8-card L2 TTFT & factual recall benchmark
 ├── patches/
 │   ├── 0001-serve-role-n-kv-pool.patch      # Unlock role=N + MooncakeStoreConnector in serve.py
 │   ├── 0002-env-check-mooncake-store.patch  # Verify mooncake.store when cfg.kv_pool is enabled
@@ -106,11 +107,51 @@ python3 adapters/deepinfer_turbo/scripts/apply_to_deepinfer_turbo.py \
 bash adapters/deepinfer_turbo/scripts/start_dual_mooncake_masters.sh --dry-run
 
 # Start block (16 GiB DRAM, :50151 / metrics :9103) + swa (2 GiB DRAM, :50251 / metrics :9203)
-HOST_IP=<HOST_IP> MOONCAKE_PROTOCOL=tcp \
+HOST_IP=$(hostname -I | awk '{print $1}') MOONCAKE_PROTOCOL=tcp \
   bash adapters/deepinfer_turbo/scripts/start_dual_mooncake_masters.sh
 
 # Stop cleanly
 bash adapters/deepinfer_turbo/scripts/stop_dual_mooncake_masters.sh
+```
+
+## Single-Host `protocol=ascend` + `direct_hbm=True` Bring-Up Notes
+
+1. **Avoid single-host UB-CTP self-loopback (`EE1002`)**:
+   `start_dual_mooncake_masters.sh` automatically defaults and exports
+   `ASCEND_USE_SHMEM=1` and `MC_ASCEND_USE_SHMEM=1` whenever
+   `MOONCAKE_PROTOCOL=ascend` is selected (set both to `0` explicitly for
+   multi-host deployments). Export the same two variables in your `deepinfer serve`
+   environment when running single-host `protocol=ascend`.
+2. **Dynamic non-loopback host IP**:
+   `protocol=ascend` rejects `127.0.0.1`. Pass `--host-ip auto` (which resolves
+   the first non-loopback IPv4 via `hostname -I`) or set
+   `HOST_IP=$(hostname -I | awk '{print $1}')`.
+3. **Host engram directory when `/data3` is absent**:
+   Export `DEEPINFER_ENGRAM_HOST_DIR=/dev/shm/engram_host` (and `mkdir -p` it)
+   if the container does not mount `/data3`.
+4. **Optional `mooncake_master` OpenSSL preload**:
+   If `mooncake_master` encounters an OpenSSL 3 symbol mismatch under your
+   container's `LD_LIBRARY_PATH`, pass
+   `MOONCAKE_MASTER_LD_PRELOAD=/usr/lib64/libcrypto.so.3:/usr/lib64/libssl.so.3`
+   to scope `LD_PRELOAD` strictly to `mooncake_master` processes without
+   affecting Python `_ssl`.
+
+```bash
+# Single-host Ascend DirectHBM dual-master launch
+MOONCAKE_PROTOCOL=ascend \
+  bash adapters/deepinfer_turbo/scripts/start_dual_mooncake_masters.sh --host-ip auto
+```
+
+## Running the Reusable L2 TTFT & Recall Benchmark
+
+```bash
+python3 adapters/deepinfer_turbo/scripts/verify_l2_benchmark.py \
+  --cold-port 8000 --hot-port 8002 \
+  --block-metrics-port 9103 --swa-metrics-port 9203 \
+  --model-path /path/to/DeepSeek-V4.1-Flash \
+  --served-model DeepSeek-V4.1-Flash \
+  --lengths 4608,10240,16384,32768,98304 \
+  --sleep-sec 3.0
 ```
 
 ## Running Pure-CPU Unit Tests

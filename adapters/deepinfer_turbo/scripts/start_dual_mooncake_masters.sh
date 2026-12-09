@@ -8,6 +8,15 @@
 #   - swa:   master :50251, metrics :9203,  2 GiB DRAM segment
 #   - metadata: P2PHANDSHAKE, protocol: tcp (override via env or CLI flags)
 #
+# Single-host protocol=ascend notes:
+#   - Automatically defaults ASCEND_USE_SHMEM=1 and MC_ASCEND_USE_SHMEM=1
+#     to avoid same-device UB-CTP self-loopback (EE1002). Set both to 0
+#     explicitly for multi-host deployments if desired.
+#   - Pass --host-ip auto (or HOST_IP=$(hostname -I | awk '{print $1}')) to
+#     resolve a non-loopback IPv4 dynamically without hardcoding IPs.
+#   - Set MOONCAKE_MASTER_LD_PRELOAD=/usr/lib64/libcrypto.so.3:/usr/lib64/libssl.so.3
+#     if mooncake_master hits an OpenSSL symbol mismatch in your container.
+#
 # Zero hardcoded internal IPs or credentials.
 set -euo pipefail
 
@@ -20,6 +29,10 @@ DEVICE_NAME="${DEVICE_NAME:-}"
 RUN_DIR="${RUN_DIR:-/tmp/deepinfer-turbo-mooncake}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 MOONCAKE_MASTER_BIN="${MOONCAKE_MASTER_BIN:-mooncake_master}"
+MOONCAKE_MASTER_LD_PRELOAD="${MOONCAKE_MASTER_LD_PRELOAD:-}"
+
+ASCEND_USE_SHMEM="${ASCEND_USE_SHMEM:-}"
+MC_ASCEND_USE_SHMEM="${MC_ASCEND_USE_SHMEM:-}"
 
 BLOCK_MASTER_PORT="${BLOCK_MASTER_PORT:-50151}"
 BLOCK_METRICS_PORT="${BLOCK_METRICS_PORT:-9103}"
@@ -51,7 +64,7 @@ usage() {
 Usage: start_dual_mooncake_masters.sh [OPTIONS]
 
 Options:
-  --host-ip <ip>           Bind/advertise IPv4 (default: 127.0.0.1; non-loopback required for ascend)
+  --host-ip <ip|auto>      Bind/advertise IPv4 (default: 127.0.0.1; use "auto" or non-loopback for ascend)
   --protocol <proto>       Transfer protocol: tcp | ascend | rdma (default: tcp)
   --metadata-server <uri>  Transfer Engine metadata server (default: P2PHANDSHAKE)
   --device-name <dev>      Optional RDMA/HCA device name
@@ -60,7 +73,22 @@ Options:
   --swa-only               Start only swa master + segment holder
   --dry-run                Validate isolation and print launch commands without starting
   -h, --help               Show this help
+
+Environment variables (optional):
+  ASCEND_USE_SHMEM            Single-host Ascend shmem transport (auto-set to 1 when protocol=ascend)
+  MC_ASCEND_USE_SHMEM         Mooncake Ascend shmem flag (auto-set to 1 when protocol=ascend)
+  MOONCAKE_MASTER_LD_PRELOAD  Optional LD_PRELOAD scoped only to mooncake_master processes
 EOF
+}
+
+resolve_host_ip() {
+  local cand
+  cand=$(hostname -I 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i !~ /^127\./ && $i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}' || true)
+  if [[ -z "$cand" ]]; then
+    echo "[ERROR] unable to resolve a non-loopback IPv4 address via 'hostname -I'; pass --host-ip explicitly" >&2
+    exit 2
+  fi
+  echo "$cand"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -77,6 +105,10 @@ while [[ $# -gt 0 ]]; do
     *) echo "[ERROR] unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [[ "$HOST_IP" == "auto" ]]; then
+  HOST_IP=$(resolve_host_ip)
+fi
 
 # Validate isolation between block and swa ports.
 if [[ "$BLOCK_MASTER_PORT" == "$SWA_MASTER_PORT" ]]; then
@@ -96,8 +128,16 @@ if [[ "$HOST_IP" == "0.0.0.0" ]]; then
   exit 2
 fi
 if [[ "$MOONCAKE_PROTOCOL" == "ascend" && "$HOST_IP" == 127.* ]]; then
-  echo "[ERROR] protocol=ascend requires a non-loopback --host-ip" >&2
+  echo "[ERROR] protocol=ascend requires a non-loopback --host-ip (or --host-ip auto)" >&2
   exit 2
+fi
+
+if [[ "$MOONCAKE_PROTOCOL" == "ascend" ]]; then
+  ASCEND_USE_SHMEM="${ASCEND_USE_SHMEM:-1}"
+  MC_ASCEND_USE_SHMEM="${MC_ASCEND_USE_SHMEM:-1}"
+  export ASCEND_USE_SHMEM MC_ASCEND_USE_SHMEM
+elif [[ -n "$ASCEND_USE_SHMEM" || -n "$MC_ASCEND_USE_SHMEM" ]]; then
+  export ASCEND_USE_SHMEM MC_ASCEND_USE_SHMEM
 fi
 
 PID_DIR="$RUN_DIR/pids"
@@ -163,6 +203,9 @@ launch_pool() {
   if [[ "$METADATA_SERVER" == "P2PHANDSHAKE" ]]; then
     master_cmd+=(--enable_http_metadata_server=false)
   fi
+  if [[ -n "$MOONCAKE_MASTER_LD_PRELOAD" ]]; then
+    master_cmd=(env "LD_PRELOAD=${MOONCAKE_MASTER_LD_PRELOAD}" "${master_cmd[@]}")
+  fi
 
   local ready_file="$PID_DIR/${pool}_store.ready"
   local store_cmd=(
@@ -181,6 +224,9 @@ launch_pool() {
   fi
 
   if [[ "$DRY_RUN" == "1" ]]; then
+    if [[ "$MOONCAKE_PROTOCOL" == "ascend" ]]; then
+      echo "[DRY-RUN] env: ASCEND_USE_SHMEM=${ASCEND_USE_SHMEM} MC_ASCEND_USE_SHMEM=${MC_ASCEND_USE_SHMEM}"
+    fi
     echo "[DRY-RUN] ${pool}_master: ${master_cmd[*]}"
     echo "[DRY-RUN] ${pool}_store:  ${store_cmd[*]}"
     return 0

@@ -1098,6 +1098,39 @@ def test_dual_master_scripts_syntax_and_dry_run() -> None:
     )
     assert bad.returncode == 2
 
+    # Single-host protocol=ascend defaults ASCEND_USE_SHMEM=1 & MC_ASCEND_USE_SHMEM=1,
+    # rejects loopback, and honors optional MOONCAKE_MASTER_LD_PRELOAD.
+    bad_ascend_loopback = subprocess.run(
+        ["bash", str(start_sh), "--dry-run", "--protocol", "ascend", "--host-ip", "127.0.0.1"],
+        capture_output=True,
+        text=True,
+    )
+    assert bad_ascend_loopback.returncode == 2
+
+    dry_ascend = subprocess.run(
+        ["bash", str(start_sh), "--dry-run", "--protocol", "ascend", "--host-ip", "198.51.100.10"],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "MOONCAKE_MASTER_LD_PRELOAD": "/usr/lib64/libcrypto.so.3:/usr/lib64/libssl.so.3",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert dry_ascend.returncode == 0, dry_ascend.stderr
+    assert "ASCEND_USE_SHMEM=1 MC_ASCEND_USE_SHMEM=1" in dry_ascend.stdout
+    assert "LD_PRELOAD=/usr/lib64/libcrypto.so.3:/usr/lib64/libssl.so.3" in dry_ascend.stdout
+    assert "--protocol ascend" in dry_ascend.stdout
+
+    # Explicit opt-out (e.g. multi-host) is preserved.
+    dry_ascend_optout = subprocess.run(
+        ["bash", str(start_sh), "--dry-run", "--protocol", "ascend", "--host-ip", "198.51.100.10"],
+        env={"PATH": "/usr/bin:/bin", "ASCEND_USE_SHMEM": "0", "MC_ASCEND_USE_SHMEM": "0"},
+        capture_output=True,
+        text=True,
+    )
+    assert dry_ascend_optout.returncode == 0, dry_ascend_optout.stderr
+    assert "ASCEND_USE_SHMEM=0 MC_ASCEND_USE_SHMEM=0" in dry_ascend_optout.stdout
+
 
 @pytest.mark.parametrize("hang_close", [False, True])
 def test_store_segment_holder_sigterm_exits_cleanly_under_1s(
