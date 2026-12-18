@@ -14,10 +14,10 @@ L1 接口层     IntentReceiver / EventPublisher / InstanceWatcher        kvcm/a
               进程对外通道；不含任何存储概念（IntentReceiver 已实现 gRPC。
               BlockStored 补发在 api/events.py 的 EventPublisher，由 daemon
               注入 TaskEngine。把地址交给索引与 InstanceWatcher 归 E13）
-L2 编排层     TaskEngine（FlowRegistry）→ 各 Flow；Retain 未实现       kvcm/flows/
+L2 编排层     TaskEngine（内置 FlowRegistry 分发）→ 各 Flow；Retain 未实现 kvcm/flows/
               只调 L3 接口；代码里不出现 seg / lease / client_id / PoolKey / rank
-L3 原子操作层 KvOps：八操作 + query_task / exists / abandon + 前缀锁  kvcm/ops/
-              抽象接口（语义规格 = D2 §1）+ capability 声明 + PrefixLockTable
+L3 原子操作层 KvOps：八操作 + 查询/跟踪 + 按前缀加锁（PrefixLockTable） kvcm/ops/
+              抽象接口（语义规格 = D2 §1）+ capability 声明 + 前缀锁表
 L4 适配层     MooncakeBackend = StoreClient（+ locate 注入）         kvcm/backends/mooncake/
               引擎侧子件   = KeyComputer + RankTopology                kvcm/engines/vllm/
 L5 状态层     Ledger（sqlite，四类状态记录）                          kvcm/kvcm/ledger.py
@@ -57,10 +57,10 @@ flowchart TB
   Router -->|"已接通 gRPC<br/>SubmitIntent / GetTask<br/>Prefix + target"| Recv
   Recv -->|"已接通<br/>submit_intent 入队即返"| Eng
   Eng -->|"已接通<br/>出队"| Cons
-  Cons -->|"已接通<br/>FlowRegistry 按 IntentKind 分发<br/>copy / move 过闸"| Flow
+  Cons -->|"已接通<br/>FlowRegistry 按 IntentKind 分发<br/>copy / move 过传输闸"| Flow
   Ctrl -.->|"待接通<br/>实例上下线事件<br/>实例标识 + TP 配置 + rank 与 seg 对应表"| Watch
   Watch -.->|"待接通<br/>实例拓扑注册<br/>locate 在生产环境的数据来源"| MB
-  Flow -->|"已接通<br/>exists / promote / copy / move / check_demote…"| Ops
+  Flow -->|"已接通<br/>exists / promote / check_promote / copy / move…"| Ops
   Ops -->|"同一个对象<br/>调用进 MooncakeBackend"| MB
   MB -->|"已接通<br/>token_ids 算出 keys, 排出复制计划"| KC
   Vllm -->|"已接通 lazy import<br/>和引擎算得一致的 hash"| KC
@@ -85,7 +85,9 @@ flowchart TB
   - copy 后 `check_promote(target)`；`QueryError` 当未就绪重试
   - 闸路径内 `AdmissionWait` 继续等，不记 FAILED；`IntentInputError` 记 FAILED
   - `ready` 后 `_on_ready`（保活 + `BlockStored`）
-  - gRPC 协议不扩：仍是前缀 × 目标实例，对应 `PREFETCH`；其余 Flow（move / demote / release / session_end / drain）走进程内 `TaskEngine.submit(IntentSpec)`
+  - gRPC 协议本期未扩（只接通 `PREFETCH`，即前缀 × 目标实例）；其余 Flow（move / demote / release / session_end / drain）先由进程内 `TaskEngine.submit(IntentSpec)` 驱动，后续由两条路接入：
+    - Router 下行：扩 gRPC 协议（归 E12 / D4）
+    - 进程内控制面：`InstanceWatcher` 收到实例下线事件后触发 `DrainFlow`（归 E13），`ReleaseLoop` 按释放策略触发 `ReleaseFlow`
 - Flow 调 `KvOps`（运行时即 `MooncakeBackend`）。copy / move 写 `Ledger`；`rebuild` 捞 running 行
 - **实例拓扑的两条来路**：demo 环境没有注册通道，`RankTopology` 用探测法推断「哪个 rank 对应哪个 seg」（见 L4 节）；生产环境由实例启动时把自己的拓扑（TP 配置、rank 与 seg 对应表）经 `InstanceWatcher` 注册进来（D1 §3、E13）——两条来路汇成一个 `locate` 函数注入 backend
 - `StoreClient` 走 master 的 RPC `:50088`。`SegTopology` 自己会打 HTTP `:9003` 的 `/get_all_segments`（查存储池当前挂了哪些 seg）。`RankTopology` 用这份名单做 demo 探测，这条探测装配还没接进进程。现在的进程入口是 `InstanceDirectory`：daemon 用 `--instance-segs` 做初始登记，locate 只返回该实例的段
@@ -103,7 +105,7 @@ flowchart LR
   Flow["flows/*<br/>（_task 共享任务轮询）"] --> Base["ops.base"]
   Flow --> Types["ops.types"]
   Base --> OCap["ops.capability"]
-  Base --> Locks["ops.locks<br/>PrefixLockTable"]
+  Base --> Locks["ops.locks<br/>PrefixLockTable（按前缀加锁）"]
   Base --> Types
   Led["ledger"] --> Types
   BE["MooncakeBackend"] --> Base
@@ -175,7 +177,9 @@ flowchart LR
 | RetainFlow | retain（死前 move/copy 到还活着的段；DFS 另编，不走这个返回值） | 未实现（D2 §4） |
 
 - **任务轮询复用**：`PrefetchFlow` 和 `MoveFlow` 共用 `kvcm/flows/_task.py`（提交、超时/取消排空、轮询、`abandon`）。
-- **核验归属**：copy / move 的目标副本核验、`_watch`（撞车等副本）和 Ledger 终态迁移留在 L4 `query_task`，不挪到 L2——`plan`（key→seg 映射）属 L4 私有，挪出去会把 seg/key 漏进 L2，也会拆开 `rebuild()` 的恢复路径，且 `TaskStatus.READY` 本身就包含副本核验。demote / remove 的等 lease TTL 与核验拆到 L2（`DemoteFlow` / `ReleaseFlow`），L3 补无等待原语，原 L3 `demote` / `remove` 保留。
+- **核验归属**：
+  - copy / move：目标副本核验、`_watch`（撞车等副本）和 Ledger 终态迁移留在 L4 `query_task`，不挪到 L2——`plan`（key→seg 映射）归 L4 私有，挪出去会把 seg/key 漏进 L2，也会拆开 `rebuild()` 的恢复路径，且 `TaskStatus.READY` 本身就包含副本核验。
+  - demote / remove：等 lease TTL 和查盘核验拆到 L2（`DemoteFlow` / `ReleaseFlow`），L3 补对应的单步方法，原 L3 `demote` / `remove` 保留。
 
 - **失败处理**：生产路径走 `TaskEngine`，对外是 `PrefetchError`；`PrefetchFlow.run` 没有等待循环，直接调用会把 `AdmissionWait` 抛出去。exists 的 `QueryError` 不包装、可重试上抛。编程错误（KeyError、TypeError 这类代码 bug）不包装，直接向上抛。异常类型定义见 L3「失败语义」。各分支：
 
@@ -211,8 +215,15 @@ flowchart LR
   - 其余方法（register_keepalive / unregister_keepalive / renew_once / pin / demote / remove）无 READY
 - **exists（查询，不是第九项管理操作）**：实现是 `batch_is_exist`，它有个副作用——被查到的 key 会被续租，所以预热前的存在性检查顺便就起了保活作用。两种结果必须分清：「不在池里」（key 确实没有 → 该预热）和「查询本身失败」（返回值不是 0/1/True/False，或列表长度和 key 数不一致 → 转成 QueryError 等一会儿重查）——把查询失败当成「不在池里」会误判成需要重新计算
 - **abandon（放弃跟踪）**：kvcm 发起任务后要定期查它完成没有，这叫跟踪。abandon = 不再查了：删掉进程内的核验登记，Ledger 记为 abandoned，凭据从此失效（再查报 KeyError）。它**不是取消任务**——后端没有取消接口，传输可能照常完成。**abandon 之后不会自动删副本**：副本留在池里，按冷热策略自然降层、过期；要立刻删除得显式调 remove（操作已落地；ReleaseLoop 骨架仍不调用它，D1 §6）
-- **demote / remove 的无等待原语**：`validate_demote`、`check_demote`、`remove_keys`、`lease_ttl_s`、`keepalive_registered_at`、`restore_keepalive`。供 `DemoteFlow` / `ReleaseFlow` 在 L2 自己管等待与核验；原 L3 `demote` / `remove` 保留兼容
-- **前缀锁（`prefix_lock`）**：挂在 `KvOps` 基类，默认用 `kvcm/ops/locks.py` 的 `PrefixLockTable`（按前缀互斥，同协程及派生的子任务可重入，不同前缀并行）。L2 流程、L4 后端按前缀方法和 `KeepaliveLoop` 共用同一张表
+- **拆给 L2 用的单步方法**（`demote` / `remove` 拆分后新增，供 `DemoteFlow` / `ReleaseFlow` 在 L2 自己管等待与重试）：
+  - `validate_demote` / `check_demote`：降层前置检查、零副作用查盘
+  - `remove_keys`：只做单次批量删 key，不等租约、不动保活
+  - `lease_ttl_s` / `keepalive_registered_at` / `restore_keepalive`：读租约时长，以及查/按原时间恢复保活行
+  - 原 L3 `demote` / `remove` 保留，旧调用方不受影响
+- **按前缀加锁（`prefix_lock`，本次新增，实现在 `kvcm/ops/locks.py::PrefixLockTable`）**：
+  - **解决什么问题**：同一条前缀上同时跑两个操作会打架——典型场景是 `demote` / `remove(force=False)` 停掉保活、干等租约到期落盘时，同前缀进来 `exists` / `renew_once` / 预热 / `promote` / `check_promote` / `pin(SOFT)`，读操作自动续租，把等待直接打穿
+  - **怎么工作**：锁表按 `Prefix` 各配一把异步锁，同一条前缀同时只能有一个操作拿着锁执行、其余排队（不同前缀各自用各自的锁，互不耽误）；同一协程里嵌套调用（或它派生的子任务）可重入，不会自己锁死自己
+  - **谁在用**：挂在 `KvOps` 基类，L2 各流程、L4 后端按前缀方法和 `KeepaliveLoop` 共用同一张锁表
 
 
 ### 失败语义
@@ -318,7 +329,7 @@ stateDiagram-v2
   - 为什么改：这个名字把出口异常绑在预热上。Drain、Retain 接进来时，同一个「流程执行失败」的出口只能叫 PrefetchError，读代码的人会以为只有预热才会有。
   - 为什么和 KeySet 同一批：两者都要改 `KvOps` 的方法签名与全部调用点。分两次做，等于把同一批签名改动做两遍、测试改两遍。
   - 两者没有依赖关系：`FlowError` 只是重命名加放宽语义，可以先做；放在同一批是为了少改一遍，不是因为必须先有 `KeySet`。
-  - 现状：仍是 `PrefetchError`（新增的 Move / Demote / Release / SessionEnd / Drain 各自有独立错误类），统一收口留到上面那批签名改造一起做。
+  - 现状：仍是 `PrefetchError`（新增的 Move / Demote / Release / SessionEnd / Drain 各自有独立错误类），这批接口演进已登记在 [issue #85](https://github.com/5x8-40/lake/issues/85) K9，留到与 `KeySet` 同批改造。
 
 ## L4 适配层（两个正交维度）
 
@@ -560,10 +571,18 @@ sequenceDiagram
 
 `asyncio.Queue` + `FlowRegistry` + 传输闸限并发 + 协程消费者，无优先级、不分轻重通道。
 
-- **多 Flow 分发与终态**：内置 `FlowRegistry`（`IntentKind → handler`，支持 `register_flow` 扩展），按 `IntentSpec` 分发到 `PREFETCH` / `PROMOTE` / `MOVE` / `DEMOTE` / `REMOVE` / `RELEASE` / `SESSION_END` / `DRAIN`。进程内走 `submit(IntentSpec)` / `run_spec(IntentSpec)`；gRPC 仍只走 `submit_intent(prefix, target)`（对应 `PREFETCH`），协议不扩。终态分 `IntentStatus.READY`（目标可调度：prefetch / move / 带持有方的 promote）和 `IntentStatus.DONE`（做完但无 READY：demote / remove / release / session_end / drain / 反查不到持有方的 promote）；旧 gRPC `GetTask` 查到 `DONE` 暂按 `READY` 映射，proto 扩态归 E12
+- **多 Flow 分发与终态**：
+  - 分发：内置 `FlowRegistry`（`kvcm/task_engine.py` 新增，不是独立模块），按 `IntentKind` 映射到对应 Flow（`PREFETCH` / `PROMOTE` / `MOVE` / `DEMOTE` / `REMOVE` / `RELEASE` / `SESSION_END` / `DRAIN`），支持 `register_flow` 替换
+  - 入口：
+    - 进程内：`submit(IntentSpec)` / `run_spec(IntentSpec)`，供后续 `InstanceWatcher`（E13）、`ReleaseLoop` 及内部调用使用
+    - gRPC：本期只接 `submit_intent(prefix, target)`（对应 `PREFETCH`），扩展协议归 E12 / D4
+  - 终态：`IntentStatus` 区分两种完成态
+    - `READY`：目标实例可以接请求（prefetch / move / 反查到持有方的 promote）
+    - `DONE`：操作做完但没有可调度目标（demote / remove / release / session_end / drain / 反查不到持有方的 promote）；旧 gRPC `GetTask` 查到 `DONE` 暂按 `READY` 返回，proto 扩态归 E12
 - **队列与拿取**：intent 进 `asyncio.Queue`；K 个协程循环 `get`（K 可以很大，协程便宜——在队列里等、在传输闸上等，都是协程挂起，不占线程）
 - **传输闸 = `asyncio.Semaphore`（默认 4，参数化）**
-  - 名额的边界：一个名额 = 一条已经放得下、还没到终态的传输前缀（copy 或 move；不含前缀互斥，同前缀串行归 `ops.prefix_lock`）。
+  - 名额的边界：一个名额 = 一条已经放得下、还没到终态的传输前缀（copy 或 move）。
+    - 注意分工：传输闸管的是「全进程最多同时传几条前缀」；「同一条前缀上的操作不能并行打架」归 `ops.prefix_lock`（见 L3 节）。
     - 进闸前先 `acquire`；进闸后复查段剩余，不够就 `release`、回闸外重等。
     - 复查通过，名额占到该前缀终态：提交流 + 轮询 + 副本核验。
     - keepalive 注册在 `release` 之后，不算在名额里。
@@ -594,11 +613,11 @@ sequenceDiagram
 - **这个判断盖不住什么**
   - 没查的段仍可能在 `CopyStart` 时 `NO_AVAILABLE_HANDLE`。只查一段是权衡的结果，不是保证每段都放得下。
   - 另一条前缀如果已经提交、但 master 还没在目标段划出缓冲区，`/query_segment` 的已用还没加上，这条剩余看不见它，两条都可能放行。彻底避开要在 master 上预留，或把复制串成一条，代价高。这一点接受：不加锁、不预留，判断只能少失败。
-- **哪些操作过闸 / 不过闸**
-  - 过闸 + 段容量准入：copy（`PrefetchFlow` / `PromoteFlow` copy 路径）、move（`MoveFlow`）、以及 `DrainFlow` 内的子迁移（轮询期间占着名额，但不额外发建链）。
-  - 不过闸：L3 promote、已在 target、demote / remove / release / session_end。
+- **哪些操作过传输闸 / 不过闸**（这里说的闸指上面的传输闸 `max_concurrent`；另一把闸 `submit_concurrency` 只限单次建链 RPC 并发）
+  - 过传输闸 + 段容量准入：copy（`PrefetchFlow` / `PromoteFlow` copy 路径）、move（`MoveFlow`）、以及 `DrainFlow` 内的子迁移（轮询期间占着名额，但不额外发建链）。
+  - 不过传输闸：L3 promote、已在 target、demote / remove / release / session_end。
   - D2 §3 的另一条主动路径（读删写，数据经 kvcm）若启用，属 kvcm 发起的传输，要占闸。
-- **重启恢复不占闸（已知窗口）**：`TaskEngine._track` 只轮询 `rebuild` 捞回的 handle（在 `prefix_lock` 内执行），不 acquire 传输闸。重启后旧前缀全部仍在 master 上搬，新预热仍可占满名额。接受这个叠加——让恢复任务去等闸，轮询会被串行化。轮询前用 `target_of` 取出目标实例，READY 后与正常路径一样补发
+- **重启恢复不占传输闸（已知窗口）**：`TaskEngine._track` 只轮询 `rebuild` 捞回的 handle，不 acquire 传输闸。轮询期间同样先拿 `ops.prefix_lock(prefix)`，避免恢复还在查副本时撞上同前缀的 `demote` / `remove`。重启后旧前缀全部仍在 master 上搬，新预热仍可占满名额。接受这个叠加——让恢复任务去等闸，轮询会被串行化。轮询前用 `target_of` 取出目标实例，READY 后与正常路径一样补发
 - **READY 补发（E14，闸外）**：正常路径在前缀闸释放之后、intent READY 之前，`_on_ready` 先等保活落账（`register_await`），再按目标实例补一条 `BlockStored`。写入失败 / 没有端点 / 发送抛错只记日志，预热仍成功。发布器按实例懒绑定，只在 `TaskEngine.shutdown`（进程退出）时关，不跟实例下线
 - **任务状态机**：队列位置 + Ledger `running` 迁移的组合，不另建状态存储
 - **轻重任务统一协程**：保活、查询、promote 等轻任务也是协程，天然不占线程，且**不过传输闸**（见上）——不分优先级、不设单独通道；`session_end` 类可延迟任务排队无妨
@@ -614,7 +633,10 @@ sequenceDiagram
 - **实现通道**：`KeepaliveLoop` 定期调 `renew_once` → `exists`（`batch_is_exist` / BatchExistKey，读即续租）。`MooncakeBackend.register_keepalive` / `unregister_keepalive` 只登记/注销同一张 Ledger 表，不改成 ProbeKey
 - **形态**：协程定时器（事件循环内 `asyncio.sleep` 周期触发），不是独立线程
 - **已知限制（量未测）**：默认约每 5s `sweep_once`，对表里每个前缀做一次全 key `batch_is_exist`。请求量与 sweep 延迟没有基线；保活前缀多或单前缀很长时，sweep 可能拖过周期。限流 / 分批 / 按前缀错峰要等真机量过再改，core 不先加策略
-- **同前缀串行化**：`sweep_once` 在 `ops.prefix_lock(rec.prefix)` 内复查 `has_keepalive` 再调 `renew_once`。L2 流程和 L4 按前缀操作共用同一锁表（见 L3 节），避免 demote / `remove(force=False)` 停保活等 lease TTL 时，被并发 `exists` / `renew_once` / 预热 / `promote` / `check_promote` / `pin(SOFT)` 续租打穿。只管本进程内的调用，外部引擎直接读写引起的续租拦不住
+- **同前缀串行化**：
+  - `sweep_once` 先拿 `ops.prefix_lock(rec.prefix)`，在锁里二次确认 `has_keepalive` 还在，才调 `renew_once`
+  - 配合 L2 / L4 共用同一张前缀锁表（见 L3 节），避免 `demote` / `remove(force=False)` 停保活等租约到期时被续租打穿
+  - 边界：只管本进程内的调用，外部引擎直接读写引起的续租拦不住
 
 ### ReleaseLoop / RetainLoop
 
