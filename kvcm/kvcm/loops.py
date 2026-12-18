@@ -226,28 +226,33 @@ class KeepaliveLoop:
         for rec in records:
             if now - rec.registered_at >= self._window:
                 # 窗口到：停租注销（占位策略，D3 定型时替换）
-                await self._ledger_call(
-                    self._ledger.unregister_keepalive, rec.prefix
-                )
+                async with self._ops.prefix_lock(rec.prefix):
+                    await self._ledger_call(
+                        self._ledger.unregister_keepalive, rec.prefix
+                    )
                 continue
-            if not await self._ledger_call(self._ledger.has_keepalive, rec.prefix):
-                # 快照之后 unregister_keepalive 已删行。再 renew_once 会把刚停的租约授满。
-                continue
-            try:
-                present = await self._ops.renew_once(rec.prefix)
-            except QueryError as e:
-                # 查询失败跳过本轮（lease TTL 内有多个周期容错），但要留痕
-                print(
-                    f"[kvcm] keepalive renew failed: {type(e).__name__}: {e}",
-                    file=sys.stderr,
-                )
-                sys.stderr.flush()
-                continue
-            if not present:
-                # 副本已不在池：续租没有对象，注销
-                await self._ledger_call(
-                    self._ledger.unregister_keepalive, rec.prefix
-                )
+            async with self._ops.prefix_lock(rec.prefix):
+                if not await self._ledger_call(
+                    self._ledger.has_keepalive, rec.prefix
+                ):
+                    # 快照之后 unregister_keepalive（如 demote/remove）已删行。
+                    # 在前缀锁内二次确认，避免把刚停的租约又授满。
+                    continue
+                try:
+                    present = await self._ops.renew_once(rec.prefix)
+                except QueryError as e:
+                    # 查询失败跳过本轮（lease TTL 内有多个周期容错），但要留痕
+                    print(
+                        f"[kvcm] keepalive renew failed: {type(e).__name__}: {e}",
+                        file=sys.stderr,
+                    )
+                    sys.stderr.flush()
+                    continue
+                if not present:
+                    # 副本已不在池：续租没有对象，注销
+                    await self._ledger_call(
+                        self._ledger.unregister_keepalive, rec.prefix
+                    )
         elapsed = time.monotonic() - started
         if elapsed > self._interval:
             logger.warning(

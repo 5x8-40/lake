@@ -24,6 +24,9 @@ _STATUS_MAP = {
     IntentStatus.PENDING: pb.GetTaskResponse.PENDING,
     IntentStatus.READY: pb.GetTaskResponse.READY,
     IntentStatus.FAILED: pb.GetTaskResponse.FAILED,
+    # 无 READY 操作（demote/remove/release 等）若经旧 GetTask 查到，
+    # 按完成态 READY 兜底映射（proto 扩态归 E12）。
+    IntentStatus.DONE: pb.GetTaskResponse.READY,
 }
 
 

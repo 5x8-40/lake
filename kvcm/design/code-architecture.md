@@ -164,11 +164,16 @@ flowchart LR
 
 | 流程 | 编排 | 状态 |
 |------|------|------|
-| PrefetchFlow | exists → copy → query_task 到 READY。生产上由 PromoteFlow / TaskEngine 闸路径调用 | 已实现；intent 经 Promote 注入闸后调用 |
-| PromoteFlow | 不传 target：任意 memory + 反查持有方。传 target：已在 / promote / Prefetch copy，完成 = `check_promote(target)` → `ready`。可注入带闸 prefetch | 已接 TaskEngine（intent 入口）。demote 仍为 L3 库能力 |
-| SessionEndFlow | `unregister_keepalive` + demote | 未实现（D1 §6） |
-| DrainFlow | copy/move（或 seg 级批量 CreateDrainJob）+ 宽限期卸载 | 未实现（D2 §4 计划下线四步） |
-| RetainFlow | retain（死前 move/copy 到还活着的段；DFS 另编，不走这个返回值） | 未实现（D2 §4） |
+| PrefetchFlow | exists → copy → query_task 到 READY（经 `_task.run_task_handle` 共享状态机）。生产上由 PromoteFlow / TaskEngine 闸路径调用 | 已实现；intent 经 Promote 注入闸后调用 |
+| PromoteFlow | 不传 target：任意 memory + 反查持有方。传 target：已在 / promote / Prefetch copy，完成 = `check_promote(target)` → `ready`。可注入带闸 prefetch | 已实现；已接 `FlowRegistry`（`PREFETCH` / `PROMOTE`） |
+| MoveFlow | exists → move → query_task 到 READY（复用 `_task.run_task_handle`；`source != target` 校验；`TaskEngine` 注入闸路径与段容量准入） | 已实现；已接 `FlowRegistry`（`MOVE`） |
+| DemoteFlow | `validate_demote` → 记原 `registered_at` → `unregister_keepalive` → 等 lease TTL → `check_demote` 零副作用核验 LOCAL_DISK；失败/超时/取消按原时间戳恢复保活（无 READY） | 已实现；已接 `FlowRegistry`（`DEMOTE`） |
+| ReleaseFlow | 三级释放：`SOFT`（仅停保活）/ `DEMOTE`（委托 `DemoteFlow`）/ `REMOVE`（停保活 → `force=False` 等 lease TTL → `remove_keys`，失败/取消不恢复保活；无 READY） | 已实现；已接 `FlowRegistry`（`REMOVE` / `RELEASE`） |
+| SessionEndFlow | 批量前缀按策略走 `ReleaseFlow`（默认 `DEMOTE`；可选 `fallback_to_soft`、`fail_fast`、`on_complete`；无 READY） | 已实现；已接 `FlowRegistry`（`SESSION_END`） |
+| DrainFlow | 源实例前缀批量经 `MoveFlow`（默认）或 `PrefetchFlow`（`COPY`）迁往目标实例 + 可选宽限期；支持注入带闸回调 | 已实现；已接 `FlowRegistry`（`DRAIN`） |
+| RetainFlow | retain（死前 move/copy 到还活着的段；DFS 另编，不走这个返回值） | 未实现（D2.3 单独跟踪） |
+
+- **copy / move 核验归属（D2.2 决策）**：目标副本核验与 `_watch`（`OBJECT_HAS_REPLICATION_TASK` 在途冲突观测态）及 Ledger 终态迁移**保留在 L4 `query_task` 内**（不移出到 L2）——原因：① `plan`（key→seg 映射）属 L4 私有状态，移出会向 L2 泄漏 seg/key 概念并破坏 `rebuild()` 的 `_watch` 恢复原子性；② `TaskStatus.READY` 在 D2 §1 的定义本身即「任务完成 + 目标侧副本核验通过」。与之对称，demote/remove 的等待与核验已拆出到 L2（`DemoteFlow` / `ReleaseFlow`），L3 新增无等待原子原语 `validate_demote` / `check_demote` / `remove_keys` / `lease_ttl_s` / `keepalive_registered_at` / `restore_keepalive`，并保留 L3 `demote` / `remove` 向后兼容。
 
 - **失败处理**：生产路径走 `TaskEngine`，对外是 `PrefetchError`；`PrefetchFlow.run` 没有等待循环，直接调用会把 `AdmissionWait` 抛出去。exists 的 `QueryError` 不包装、可重试上抛。编程错误（KeyError、TypeError 这类代码 bug）不包装，直接向上抛。异常类型定义见 L3「失败语义」。各分支：
 
@@ -418,7 +423,7 @@ key/seg 不落库。输入只有 `status='running'` 的行。输出是内存里�
 - `_plans`：每个任务凭据对应哪个前缀、哪台目标实例、复制计划（哪条 key 发到哪个 seg）——恢复后 `query_task` 靠它继续跟踪
 - `_watch`：哪些凭据处于「等副本」状态（同组里有撞车失败的任务）——恢复后这些凭据只查副本、不再查任务
 
-**恢复范围**：恢复 copy 与 move。promote 仍跳过。源段不落库，恢复只重算目标侧 plan。
+**恢复范围**：恢复 copy 与 move。L3 promote 无任务号（`PromoteFlow` 内的 copy 按 copy 恢复）。源段不落库，恢复只重算目标侧 plan。
 
 ```mermaid
 flowchart TD
@@ -604,7 +609,8 @@ sequenceDiagram
 - **实现通道**：`KeepaliveLoop` 定期调 `renew_once` → `exists`（`batch_is_exist` / BatchExistKey，读即续租）。`MooncakeBackend.register_keepalive` / `unregister_keepalive` 只登记/注销同一张 Ledger 表，不改成 ProbeKey
 - **形态**：协程定时器（事件循环内 `asyncio.sleep` 周期触发），不是独立线程
 - **已知限制（量未测）**：默认约每 5s `sweep_once`，对表里每个前缀做一次全 key `batch_is_exist`。请求量与 sweep 延迟没有基线；保活前缀多或单前缀很长时，sweep 可能拖过周期。限流 / 分批 / 按前缀错峰要等真机量过再改，core 不先加策略
-- **同前缀串行化（未做）**：demote 停保活后等 TTL 时，同前缀会授 lease 的调用可打穿等待：`exists` / 预热 / `check_promote` / `promote` / **`pin(SOFT)` 的 native `GetReplicaList`**（pin 的 lease 入口）。修法：前缀级互斥。
+- **多 Flow 分发（D2.2）**：`TaskEngine` 内置 `FlowRegistry`（`IntentKind → FlowHandler`），支持 `PREFETCH` / `PROMOTE` / `MOVE` / `DEMOTE` / `REMOVE` / `RELEASE` / `SESSION_END` / `DRAIN` 与 `register_flow()` 扩展；通用入口 `submit(IntentSpec)` / `run_spec(IntentSpec)`，原 `submit_intent(prefix, target)` 与 `intent_id_of` 保持 100% 兼容。终态区分 `IntentStatus.READY`（目标可调度：prefetch / move / 带持有方的 promote）与 `IntentStatus.DONE`（操作完成但无可调度 READY：demote / remove / release / session_end / drain）。
+- **同前缀串行化（D2.1 已落地）**：`KvOps.prefix_lock(prefix)`（`kvcm/ops/locks.py::PrefixLockTable`）提供基于 `contextvars.ContextVar` 的可重入 FIFO 异步前缀锁（按 event loop 分槽、空闲自动清理）。L2 全部 Flow、L4 `MooncakeBackend` 全部按前缀操作以及 `KeepaliveLoop.sweep_once`（锁内二次确认 `has_keepalive` 后才 `renew_once`）共用同一锁表——`demote` / `remove(force=False)` 等待 lease TTL 期间，同前缀 `exists` / `renew_once` / `prefetch` / `promote` / `check_promote` / `pin(SOFT)` 严格串行排队，不会续租打穿窗口；不同前缀互不阻塞。已知边界：外部引擎直接 offload/read 的竞态无法仅靠本地锁阻断。
 
 ### ReleaseLoop / RetainLoop
 
