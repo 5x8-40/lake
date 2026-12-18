@@ -719,3 +719,169 @@ def test_task_engine_shutdown_cancels_in_flight_demote_and_restores_keepalive() 
         assert ops.keepalive[_P1] == 55.0
 
     run(scenario())
+
+
+def test_task_engine_move_respects_gate_and_admission_retry() -> None:
+    """TaskEngine 执行 MOVE：闸外遇 AdmissionWait 等待重试，进闸受 max_concurrent=1 限制。"""
+    room_calls: list[Prefix] = []
+    in_move = 0
+    max_in_move = 0
+
+    class GatedMoveOps(RichFakeOps):
+        def __init__(self) -> None:
+            super().__init__(query_seq=[TaskStatus.READY] * 4)
+            self._wait_once = True
+
+        async def check_segment_room(self, prefix, target, *, timeout_s=None) -> None:
+            room_calls.append(prefix)
+            if self._wait_once:
+                self._wait_once = False
+                raise AdmissionWait("segment full")
+
+        async def move(self, prefix, target, source):
+            nonlocal in_move, max_in_move
+            in_move += 1
+            max_in_move = max(max_in_move, in_move)
+            try:
+                await asyncio.sleep(0.03)
+                return await super().move(prefix, target, source)
+            finally:
+                in_move -= 1
+
+    async def scenario() -> None:
+        ops = GatedMoveOps()
+        eng = TaskEngine(ops, max_concurrent=1)
+        eng.start()
+        try:
+            k1 = eng.submit(IntentSpec.move(_P1, _TGT, _SRC, poll_s=0.005, timeout_s=2.0))
+            k2 = eng.submit(IntentSpec.move(_P2, _TGT, _SRC, poll_s=0.005, timeout_s=2.0))
+            assert await _wait_terminal(eng, k1) is IntentStatus.READY
+            assert await _wait_terminal(eng, k2) is IntentStatus.READY
+        finally:
+            await eng.shutdown()
+
+    run(scenario())
+    assert max_in_move == 1
+    # 至少一次 AdmissionWait 重试 + 每次 move 闸外查一次
+    assert len(room_calls) >= 3
+
+
+def test_task_engine_move_admission_stop_fails_without_submitting() -> None:
+    """MOVE 遇到 AdmissionStop 立即记 FAILED 且不提交 move RPC。"""
+
+    class StopRoomOps(RichFakeOps):
+        async def check_segment_room(self, prefix, target, *, timeout_s=None) -> None:
+            raise AdmissionStop("target segment missing")
+
+    async def scenario() -> None:
+        ops = StopRoomOps()
+        eng = TaskEngine(ops, max_concurrent=2)
+        eng.start()
+        try:
+            key = eng.submit(IntentSpec.move(_P1, _TGT, _SRC, poll_s=0.005))
+            assert await _wait_terminal(eng, key) is IntentStatus.FAILED
+            assert "target segment missing" in eng.intent_detail(key)
+            assert all(c[0] != "move" for c in ops.calls)
+        finally:
+            await eng.shutdown()
+
+    run(scenario())
+
+
+def test_task_engine_drain_sub_migrations_use_gate_and_admission() -> None:
+    """DRAIN 内每个前缀的子迁移都走 TaskEngine 的段准入与传输闸。"""
+    admitted: list[tuple[Prefix, InstanceId]] = []
+
+    class TrackingOps(RichFakeOps):
+        async def check_segment_room(self, prefix, target, *, timeout_s=None) -> None:
+            admitted.append((prefix, target))
+
+    async def scenario() -> None:
+        ops = TrackingOps(query_seq=[TaskStatus.READY, TaskStatus.READY])
+        eng = TaskEngine(ops, max_concurrent=1)
+        eng.start()
+        try:
+            key = eng.submit(
+                IntentSpec.drain(_SRC, [_P1, _P2], _TGT, mode=DrainMode.MOVE, poll_s=0.005)
+            )
+            assert await _wait_terminal(eng, key) is IntentStatus.DONE
+        finally:
+            await eng.shutdown()
+
+    run(scenario())
+    assert (_P1, _TGT) in admitted
+    assert (_P2, _TGT) in admitted
+
+
+def test_task_engine_spec_dedup_in_flight_and_resubmit_after_terminal() -> None:
+    """新 IntentSpec：在途同键去重（只跑一次），到达 READY/DONE 后可重新提交。"""
+
+    async def scenario() -> None:
+        ops = RichFakeOps(query_seq=[TaskStatus.READY] * 4, demote_checks=[True, True])
+        ops.move_started = asyncio.Event()
+        ops.block_move_event = asyncio.Event()
+        eng = TaskEngine(ops, max_concurrent=2)
+        eng.start()
+        try:
+            spec = IntentSpec.move(_P1, _TGT, _SRC, poll_s=0.005)
+            k1 = eng.submit(spec)
+            await asyncio.wait_for(ops.move_started.wait(), timeout=1.0)
+            # 在途重复提交同一 spec：同 intent_id，不重复执行
+            k2 = eng.submit(spec)
+            assert k1 == k2
+            ops.block_move_event.set()
+            assert await _wait_terminal(eng, k1) is IntentStatus.READY
+            assert sum(1 for c in ops.calls if c[0] == "move") == 1
+
+            # 终态后再次提交：重新执行
+            ops.block_move_event = None
+            k3 = eng.submit(spec)
+            assert k3 == k1
+            assert await _wait_terminal(eng, k3) is IntentStatus.READY
+            assert sum(1 for c in ops.calls if c[0] == "move") == 2
+
+            # DONE 终态（DEMOTE）后也可再次提交
+            dem = IntentSpec.demote(_P2, poll_s=0.005)
+            kd1 = eng.submit(dem)
+            assert await _wait_terminal(eng, kd1) is IntentStatus.DONE
+            kd2 = eng.submit(dem)
+            assert await _wait_terminal(eng, kd2) is IntentStatus.DONE
+            assert sum(1 for c in ops.calls if c[0] == "check_demote") == 2
+        finally:
+            await eng.shutdown()
+
+    run(scenario())
+
+
+def test_task_engine_serializes_promote_and_demote_on_same_prefix() -> None:
+    """同前缀并发 PROMOTE 与 DEMOTE 不交错执行。"""
+    trace: list[str] = []
+
+    class PromoteDemoteOps(RichFakeOps):
+        async def promote(self, prefix):
+            async with self.prefix_lock(prefix):
+                trace.append("promote:start")
+                await asyncio.sleep(0.03)
+                self._any_memory = True
+                trace.append("promote:end")
+
+        async def check_demote(self, prefix):
+            async with self.prefix_lock(prefix):
+                trace.append("demote:check")
+                return True
+
+    async def scenario() -> None:
+        ops = PromoteDemoteOps(any_memory=False, holder=_TGT, lease_ttl=0.01)
+        eng = TaskEngine(ops, max_concurrent=4)
+        eng.start()
+        try:
+            k_pro = eng.submit(IntentSpec.promote(_P1, target=None, poll_s=0.005))
+            await asyncio.sleep(0.005)
+            k_dem = eng.submit(IntentSpec.demote(_P1, poll_s=0.005))
+            assert await _wait_terminal(eng, k_pro) is IntentStatus.READY
+            assert await _wait_terminal(eng, k_dem) is IntentStatus.DONE
+        finally:
+            await eng.shutdown()
+
+    run(scenario())
+    assert trace == ["promote:start", "promote:end", "demote:check"]
