@@ -96,13 +96,26 @@ class PromoteFlow:
         ``timeout_s`` 覆盖提回等待与（若有）copy。带 ``target`` 时预算须
         够 copy（intent 常用 120s）；默认 30s 偏紧。
         """
-        if not await self._ops.exists(prefix):
+        if poll_s <= 0:
+            raise ValueError("poll_s must be positive")
+        if timeout_s < 0:
+            raise ValueError("timeout_s must be non-negative")
+        deadline = time.monotonic() + timeout_s
+        try:
+            async with self._ops.prefix_lock(prefix, timeout_s=timeout_s):
+                if not await self._ops.exists(prefix):
+                    raise PromoteError(
+                        "prefix not fully in pool — 没有可提回的副本"
+                    )
+                remaining = max(0.0, deadline - time.monotonic())
+                return await self.run_after_exists(
+                    prefix, target=target, poll_s=poll_s, timeout_s=remaining
+                )
+        except TimeoutError:
+            where = f" (target={target})" if target is not None else ""
             raise PromoteError(
-                "prefix not fully in pool — 没有可提回的副本"
-            )
-        return await self.run_after_exists(
-            prefix, target=target, poll_s=poll_s, timeout_s=timeout_s
-        )
+                f"promote timeout after {timeout_s}s{where} (waiting prefix lock)"
+            ) from None
 
     async def run_after_exists(
         self,
@@ -120,11 +133,22 @@ class PromoteFlow:
             raise ValueError("poll_s must be positive")
         if timeout_s < 0:
             raise ValueError("timeout_s must be non-negative")
-        if target is not None:
-            return await self._run_to_target(
-                prefix, target, poll_s=poll_s, timeout_s=timeout_s
-            )
-        return await self._run_any(prefix, poll_s=poll_s, timeout_s=timeout_s)
+        deadline = time.monotonic() + timeout_s
+        try:
+            async with self._ops.prefix_lock(prefix, timeout_s=timeout_s):
+                remaining = max(0.0, deadline - time.monotonic())
+                if target is not None:
+                    return await self._run_to_target(
+                        prefix, target, poll_s=poll_s, timeout_s=remaining
+                    )
+                return await self._run_any(
+                    prefix, poll_s=poll_s, timeout_s=remaining
+                )
+        except TimeoutError:
+            where = f" (target={target})" if target is not None else ""
+            raise PromoteError(
+                f"promote timeout after {timeout_s}s{where} (waiting prefix lock)"
+            ) from None
 
     async def _run_any(
         self, prefix: Prefix, *, poll_s: float, timeout_s: float

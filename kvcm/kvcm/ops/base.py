@@ -34,9 +34,11 @@ from __future__ import annotations
 
 import enum
 from abc import ABC, abstractmethod
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 
 from kvcm.ops.capability import BackendCapability
+from kvcm.ops.locks import PrefixLockTable
 from kvcm.ops.types import InstanceId, IntentInputError, PinKind, Prefix
 
 
@@ -135,6 +137,21 @@ class KvOps(ABC):
         return UnsupportedCapabilityError(
             f"{op}：后端适配器未接线本操作"
         )
+
+    def prefix_lock(
+        self, prefix: Prefix, *, timeout_s: float | None = None
+    ) -> AbstractAsyncContextManager[None]:
+        """前缀级异步互斥锁（D2.1：同前缀操作串行化，同上下文可重入）。
+
+        默认每个 ``KvOps`` 实例延迟持有一张 ``PrefixLockTable``，使所有子类
+        （含测试替身）开箱即具备前缀互斥能力；L2 Flow 与 L4 Backend 共享
+        同一把锁，避免嵌套死锁并拦住 ``KeepaliveLoop`` 等旁路续租。
+        """
+        locks = getattr(self, "_prefix_locks", None)
+        if locks is None:
+            locks = PrefixLockTable()
+            self._prefix_locks = locks
+        return locks.acquire(prefix, timeout_s=timeout_s)
 
     # ------------------------------------------------------------------
     # 同步 / 异步的分界：**会等待的方法一律 async**

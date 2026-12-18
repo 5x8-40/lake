@@ -1,64 +1,50 @@
-"""TaskEngine：intent 队列 + 协程并发执行（E11 核心，L2 支撑组件）。
+"""TaskEngine：多 Flow 编排队列 + 协程并发执行（E11 / D2.2 核心，L2 支撑组件）。
 
-形态（code-architecture.md「运行时结构」定稿）：
+形态（code-architecture.md「运行时结构」定稿 + D2.2 多 Flow 分发）：
 
-    intent 入队（asyncio.Queue）
+    IntentSpec 入队（asyncio.Queue）
         → 协程消费者出队
-        → PromoteFlow.run(prefix, target=…)
-            已在 target → 直接 ready（不过闸）
-            仅盘 → L3 promote 等到 memory（不过闸）
-            需搬到 target → 闸外等段空间，过前缀闸跑 PrefetchFlow
-        → PromoteResult.ready 后注册保活并按实例补发 BlockStored
+        → 按 IntentKind 分发到对应 Flow：
+            - PREFETCH    → PromoteFlow(target=...)（需 copy 时走闸路径）→ READY
+            - PROMOTE     → PromoteFlow(target=可选) → READY / DONE
+            - MOVE        → MoveFlow（走闸路径）→ READY
+            - DEMOTE      → DemoteFlow（不过传输闸）→ DONE
+            - REMOVE      → ReleaseFlow(level=REMOVE)（不过传输闸）→ DONE
+            - RELEASE     → ReleaseFlow(level=...)（不过传输闸）→ DONE
+            - SESSION_END → SessionEndFlow（不过传输闸）→ DONE
+            - DRAIN       → DrainFlow（子迁移走闸路径）→ DONE
 
-SubmitIntent 不扩协议。闸挡 copy 路径（目标已有副本时 copy 可为 no-op）。
-check_promote 的 QueryError 当未就绪。
+同前缀串行化（D2.1）：
+- ``_gate``（``max_concurrent``）限制全进程同时在途传输的前缀数（copy/move），
+  不是前缀互斥锁。
+- 同前缀并发操作的互斥由 L3 ``ops.prefix_lock(prefix)`` 提供：L2 Flow、
+  L4 Backend 与 ``KeepaliveLoop.sweep_once`` 共用同一张前缀锁表。
 
-无优先级、不分轻重通道——轻任务本来就不经此队列（保活走
-KeepaliveLoop，查询由各自调用方直接 await）。
-
-**为什么是协程而非线程池**：一个 copy 任务的生命周期以十秒计，其中 RPC
-真正在执行的时间只占很小一部分，其余在等（轮询 sleep、等 RPC 返回）。
-线程池下等待也把线程占死；协程下等待只是挂起——100 个任务挂着也只占
-RPC executor 那几个线程。
-
-**传输闸的语义**：名额在复查之前就 acquire；复查失败立刻 release。
-复查通过之后占到该前缀终态（提交 + 轮询 + 副本核验）。
-默认 4。闸满时在传的不是 4 个任务：每个前缀的全部 key 都会交给
-master（32K token、tp=2 时大约 512 个 key，4 个满额前缀大约 4×512）。
-闸外是 exists，以及目标段放不下时的等待；keepalive 注册在 release
-之后。不按 key 计，也不是带宽管控（带宽归还没做的 E15）。
-
-它和进程级 `submit_concurrency`（默认 4）不重复。那把只包住
-`create_copy_task` 这一次 RPC，返回即还，任务已经被 master 接受——
-管的是建链速率（0.3.11 上 14 连发会 `ConnectToPeer FAILED`）。没有
-这把前缀闸的话，排队的前缀会以每次 4 个建链 RPC 的速度全部提交完：
-master 上叠着所有 plan，并且每个 handle 的 `query_task` 用 gather
-并发查，整个 backend 共用一把、不超过 4。前缀闸把「还没终态的预热前缀」
-卡在 `max_concurrent`。
-
-**线程边界**：`submit_intent` / `intent_status` 是**同步方法**，供 gRPC
-servicer（在其线程池线程里）调用——入队经 `call_soon_threadsafe` 投递
-到事件循环，不阻塞调用线程。其余全是协程。
-
-并发纪律：backend 共享态（`_plans`/`_watch`）无锁——事件循环单线程，
-协程只在 await 点切换；禁止在读写这些字典之间 await。Ledger 自己串行
-（专用单线程 executor）。
+**线程边界**：``submit_intent`` / ``submit`` / ``intent_status`` /
+``intent_detail`` 是**同步方法**，供 gRPC servicer（在其线程池线程里）调用——
+入队经 ``call_soon_threadsafe`` 投递到事件循环，不阻塞调用线程。其余全是协程。
 """
 
 from __future__ import annotations
 
 import asyncio
 import enum
+import hashlib
 import logging
 import sys
 import time
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from kvcm.api.events import EventPublisher
+from kvcm.flows.demote import DemoteError, DemoteFlow
+from kvcm.flows.drain import DrainError, DrainFlow, DrainMode
+from kvcm.flows.move import MoveError, MoveFlow
 from kvcm.flows.prefetch import PrefetchError, PrefetchFlow
 from kvcm.flows.promote import PromoteError, PromoteFlow
+from kvcm.flows.release import ReleaseError, ReleaseFlow, ReleaseLevel
+from kvcm.flows.session_end import SessionEndError, SessionEndFlow
 from kvcm.ledger import prefix_key
 from kvcm.loops import KeepaliveLoop
 from kvcm.ops.base import (
@@ -68,6 +54,7 @@ from kvcm.ops.base import (
     QueryError,
     TaskHandle,
     TaskStatus,
+    UnsupportedCapabilityError,
     VerifyError,
 )
 from kvcm.ops.types import InstanceId, IntentInputError, Prefix
@@ -80,16 +67,259 @@ logger = logging.getLogger(__name__)
 
 class IntentStatus(enum.Enum):
     """intent 观测态（E12 回执通道）。不另建状态存储——进程内记录，
-    重启清零（调用方重新提交）。"""
+    重启清零（调用方重新提交）。
+
+    区分 ``READY`` 与 ``DONE``（D2 §1）：
+    - ``READY``：目标实例可调度（prefetch / move / 带持有方的 promote）。
+    - ``DONE``：操作已完成，但语义上无可调度 READY（demote / remove /
+      release / session_end / drain / 反查不到持有方的无 target promote）。
+    """
 
     PENDING = 1  # 排队或执行中
     READY = 2
     FAILED = 3
+    DONE = 4
+
+
+class IntentKind(enum.Enum):
+    """TaskEngine 支持分发的 intent 类型（D2.2）。"""
+
+    PREFETCH = "prefetch"
+    PROMOTE = "promote"
+    MOVE = "move"
+    DEMOTE = "demote"
+    REMOVE = "remove"
+    RELEASE = "release"
+    SESSION_END = "session_end"
+    DRAIN = "drain"
+
+
+@dataclass(frozen=True)
+class IntentSpec:
+    """统一 intent 规格：携带分发类型与各 Flow 所需参数。"""
+
+    kind: IntentKind
+    prefix: Prefix | None = None
+    prefixes: tuple[Prefix, ...] = ()
+    target: InstanceId | None = None
+    source: InstanceId | None = None
+    force: bool = False
+    release_level: ReleaseLevel = ReleaseLevel.REMOVE
+    drain_mode: DrainMode = DrainMode.MOVE
+    grace_period_s: float = 0.0
+    fallback_to_soft: bool = False
+    fail_fast: bool = False
+    poll_s: float = 0.5
+    timeout_s: float | None = 120.0
+
+    @classmethod
+    def prefetch(
+        cls,
+        prefix: Prefix,
+        target: InstanceId,
+        *,
+        poll_s: float = 0.5,
+        timeout_s: float = 120.0,
+    ) -> IntentSpec:
+        return cls(
+            kind=IntentKind.PREFETCH,
+            prefix=prefix,
+            target=target,
+            poll_s=poll_s,
+            timeout_s=timeout_s,
+        )
+
+    @classmethod
+    def promote(
+        cls,
+        prefix: Prefix,
+        *,
+        target: InstanceId | None = None,
+        poll_s: float = 0.5,
+        timeout_s: float = 30.0,
+    ) -> IntentSpec:
+        return cls(
+            kind=IntentKind.PROMOTE,
+            prefix=prefix,
+            target=target,
+            poll_s=poll_s,
+            timeout_s=timeout_s,
+        )
+
+    @classmethod
+    def move(
+        cls,
+        prefix: Prefix,
+        target: InstanceId,
+        source: InstanceId,
+        *,
+        poll_s: float = 0.5,
+        timeout_s: float = 120.0,
+    ) -> IntentSpec:
+        return cls(
+            kind=IntentKind.MOVE,
+            prefix=prefix,
+            target=target,
+            source=source,
+            poll_s=poll_s,
+            timeout_s=timeout_s,
+        )
+
+    @classmethod
+    def demote(
+        cls,
+        prefix: Prefix,
+        *,
+        timeout_s: float | None = None,
+    ) -> IntentSpec:
+        return cls(
+            kind=IntentKind.DEMOTE,
+            prefix=prefix,
+            timeout_s=timeout_s,
+        )
+
+    @classmethod
+    def remove(
+        cls,
+        prefix: Prefix,
+        *,
+        force: bool = False,
+        timeout_s: float | None = None,
+    ) -> IntentSpec:
+        return cls(
+            kind=IntentKind.REMOVE,
+            prefix=prefix,
+            force=force,
+            release_level=ReleaseLevel.REMOVE,
+            timeout_s=timeout_s,
+        )
+
+    @classmethod
+    def release(
+        cls,
+        prefix: Prefix,
+        *,
+        level: ReleaseLevel = ReleaseLevel.REMOVE,
+        force: bool = False,
+        timeout_s: float | None = None,
+    ) -> IntentSpec:
+        return cls(
+            kind=IntentKind.RELEASE,
+            prefix=prefix,
+            release_level=level,
+            force=force,
+            timeout_s=timeout_s,
+        )
+
+    @classmethod
+    def session_end(
+        cls,
+        prefixes: tuple[Prefix, ...] | list[Prefix] | Prefix,
+        *,
+        level: ReleaseLevel = ReleaseLevel.DEMOTE,
+        force: bool = False,
+        fallback_to_soft: bool = False,
+        fail_fast: bool = False,
+        timeout_s: float | None = None,
+    ) -> IntentSpec:
+        items = (prefixes,) if isinstance(prefixes, Prefix) else tuple(prefixes)
+        return cls(
+            kind=IntentKind.SESSION_END,
+            prefixes=items,
+            release_level=level,
+            force=force,
+            fallback_to_soft=fallback_to_soft,
+            fail_fast=fail_fast,
+            timeout_s=timeout_s,
+        )
+
+    @classmethod
+    def drain(
+        cls,
+        source: InstanceId,
+        prefixes: tuple[Prefix, ...] | list[Prefix],
+        target: InstanceId,
+        *,
+        mode: DrainMode = DrainMode.MOVE,
+        grace_period_s: float = 0.0,
+        fail_fast: bool = False,
+        poll_s: float = 0.5,
+        timeout_s: float = 120.0,
+    ) -> IntentSpec:
+        return cls(
+            kind=IntentKind.DRAIN,
+            source=source,
+            prefixes=tuple(prefixes),
+            target=target,
+            drain_mode=mode,
+            grace_period_s=grace_period_s,
+            fail_fast=fail_fast,
+            poll_s=poll_s,
+            timeout_s=timeout_s,
+        )
+
+
+FlowHandler = Callable[[IntentSpec], Awaitable[IntentStatus]]
 
 
 def intent_id_of(prefix: Prefix, target: InstanceId) -> str:
-    """intent 幂等键（D1 §4：前缀 × 目标实例）。"""
+    """预热 intent 幂等键（D1 §4：前缀 × 目标实例）。"""
     return f"{prefix_key(prefix)}|{target}"
+
+
+def _prefixes_digest(prefixes: tuple[Prefix, ...]) -> str:
+    joined = ",".join(prefix_key(p) for p in prefixes)
+    return hashlib.sha256(joined.encode()).hexdigest()[:16]
+
+
+def intent_id_of_spec(spec: IntentSpec) -> str:
+    """按操作语义生成幂等键；PREFETCH 严格沿用 ``intent_id_of`` 保持兼容。"""
+    if spec.kind is IntentKind.PREFETCH:
+        if spec.prefix is None or spec.target is None:
+            raise IntentInputError("prefetch intent requires prefix and target")
+        return intent_id_of(spec.prefix, spec.target)
+    if spec.kind is IntentKind.PROMOTE:
+        if spec.prefix is None:
+            raise IntentInputError("promote intent requires prefix")
+        tgt = "" if spec.target is None else str(spec.target)
+        return f"promote|{prefix_key(spec.prefix)}|{tgt}"
+    if spec.kind is IntentKind.MOVE:
+        if spec.prefix is None or spec.target is None or spec.source is None:
+            raise IntentInputError("move intent requires prefix, source, and target")
+        return f"move|{prefix_key(spec.prefix)}|{spec.source}->{spec.target}"
+    if spec.kind is IntentKind.DEMOTE:
+        if spec.prefix is None:
+            raise IntentInputError("demote intent requires prefix")
+        return f"demote|{prefix_key(spec.prefix)}"
+    if spec.kind is IntentKind.REMOVE:
+        if spec.prefix is None:
+            raise IntentInputError("remove intent requires prefix")
+        return f"remove|{prefix_key(spec.prefix)}|force={int(spec.force)}"
+    if spec.kind is IntentKind.RELEASE:
+        if spec.prefix is None:
+            raise IntentInputError("release intent requires prefix")
+        return (
+            f"release|{spec.release_level.value}|"
+            f"{prefix_key(spec.prefix)}|force={int(spec.force)}"
+        )
+    if spec.kind is IntentKind.SESSION_END:
+        items = (
+            spec.prefixes
+            if spec.prefixes
+            else ((spec.prefix,) if spec.prefix is not None else ())
+        )
+        return (
+            f"session_end|{spec.release_level.value}|"
+            f"{_prefixes_digest(items)}"
+        )
+    if spec.kind is IntentKind.DRAIN:
+        if spec.source is None or spec.target is None:
+            raise IntentInputError("drain intent requires source and target")
+        return (
+            f"drain|{spec.drain_mode.value}|{spec.source}->{spec.target}|"
+            f"{_prefixes_digest(spec.prefixes)}"
+        )
+    raise IntentInputError(f"unsupported intent kind: {spec.kind}")
 
 
 @dataclass
@@ -101,14 +331,25 @@ class _IntentRecord:
     """
 
     intent_id: str
-    prefix: Prefix
-    target: InstanceId
+    prefix: Prefix | None
+    target: InstanceId | None
     poll_s: float
-    timeout_s: float
+    timeout_s: float | None
     status: IntentStatus = IntentStatus.PENDING
     detail: str = ""
     # 是否已投进队列（区分 submit_intent 刚建的占位与已在途）
     queued: bool = False
+    spec: IntentSpec | None = None
+
+    def to_spec(self) -> IntentSpec:
+        if self.spec is not None:
+            return self.spec
+        return IntentSpec.prefetch(
+            self.prefix,  # type: ignore[arg-type]
+            self.target,  # type: ignore[arg-type]
+            poll_s=self.poll_s,
+            timeout_s=120.0 if self.timeout_s is None else self.timeout_s,
+        )
 
 
 @dataclass(frozen=True)
@@ -120,8 +361,22 @@ class _Finished:
     detail: str = ""
 
 
+_BUSINESS_ERRORS = (
+    PromoteError,
+    PrefetchError,
+    MoveError,
+    DemoteError,
+    ReleaseError,
+    SessionEndError,
+    DrainError,
+    QueryError,
+    IntentInputError,
+    UnsupportedCapabilityError,
+)
+
+
 class TaskEngine:
-    """预热 intent 的协程执行引擎。"""
+    """多 Flow 协程执行引擎（intent 队列 + 前缀传输闸 + 按 IntentKind 分发）。"""
 
     def __init__(
         self,
@@ -135,62 +390,51 @@ class TaskEngine:
         finished_max: int = 25600,
         events: EventPublisher | None = None,
     ) -> None:
-        """
-        max_concurrent：传输闸名额。一个名额 = 一个已经决定提交、还没
-        终态的前缀（提交 + 轮询 + 核验），终态才还。目标段放不下时在闸外
-        等，不占名额。不是线程数，也不按 key 计：闸满时 master 上是这几个
-        前缀的全部 key（32K、tp=2 大约 4×512），不是 4 个任务。与
-        `submit_concurrency` 不重复——那把在 `create_copy_task` 返回时就还，
-        只限建链速率；没有这把闸，排队前缀会以每次 4 个 RPC 的速度全部提交完。
-        limiter：限速器钩子（E15 接入点）；False 时等待后重试。
-        queue_size：队列容量；0 = 不限（排队是协程挂起，不占资源）。限容量
-        时满了**不阻塞**——`_admit` 用 `put_nowait`，`QueueFull` 直接把这条
-        intent 记成 FAILED（`rejected (queue full)`）；调用方已经拿到 id，
-        状态经 `GetTask` 查。若要做入口背压，应由 gateway 侧限并发，不在
-        这里阻塞 gRPC 线程。
-        consumer_count：消费者协程数，默认 `max(16, max_concurrent × 4)`。
-        这是下界，不是容量上限：消费者 `get()` 之后一直持有记录，先在闸外
-        做 exists，再去等名额。若等于名额数，下一条连队列都出不来，exists
-        会被在途传输堵住。`×4` 和 16 的下限没有实测，只是给 exists 留几条
-        流水线；K 可以更大（等闸时协程只是挂起）。队列长度不是背压信号。
-        finished_max：终态回执保留条数。`_records` 只存在途；进终态后
-        换成瘦记录（只剩 intent_id / status / detail）放进定长环，超出
-        按插入顺序丢最旧的。默认 25600 ≈ 16 MB 量级（空 detail 单条约
-        650 B）——**不是内存上限**：失败路径的 detail 截到 500 字后单条
-        约 1 KB，环实际可以明显大于 16 MB。
-        """
         if max_concurrent <= 0:
             raise ValueError("max_concurrent must be positive")
         self._ops = ops
         self._flow = PrefetchFlow(ops)
-        # 闸只包 copy：注入 _wait_then_run，已在 target / 只提回不走它
+        self._move_flow = MoveFlow(ops)
+        self._demote_flow = DemoteFlow(ops)
+        self._release_flow = ReleaseFlow(ops)
+        self._session_end_flow = SessionEndFlow(ops)
+        # 闸只包 copy/move：注入带闸回调
         self._promote = PromoteFlow(ops, prefetch=self._gated_prefetch)
+        self._drain_flow = DrainFlow(
+            ops,
+            move_fn=self._gated_drain_move,
+            prefetch_fn=self._gated_drain_prefetch,
+        )
         self._keepalive = keepalive
         self._events = events
         self._limiter = limiter
-        # Queue/Semaphore 延到首次使用再建（3.9 在 __init__ 会
-        # get_event_loop 绑死；跨 asyncio.run 还会「不同 loop」）。
         self._queue_maxsize = queue_size
         self._max_concurrent = max_concurrent
         self._queue_obj: asyncio.Queue[_IntentRecord] | None = None
         self._gate_obj: asyncio.Semaphore | None = None
         # 只存在途（PENDING）。这是去重表：同键有 PENDING 记录就返回既有
-        # id 不重复执行——**淘汰 PENDING 会让同键执行两次**，所以这里
-        # 永不淘汰，终态即移走。
+        # id 不重复执行——淘汰 PENDING 会让同键执行两次，所以永不淘汰，终态即移走。
         self._records: dict[str, _IntentRecord] = {}
         # 终态回执：有界表（按插入顺序淘汰最旧的）。查表与淘汰都是 O(1)。
-        # 只有 GetTask 读，观测面用。
         self._finished: OrderedDict[str, _Finished] = OrderedDict()
         self._finished_max = max(1, finished_max)
         self._accepting = True
         self._programming_errors = 0
         self._consumers: list[asyncio.Task] = []
         self._recover_tasks: list[asyncio.Task] = []
-        # 下界，不是容量上限：出队后先做 exists（闸外），再在闸上挂起。
-        # 若等于名额数，第 N+1 个 intent 连队列都出不来，exists 会被
-        # 在途传输堵住。×4 / 16 没有实测。队列长度不是背压信号。
-        self._consumer_count = consumer_count or max(16, max_concurrent * 4)
+        self._consumer_count = consumer_count or max(64, max_concurrent * 4)
         self._loop: asyncio.AbstractEventLoop | None = None
+
+        self._handlers: dict[IntentKind, FlowHandler] = {
+            IntentKind.PREFETCH: self._handle_prefetch,
+            IntentKind.PROMOTE: self._handle_promote,
+            IntentKind.MOVE: self._handle_move,
+            IntentKind.DEMOTE: self._handle_demote,
+            IntentKind.REMOVE: self._handle_remove,
+            IntentKind.RELEASE: self._handle_release,
+            IntentKind.SESSION_END: self._handle_session_end,
+            IntentKind.DRAIN: self._handle_drain,
+        }
 
     @property
     def _queue(self) -> asyncio.Queue[_IntentRecord]:
@@ -211,7 +455,6 @@ class TaskEngine:
     def start(self) -> None:
         """启动协程消费者。必须在事件循环内调用（daemon 的 async main）。"""
         self._loop = asyncio.get_running_loop()
-        # 在本 loop 上预建，避免随后 put_nowait 绑到别的 loop
         _ = self._queue
         _ = self._gate
         for i in range(self._consumer_count):
@@ -220,22 +463,8 @@ class TaskEngine:
             )
 
     async def shutdown(self, *, timeout_s: float = 5.0) -> None:
-        """优雅退出：停收 → 取消协程 → 有界等待协程退出。
-
-        两步，缺一不可：
-
-        1. **取消协程**：在途 intent 收到 `CancelledError`，flow 收口
-           （Ledger 记 abandoned）。取消**不是**取消后端任务（后端无此
-           能力），只断开跟踪；副本清理由 remove 负责。
-        等 RPC 线程真正结束**不在这里**：池由 daemon 创建并注入，等待写在
-        daemon 的退出收尾（`_wait_executor`）——因为 `backend.close()` 对
-        注入的池会直接 return，等不到。本方法只管协程侧（取消 + 有界等待）。
-        分成两处的原因：协程的取消与线程的结束是两件事，
-        `run_in_executor` 取消时不会结束线程。
-        """
+        """优雅退出：停收 → 取消协程 → 有界等待协程退出。"""
         self._accepting = False
-        # ① 取消范围：消费者 + 恢复跟踪任务（后者由 daemon 经
-        #    track_in_background 起）
         targets = list(self._consumers) + list(self._recover_tasks)
         for t in targets:
             t.cancel()
@@ -243,25 +472,17 @@ class TaskEngine:
             await asyncio.wait(targets, timeout=timeout_s)
         self._consumers.clear()
         self._recover_tasks.clear()
-        # ② 注意：取消协程**不会**结束线程里的 RPC（run_in_executor 的取消
-        #    只是不再等结果）。等线程的事归 daemon 的 `_wait_executor`——
-        #    池由 daemon 创建并注入，`backend.close()` 对注入的池会直接
-        #    return（`_owns_executor` 为假），等不到。这里不做。
         self._fail_never_started()
-        # 已建占位但 _admit 还没跑到的（不在队列里）：同样标失败。
-        # 必须先用 `list(...)` 快照——`_finish` 会从 `_records` 删条目，
-        # 边迭代边删会抛 `RuntimeError: dictionary changed size`。
         for rec in list(self._records.values()):
             if rec.status is IntentStatus.PENDING and not rec.queued:
                 self._finish(
                     rec, IntentStatus.FAILED, "cancelled (shutdown, never started)"
                 )
-        # 进程退出才关发布器。实例下线不关——那不是本对象的生命周期。
         if self._events is not None:
             self._events.shutdown()
 
     # ------------------------------------------------------------------
-    # intent 入口（同步，供 gRPC servicer 线程调用）
+    # intent 入口（同步，供 gRPC servicer 线程或控制面调用）
     # ------------------------------------------------------------------
 
     def submit_intent(
@@ -272,43 +493,39 @@ class TaskEngine:
         poll_s: float = 0.5,
         timeout_s: float = 120.0,
     ) -> str:
-        """幂等提交预热 intent，返回幂等键（intent_id）。
+        """幂等提交预热 intent，返回幂等键（intent_id）。"""
+        return self.submit(
+            IntentSpec.prefetch(
+                prefix, target, poll_s=poll_s, timeout_s=timeout_s
+            )
+        )
 
-        去重语义（D1 §4）：同键在途 → 返回既有 intent_id，不重复执行；
-        同键已终态 → 视为新意图，重新预热。受理 ≠ 完成：执行状态经
-        `intent_status` 查询（本服务不在请求放行链路上）。
+    def submit(self, spec: IntentSpec) -> str:
+        """通用幂等提交入口：按 ``IntentSpec.kind`` 分发到对应 Flow。
 
-        线程安全：可从任意线程调用（经 `call_soon_threadsafe` 入队）。
+        线程安全：可从任意线程调用（经 ``call_soon_threadsafe`` 入队）。
         """
-        # 停收检查放这里（同步、立即失败）：`_accepting` 是简单布尔读，
-        # 跨线程读安全。最坏情况是关闭瞬间放行一个 intent——`_admit` 在
-        # 循环线程里还会再判一次，双重保险。让调用方明确收到 UNAVAILABLE
-        # 比「拿到的 key 永远查不到状态」好得多。
         if not self._accepting:
             raise RuntimeError("task engine is shutting down")
         loop = self._loop
         if loop is None:
             raise RuntimeError("task engine not started (call start() first)")
-        key = intent_id_of(prefix, target)
+        # 提前校验 kind 已支持及必填字段完整
+        if spec.kind not in self._handlers:
+            raise IntentInputError(f"unsupported intent kind: {spec.kind.value}")
+        key = intent_id_of_spec(spec)
         rec = _IntentRecord(
             intent_id=key,
-            prefix=prefix,
-            target=target,
-            poll_s=poll_s,
-            timeout_s=timeout_s,
+            prefix=spec.prefix,
+            target=spec.target,
+            poll_s=spec.poll_s,
+            timeout_s=spec.timeout_s,
+            spec=spec,
         )
         # `setdefault` 是一次原子插入：槽里已有记录时返回它，自己的写不生效。
-        # 「先 get 再赋值」之间有空隙——两个 gRPC 线程同时提交同一键时，输家
-        # 会把赢家已入队的 PENDING 覆盖成自己的新记录，两个 `_admit` 各入队
-        # 一次，同一前缀执行两遍。这里让插入本身决定归属，输家直接返回。
-        #
-        # `_records` 里只有 PENDING（终态已移到 `_finished`），所以「槽非空」
-        # 等价于「在途」；终态同键再提交时槽是空的，正常走新意图。
         if self._records.setdefault(key, rec) is not rec:
             return key
-        loop.call_soon_threadsafe(
-            self._admit, key, prefix, target, poll_s, timeout_s
-        )
+        loop.call_soon_threadsafe(self._admit_spec, key, spec)
         return key
 
     def _admit(
@@ -319,44 +536,50 @@ class TaskEngine:
         poll_s: float,
         timeout_s: float,
     ) -> None:
-        """在事件循环线程内做去重判定与入队（submit_intent 的投递目标）。"""
+        """向后兼容旧签名：按 PREFETCH 规格入队。"""
+        spec = IntentSpec.prefetch(
+            prefix, target, poll_s=poll_s, timeout_s=timeout_s
+        )
+        self._admit_spec(key, spec)
+
+    def _admit_spec(self, key: str, spec: IntentSpec) -> None:
+        """在事件循环线程内做去重判定与入队（submit 的投递目标）。"""
         if not self._accepting:
             rec = self._records.get(key)
             if rec is None:
                 rec = _IntentRecord(
                     intent_id=key,
-                    prefix=prefix,
-                    target=target,
-                    poll_s=poll_s,
-                    timeout_s=timeout_s,
+                    prefix=spec.prefix,
+                    target=spec.target,
+                    poll_s=spec.poll_s,
+                    timeout_s=spec.timeout_s,
+                    spec=spec,
                 )
-                # 同样不覆盖：槽已被占说明别人刚提交，交给 shutdown 收口
                 if self._records.setdefault(key, rec) is not rec:
                     return
             if rec.queued or rec.status is not IntentStatus.PENDING:
-                return  # 已在途：交给 shutdown 的取消/清队收口，不覆盖
+                return
             self._finish(
                 rec, IntentStatus.FAILED, "cancelled (shutdown, never started)"
             )
             return
         rec = self._records.get(key)
         if rec is None:
-            # 正常走不到：占位由 `submit_intent` 的 setdefault 装好才投递。
-            # 只有测试会直接调 `_admit`。补一条，但同样不覆盖已有记录。
             rec = _IntentRecord(
                 intent_id=key,
-                prefix=prefix,
-                target=target,
-                poll_s=poll_s,
-                timeout_s=timeout_s,
+                prefix=spec.prefix,
+                target=spec.target,
+                poll_s=spec.poll_s,
+                timeout_s=spec.timeout_s,
+                spec=spec,
             )
             if self._records.setdefault(key, rec) is not rec:
                 return
             rec.queued = True
         elif rec.queued:
-            return  # 在途去重
+            return
         else:
-            rec.queued = True  # submit_intent 建的占位：入队
+            rec.queued = True
         try:
             self._queue.put_nowait(rec)
         except asyncio.QueueFull:
@@ -365,25 +588,13 @@ class TaskEngine:
     def _finish(
         self, rec: _IntentRecord, status: IntentStatus, detail: str = ""
     ) -> None:
-        """置终态：从在途表移走，换成瘦记录放进终态环。
-
-        两道判据缺一不可：
-        - **身份**：只有当前槽主能收口。后一代已顶替时，本次是迟到的收口，
-          直接丢弃（否则会把新一代的 PENDING 删掉）。
-        - **状态**：已终态的幂等——drain 与 sweep 可能同时收口同一条，第二次
-          不能把 READY 改写成 FAILED。
-
-        写入顺序是承重的：先改记录状态，再写回执，最后才移出槽。读侧先查
-        `_records` 再查 `_finished`，按此顺序任意交错都读到真值，不会出现
-        「两边都空」的 UNKNOWN 窗口。
-        """
+        """置终态：从在途表移走，换成瘦记录放进终态环。"""
         if self._records.get(rec.intent_id) is not rec:
             return
         if rec.status is not IntentStatus.PENDING:
             return
         rec.status = status
         rec.detail = detail
-        # 同键重提会覆盖旧代，并把这条移到最新（不占两个位置）
         self._finished[rec.intent_id] = _Finished(
             intent_id=rec.intent_id, status=status, detail=detail
         )
@@ -393,11 +604,7 @@ class TaskEngine:
         del self._records[rec.intent_id]
 
     def intent_status(self, intent_id: str) -> IntentStatus | None:
-        """查询 intent 执行状态（回执通道）。None = 未知 intent_id。
-
-        两处查：在途表（`_records`）→ 终态环（`_finished`）。都没有说明
-        这条回执已随终态环淘汰、或进程重启过——两者同义（观测面可丢）。
-        """
+        """查询 intent 执行状态（回执通道）。None = 未知 intent_id。"""
         rec = self._records.get(intent_id)
         if rec is not None:
             return rec.status
@@ -405,10 +612,7 @@ class TaskEngine:
         return fin.status if fin is not None else None
 
     def intent_detail(self, intent_id: str) -> str:
-        """失败原因（回执 detail）：终态 FAILED 时返回异常文本，其余空串。
-
-        失败不带原因的回执等于没有回执。
-        """
+        """失败原因（回执 detail）：终态 FAILED 时返回异常文本，其余空串。"""
         rec = self._records.get(intent_id)
         if rec is not None:
             return rec.detail
@@ -427,8 +631,19 @@ class TaskEngine:
         poll_s: float = 0.5,
         timeout_s: float = 120.0,
     ) -> None:
-        """直接执行一次 intent（不排队、不记账；脚本与测试用）。"""
-        await self._run_intent(prefix, target, poll_s, timeout_s)
+        """直接执行一次预热 intent（不排队、不记账；脚本与测试用）。"""
+        await self.run_spec(
+            IntentSpec.prefetch(
+                prefix, target, poll_s=poll_s, timeout_s=timeout_s
+            )
+        )
+
+    async def run_spec(self, spec: IntentSpec) -> IntentStatus:
+        """直接按 IntentKind 分发执行一次任意 IntentSpec。"""
+        handler = self._handlers.get(spec.kind)
+        if handler is None:
+            raise IntentInputError(f"unsupported intent kind: {spec.kind.value}")
+        return await handler(spec)
 
     async def track(
         self,
@@ -443,52 +658,37 @@ class TaskEngine:
     def track_in_background(
         self, handle: TaskHandle, *, poll_s: float = 1.0, timeout_s: float = 300.0
     ) -> None:
-        """起一个后台 task 收编恢复的 handle，并**登记**它——shutdown 要
-        能取消并等待它（否则退出时它可能还停在 query_task 里，调用方随
-        即关 client）。"""
+        """起一个后台 task 收编恢复的 handle，并登记供 shutdown 取消/等待。"""
         t = asyncio.create_task(
             self._track(handle, poll_s, timeout_s), name="kvcm-recover"
         )
         self._recover_tasks.append(t)
 
     # ------------------------------------------------------------------
-    # 内部
+    # 消费者主循环
     # ------------------------------------------------------------------
 
     async def _consume_loop(self) -> None:
-        """消费者：出队 → PromoteFlow(target=) → 记终态。
-
-        闸只在 Promote 需要 copy 时经 ``_gated_prefetch`` 占用。
-        """
+        """消费者：出队 → 按 IntentKind 分发 → 记终态。"""
         while True:
             rec = await self._queue.get()
             try:
-                await self._run_intent(
-                    rec.prefix, rec.target, rec.poll_s, rec.timeout_s
-                )
-                self._finish(rec, IntentStatus.READY)
+                status = await self.run_spec(rec.to_spec())
+                self._finish(rec, status)
                 self._programming_errors = 0
             except asyncio.CancelledError:
                 self._finish(rec, IntentStatus.FAILED, "cancelled (shutdown)")
                 raise
-            except (PromoteError, PrefetchError, QueryError, IntentInputError) as e:
-                # 这一次 intent 失败。不能向上抛，否则消费者退出，
-                # 几次之后新 intent 永远 PENDING。
-                # PromoteError：提回/搬到 target 业务失败。
-                # PrefetchError：闸内 copy 路径（经 Promote 包装前也可能冒出）。
-                # QueryError：exists 等查询失败。
-                # IntentInputError：未登记实例、前缀不足一块等。
+            except _BUSINESS_ERRORS as e:
                 self._programming_errors = 0
                 self._finish(rec, IntentStatus.FAILED, f"{type(e).__name__}: {e}"[:500])
-            except Exception as e:  # 编程错误也留原因，再往上抛（不吞）
+            except Exception as e:
                 self._finish(rec, IntentStatus.FAILED, f"{type(e).__name__}: {e}"[:500])
                 self._programming_errors += 1
                 current = asyncio.current_task()
                 others_done = all(
                     t.done() for t in self._consumers if t is not current
                 )
-                # 3 次门槛，或这是最后一条活着的消费者。好坏交替会把计数清零，
-                # 但消费者仍会一条条死光，不在这里停收的话新 intent 永远 PENDING。
                 if self._programming_errors >= 3 or others_done:
                     self._accepting = False
                     print(
@@ -504,11 +704,6 @@ class TaskEngine:
                 self._queue.task_done()
 
     def _fail_never_started(self) -> None:
-        """队列里还没被取走的 intent 收成 FAILED。
-
-        和 shutdown 同一句原因。``get_nowait`` 与 ``task_done`` 必须配对，
-        否则 ``_unfinished_tasks`` 泄漏。
-        """
         while True:
             try:
                 rec = self._queue.get_nowait()
@@ -521,6 +716,148 @@ class TaskEngine:
             finally:
                 self._queue.task_done()
 
+    # ------------------------------------------------------------------
+    # 内置 Flow 处理器
+    # ------------------------------------------------------------------
+
+    async def _handle_prefetch(self, spec: IntentSpec) -> IntentStatus:
+        if spec.prefix is None or spec.target is None:
+            raise IntentInputError("prefetch intent requires prefix and target")
+        timeout_s = 120.0 if spec.timeout_s is None else spec.timeout_s
+        await self._run_intent(spec.prefix, spec.target, spec.poll_s, timeout_s)
+        return IntentStatus.READY
+
+    async def _handle_promote(self, spec: IntentSpec) -> IntentStatus:
+        if spec.prefix is None:
+            raise IntentInputError("promote intent requires prefix")
+        timeout_s = 30.0 if spec.timeout_s is None else spec.timeout_s
+        deadline = time.monotonic() + timeout_s
+        try:
+            async with self._ops.prefix_lock(spec.prefix, timeout_s=timeout_s):
+                await self._throttle()
+                if not await self._ops.exists(spec.prefix):
+                    raise PromoteError("prefix not fully in pool — 没有可提回的副本")
+                remaining = max(0.0, deadline - time.monotonic())
+                result = await self._promote.run_after_exists(
+                    spec.prefix,
+                    target=spec.target,
+                    poll_s=spec.poll_s,
+                    timeout_s=remaining,
+                )
+                if result.ready and result.instance is not None:
+                    await self._on_ready(spec.prefix, result.instance)
+                    return IntentStatus.READY
+                if spec.target is not None:
+                    raise PromoteError(
+                        f"promote finished but not schedulable on target={spec.target}"
+                    )
+                return IntentStatus.DONE
+        except TimeoutError:
+            raise PromoteError(
+                f"promote timeout after {timeout_s}s (waiting prefix lock)"
+            ) from None
+
+    async def _handle_move(self, spec: IntentSpec) -> IntentStatus:
+        if spec.prefix is None or spec.target is None or spec.source is None:
+            raise IntentInputError("move intent requires prefix, source, and target")
+        if spec.source == spec.target:
+            raise IntentInputError(
+                f"move source and target must differ (instance={spec.source})"
+            )
+        timeout_s = 120.0 if spec.timeout_s is None else spec.timeout_s
+        deadline = time.monotonic() + timeout_s
+        try:
+            async with self._ops.prefix_lock(spec.prefix, timeout_s=timeout_s):
+                await self._throttle()
+                if not await self._ops.exists(spec.prefix):
+                    raise MoveError("prefix not fully in pool — 没有可搬迁的副本")
+                remaining = max(0.0, deadline - time.monotonic())
+                await self._wait_then_run_op(
+                    spec.prefix,
+                    spec.target,
+                    poll_s=spec.poll_s,
+                    timeout_s=remaining,
+                    op_label="move",
+                    error_cls=MoveError,
+                    run_after_exists=lambda left: self._move_flow.run_after_exists(
+                        spec.prefix,  # type: ignore[arg-type]
+                        spec.target,  # type: ignore[arg-type]
+                        spec.source,  # type: ignore[arg-type]
+                        poll_s=spec.poll_s,
+                        timeout_s=left,
+                    ),
+                )
+                await self._on_ready(spec.prefix, spec.target)
+                return IntentStatus.READY
+        except TimeoutError:
+            raise MoveError(
+                f"move not READY after {timeout_s}s (waiting prefix lock)"
+            ) from None
+
+    async def _handle_demote(self, spec: IntentSpec) -> IntentStatus:
+        if spec.prefix is None:
+            raise IntentInputError("demote intent requires prefix")
+        await self._demote_flow.run(spec.prefix, timeout_s=spec.timeout_s)
+        return IntentStatus.DONE
+
+    async def _handle_remove(self, spec: IntentSpec) -> IntentStatus:
+        if spec.prefix is None:
+            raise IntentInputError("remove intent requires prefix")
+        await self._release_flow.run(
+            spec.prefix,
+            level=ReleaseLevel.REMOVE,
+            force=spec.force,
+            timeout_s=spec.timeout_s,
+        )
+        return IntentStatus.DONE
+
+    async def _handle_release(self, spec: IntentSpec) -> IntentStatus:
+        if spec.prefix is None:
+            raise IntentInputError("release intent requires prefix")
+        await self._release_flow.run(
+            spec.prefix,
+            level=spec.release_level,
+            force=spec.force,
+            timeout_s=spec.timeout_s,
+        )
+        return IntentStatus.DONE
+
+    async def _handle_session_end(self, spec: IntentSpec) -> IntentStatus:
+        items = (
+            spec.prefixes
+            if spec.prefixes
+            else ((spec.prefix,) if spec.prefix is not None else ())
+        )
+        await self._session_end_flow.run(
+            items,
+            level=spec.release_level,
+            force=spec.force,
+            fallback_to_soft=spec.fallback_to_soft,
+            fail_fast=spec.fail_fast,
+            timeout_s=spec.timeout_s,
+        )
+        return IntentStatus.DONE
+
+    async def _handle_drain(self, spec: IntentSpec) -> IntentStatus:
+        if spec.source is None or spec.target is None:
+            raise IntentInputError("drain intent requires source and target")
+        timeout_s = 120.0 if spec.timeout_s is None else spec.timeout_s
+        await self._drain_flow.run(
+            spec.source,
+            spec.prefixes,
+            spec.target,
+            mode=spec.drain_mode,
+            grace_period_s=spec.grace_period_s,
+            fail_fast=spec.fail_fast,
+            poll_s=spec.poll_s,
+            timeout_s=timeout_s,
+        )
+        return IntentStatus.DONE
+
+    # ------------------------------------------------------------------
+    # 闸路径与既有内部钩子
+    # ------------------------------------------------------------------
+
     async def _gated_prefetch(
         self,
         prefix: Prefix,
@@ -532,6 +869,33 @@ class TaskEngine:
         """供 PromoteFlow 注入：闸外等段空间 → 过前缀闸 → PrefetchFlow。"""
         await self._wait_then_run(prefix, target, poll_s, timeout_s)
 
+    async def _gated_drain_move(
+        self,
+        prefix: Prefix,
+        target: InstanceId,
+        source: InstanceId,
+        *,
+        poll_s: float,
+        timeout_s: float,
+    ) -> None:
+        """供 DrainFlow(MOVE) 注入：单前缀持前缀锁 + 过传输闸 + READY 补发。"""
+        await self._handle_move(
+            IntentSpec.move(
+                prefix, target, source, poll_s=poll_s, timeout_s=timeout_s
+            )
+        )
+
+    async def _gated_drain_prefetch(
+        self,
+        prefix: Prefix,
+        target: InstanceId,
+        *,
+        poll_s: float,
+        timeout_s: float,
+    ) -> None:
+        """供 DrainFlow(COPY) 注入：单前缀持前缀锁 + 过传输闸 + READY 补发。"""
+        await self._run_intent(prefix, target, poll_s, timeout_s)
+
     async def _run_intent(
         self,
         prefix: Prefix,
@@ -539,29 +903,34 @@ class TaskEngine:
         poll_s: float,
         timeout_s: float,
     ) -> None:
-        """PromoteFlow(target=…)。闸在 copy 路径经注入 prefetch。
-
-        timeout_s 覆盖提回、等段空间、过闸、copy、核验。已在 target 则
-        不过闸。``exists`` 只查一次，再走 ``run_after_exists``。
-        """
-        await self._throttle()
-        if not await self._ops.exists(prefix):
+        """PromoteFlow(target=…)。全过程持 ``prefix_lock(prefix)``；闸仅包 copy。"""
+        deadline = time.monotonic() + timeout_s
+        try:
+            async with self._ops.prefix_lock(prefix, timeout_s=timeout_s):
+                await self._throttle()
+                if not await self._ops.exists(prefix):
+                    raise PrefetchError(
+                        "prefix not fully in pool — warm 未覆盖该前缀、key 口径与引擎漂移，"
+                        "或异构前提未满足（源引擎未开 tp_mismatch / PEER_TP_SIZE 两端错位，"
+                        "则 effective 空间 key 全 miss）"
+                    )
+                remaining = max(0.0, deadline - time.monotonic())
+                result = await self._promote.run_after_exists(
+                    prefix,
+                    target=target,
+                    poll_s=poll_s,
+                    timeout_s=remaining,
+                )
+                if not result.ready:
+                    raise PromoteError(
+                        f"promote finished but not schedulable on target={target}"
+                    )
+                await self._on_ready(prefix, target)
+        except TimeoutError:
             raise PrefetchError(
-                "prefix not fully in pool — warm 未覆盖该前缀、key 口径与引擎漂移，"
-                "或异构前提未满足（源引擎未开 tp_mismatch / PEER_TP_SIZE 两端错位，"
-                "则 effective 空间 key 全 miss）"
-            )
-        result = await self._promote.run_after_exists(
-            prefix,
-            target=target,
-            poll_s=poll_s,
-            timeout_s=timeout_s,
-        )
-        if not result.ready:
-            raise PromoteError(
-                f"promote finished but not schedulable on target={target}"
-            )
-        await self._on_ready(prefix, target)
+                f"prefetch stopped before submit after {timeout_s}s "
+                "(waiting prefix lock)"
+            ) from None
 
     async def _wait_then_run(
         self,
@@ -570,17 +939,40 @@ class TaskEngine:
         poll_s: float,
         timeout_s: float,
     ) -> None:
-        """闸外等到放得下，再进闸提交并轮询。
+        """copy 闸路径：闸外等到放得下，再进闸提交并轮询。"""
+        await self._wait_then_run_op(
+            prefix,
+            target,
+            poll_s=poll_s,
+            timeout_s=timeout_s,
+            op_label="prefetch",
+            error_cls=PrefetchError,
+            run_after_exists=lambda left: self._flow.run_after_exists(
+                prefix,
+                target,
+                poll_s=poll_s,
+                timeout_s=left,
+            ),
+        )
 
-        预算从进入本函数起算。查剩余、排队等前缀闸都吃这段时间：到点还
-        没有任务号就停，不进 `create_copy_task`。
-        """
+    async def _wait_then_run_op(
+        self,
+        prefix: Prefix,
+        target: InstanceId,
+        *,
+        poll_s: float,
+        timeout_s: float,
+        op_label: str,
+        error_cls: type[RuntimeError],
+        run_after_exists: Callable[[float], Awaitable[object]],
+    ) -> None:
+        """通用闸路径（copy / move 共用）：闸外等段剩余 → 过前缀闸 → 提交与轮询。"""
         deadline = time.monotonic() + timeout_s
         token = self._ops.open_segment_budget()
 
-        def _stopped() -> PrefetchError:
-            return PrefetchError(
-                f"prefetch stopped before submit after {timeout_s}s"
+        def _stopped() -> RuntimeError:
+            return error_cls(
+                f"{op_label} stopped before submit after {timeout_s}s"
             )
 
         try:
@@ -593,49 +985,36 @@ class TaskEngine:
                         prefix, target, timeout_s=left
                     )
                 except QueryError:
-                    # 闸外这一次查询吃剩余预算。到点之后的 QueryError
-                    # 就是预算用完，按「还没提交就停」处理，不改准入比较。
                     if deadline - time.monotonic() <= 0:
                         raise _stopped() from None
                     raise
                 except AdmissionWait:
-                    # 闸外等。0.5 秒，但不超过剩余预算。
-                    # 剩余按查完之后重算：慢查询不能把预算又加回去。
                     left = deadline - time.monotonic()
                     if left <= 0:
                         raise _stopped()
                     await asyncio.sleep(min(0.5, left))
                     continue
                 except AdmissionStop as e:
-                    raise PrefetchError(
-                        f"segment missing, prefetch stopped: {e}"
+                    raise error_cls(
+                        f"segment missing, {op_label} stopped: {e}"
                     ) from e
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise _stopped()
-                # 等名额也不能越过截止时间。取消正在等的 acquire 时，
-                # Semaphore 自己把名额交回去，这里不再 release。
                 try:
                     await asyncio.wait_for(self._gate.acquire(), timeout=left)
                 except asyncio.TimeoutError:
-                    # 3.9 里 asyncio.TimeoutError 尚非 builtin TimeoutError 别名
                     raise _stopped() from None
                 try:
                     left = deadline - time.monotonic()
                     if left <= 0:
                         raise _stopped()
-                    await self._flow.run_after_exists(
-                        prefix,
-                        target,
-                        poll_s=poll_s,
-                        timeout_s=left,
-                    )
+                    await run_after_exists(left)
                 except AdmissionWait:
-                    # 进闸后复查不够：下面的 finally 还名额，回到闸外。
                     continue
                 except AdmissionStop as e:
-                    raise PrefetchError(
-                        f"segment missing, prefetch stopped: {e}"
+                    raise error_cls(
+                        f"segment missing, {op_label} stopped: {e}"
                     ) from e
                 else:
                     return
@@ -645,18 +1024,23 @@ class TaskEngine:
             self._ops.close_segment_budget(token)
 
     async def _track(self, handle: TaskHandle, poll_s: float, timeout_s: float) -> None:
-        """轮询恢复的句柄到终态。不占传输闸（已知窗口，见设计文档）。"""
-        # 轮询前取 prefix / target：终态即删核验登记，READY 后再取就是 None
+        """轮询恢复的句柄到终态。不占传输闸（已知窗口），但持前缀锁防并发打穿。"""
         prefix = self._ops.prefix_of(handle)
         target_of = getattr(self._ops, "target_of", None)
         target = target_of(handle) if target_of is not None else None
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
         try:
-            await self._track_loop(handle, prefix, target, loop, deadline, poll_s)
+            if prefix is not None:
+                async with self._ops.prefix_lock(prefix):
+                    await self._track_loop(
+                        handle, prefix, target, loop, deadline, poll_s
+                    )
+            else:
+                await self._track_loop(
+                    handle, prefix, target, loop, deadline, poll_s
+                )
         except asyncio.CancelledError:
-            # 进程退出取消：断开跟踪并记账（否则账本留 running，重启又
-            # 被 rebuild 捞回来跟）。后端任务不取消（无此能力）。
             try:
                 await self._ops.abandon(handle)
             except KeyError:
@@ -664,42 +1048,28 @@ class TaskEngine:
             raise
 
     async def _track_loop(self, handle, prefix, target, loop, deadline, poll_s):
-        """轮询恢复的句柄到终态。
-
-        三种异常各有明确结局（前一种是「继续」，后两种是「停止」）：
-        - `QueryError` → 本轮无结论（可重试），**继续轮询**到 deadline
-        - `VerifyError` → **终态**（核验失败已由 backend 记账），停止跟踪
-        - `KeyError` → **终态**（句柄已被 abandon，账本已记 abandoned），停止跟踪
-        """
         while True:
             try:
                 status = await self._ops.query_task(handle)
             except QueryError:
-                status = None  # 本轮无结论：继续轮询（不是终态）
+                status = None
             except VerifyError:
-                return  # 终态（核验失败已记账），不再跟踪
+                return
             except KeyError:
-                return  # 句柄已被收口（shutdown abandon），预期内
+                return
             if status in (TaskStatus.READY, TaskStatus.FAILED):
-                # READY 接线（恢复侧）：重启前没来得及注册的保活、没发出的
-                # BlockStored 在这里补上。target 必须在轮询前取好。
                 if status is TaskStatus.READY:
                     await self._on_ready(prefix, target)
                 return
             if loop.time() >= deadline:
-                await self._ops.abandon(handle)  # 超时收口（与流程同语义）
+                await self._ops.abandon(handle)
                 return
             await asyncio.sleep(poll_s)
 
     async def _on_ready(
         self, prefix: Prefix | None, target: InstanceId | None
     ) -> None:
-        """第一次看到副本 READY：等保活落账，再补发一条 BlockStored。
-
-        正常路径与恢复路径共用。保活用 ``register_await``：写完（或
-        写失败已记账）之后才返回，这样 intent 的 READY 不会早于名单
-        落盘尝试。写入失败 / 补发失败都不把预热打成 FAILED。
-        """
+        """第一次看到副本 READY：等保活落账，再补发一条 BlockStored。"""
         if prefix is not None and self._keepalive is not None:
             await_reg = getattr(self._keepalive, "register_await", None)
             if await_reg is not None:

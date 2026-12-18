@@ -1327,13 +1327,15 @@ def test_intent_prefetch_only_when_memory_elsewhere() -> None:
 
 
 def test_consumer_count_defaults_above_gate() -> None:
-    """消费者数默认远大于闸名额：排队 intent 出队做 exists 不被在途传输堵。"""
+    """消费者数默认远大于闸名额：长等待与排队 intent 不易互相队头阻塞。"""
     eng = TaskEngine(FakeOps(), max_concurrent=2)
-    assert eng._consumer_count >= 8, (
+    assert eng._consumer_count >= 64, (
         f"消费者数 {eng._consumer_count} 不够——排队 intent 的 exists 会被堵"
     )
     eng2 = TaskEngine(FakeOps(), max_concurrent=4)
-    assert eng2._consumer_count >= 16
+    assert eng2._consumer_count >= 64
+    eng3 = TaskEngine(FakeOps(), max_concurrent=32)
+    assert eng3._consumer_count >= 128
 
 
 def test_admit_shutdown_does_not_overwrite_existing() -> None:

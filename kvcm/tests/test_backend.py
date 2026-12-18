@@ -3797,3 +3797,208 @@ def test_soft_pin_pr_wires_pin_soft_rejects_hard(
     prefix = Prefix(model_id="qwen", token_ids=(1,))
     with pytest.raises(UnsupportedCapabilityError, match="hard pin"):
         run(b.pin(prefix, PinKind.HARD))
+
+
+def test_move_cancel_returns_partial_handle_and_records_ledger(
+    fake_store_module, monkeypatch
+) -> None:
+    """move 提交中途被取消：已发出的任务号落账并作为部分句柄返回给调用方 abandon。"""
+    import os
+    import threading
+
+    first_done = threading.Event()
+    second_entered = threading.Event()
+    release_second = threading.Event()
+
+    class SlowSecondMoveClient(MoveClient):
+        def create_move_task(self, key: str, source: str, target: str):
+            idx = len(self.moves)
+            if idx == 0:
+                tid = super().create_move_task(key, source, target)
+                first_done.set()
+                return tid
+            second_entered.set()
+            release_second.wait(timeout=2.0)
+            return super().create_move_task(key, source, target)
+
+    with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as f:
+        path = f.name
+    led = Ledger(path)
+    try:
+        client = SlowSecondMoveClient()
+        kc = KeyComputer(model_name="qwen", tp_size=2)
+        monkeypatch.setattr(kc, "keys_for_tokens", lambda ids: kc.expand(["h0"]))
+        b = MooncakeBackend(
+            client=client,
+            key_computer=kc,
+            locate=lambda inst: ["seg-S0", "seg-S1"]
+            if inst == InstanceId("src")
+            else ["seg-T0", "seg-T1"],
+            capability=mooncake_main(),
+            ledger=led,
+            submit_concurrency=1,
+        )
+
+        async def _admit(plan):
+            return None
+
+        b._admit_new_bytes = _admit
+        prefix = Prefix(model_id="qwen", token_ids=(1, 2, 3))
+
+        async def scenario():
+            task = asyncio.create_task(
+                b.move(prefix, InstanceId("tgt"), InstanceId("src"))
+            )
+            await asyncio.to_thread(second_entered.wait, 2.0)
+            assert first_done.is_set()
+            task.cancel()
+            release_second.set()
+            partial = await task
+            assert partial.op is OpKind.MOVE
+            assert len(partial.task_ids) >= 1
+            assert len(led.list_running_tasks()) == len(partial.task_ids)
+            await b.abandon(partial)
+            assert led.list_running_tasks() == []
+            for tid in partial.task_ids:
+                assert led.get_task(encode_task_id(tid)).status == "abandoned"
+
+        run(scenario())
+    finally:
+        release_second.set()
+        led.close()
+        os.unlink(path)
+
+
+def test_move_submit_error_attaches_partial_handle(
+    fake_store_module, monkeypatch
+) -> None:
+    """move 第二条 key 抛错：SubmitError 携带已落账的部分句柄。"""
+    import os
+
+    class FailingSecondMoveClient(MoveClient):
+        def create_move_task(self, key: str, source: str, target: str):
+            if len(self.moves) == 1:
+                raise StoreClientError("rpc failed on rank 1")
+            return super().create_move_task(key, source, target)
+
+    with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as f:
+        path = f.name
+    led = Ledger(path)
+    try:
+        client = FailingSecondMoveClient()
+        kc = KeyComputer(model_name="qwen", tp_size=2)
+        monkeypatch.setattr(kc, "keys_for_tokens", lambda ids: kc.expand(["h0"]))
+        b = MooncakeBackend(
+            client=client,
+            key_computer=kc,
+            locate=lambda inst: ["seg-S0", "seg-S1"]
+            if inst == InstanceId("src")
+            else ["seg-T0", "seg-T1"],
+            capability=mooncake_main(),
+            ledger=led,
+            submit_concurrency=1,
+        )
+
+        async def _admit(plan):
+            return None
+
+        b._admit_new_bytes = _admit
+        prefix = Prefix(model_id="qwen", token_ids=(1, 2, 3))
+
+        with pytest.raises(SubmitError) as ei:
+            run(b.move(prefix, InstanceId("tgt"), InstanceId("src")))
+        partial = ei.value.handle
+        assert partial is not None
+        assert partial.op is OpKind.MOVE
+        assert len(partial.task_ids) == 1
+        run(b.abandon(partial))
+        assert led.list_running_tasks() == []
+    finally:
+        led.close()
+        os.unlink(path)
+
+
+def test_admit_query_segment_singleflight_coalesces_concurrent_callers(
+    fake_store_module, monkeypatch
+) -> None:
+    """多条等待同一目标段的准入并发查 /query_segment 时合并为 1 次；完成后不缓存旧值。"""
+    key = _rank_key("a", 0)
+    client = _LayoutClient({key: [("__source__", 100, ())]})
+    calls: list[str] = []
+
+    class _CountingSlowAdmin:
+        def query_segment(self, segment: str) -> tuple[int, int]:
+            calls.append(segment)
+            time.sleep(0.08)
+            return (0, 10**9)
+
+    b = _admit_backend(
+        client, monkeypatch, admin=_CountingSlowAdmin(), segs=["seg-A"], keys=[key]
+    )
+
+    async def scenario() -> None:
+        # 10 条不同前缀同时查同一目标段 seg-A：只应发 1 次 /query_segment
+        await asyncio.gather(
+            *(
+                b.check_segment_room(
+                    Prefix(model_id="qwen", token_ids=(i,)),
+                    InstanceId("inst-B"),
+                    timeout_s=2.0,
+                )
+                for i in range(10)
+            )
+        )
+        assert len(calls) == 1, f"并发同段查询未合并: calls={calls}"
+
+        # 完成后不再缓存旧值：下一次调用会发出第 2 次查询
+        await b.check_segment_room(
+            Prefix(model_id="qwen", token_ids=(99,)),
+            InstanceId("inst-B"),
+            timeout_s=2.0,
+        )
+        assert len(calls) == 2
+
+    run(scenario())
+
+
+def test_admit_query_segment_singleflight_caller_timeout_does_not_break_peer(
+    fake_store_module, monkeypatch
+) -> None:
+    """Singleflight 搭车方之一超时离开，不影响共享同一查询的其它协程拿到结果。"""
+    key = _rank_key("a", 0)
+    client = _LayoutClient({key: [("__source__", 100, ())]})
+    calls: list[str] = []
+
+    class _SlowAdmin:
+        def query_segment(self, segment: str) -> tuple[int, int]:
+            calls.append(segment)
+            time.sleep(0.12)
+            return (0, 10**9)
+
+    b = _admit_backend(
+        client, monkeypatch, admin=_SlowAdmin(), segs=["seg-A"], keys=[key]
+    )
+
+    async def scenario() -> None:
+        short_task = asyncio.create_task(
+            b.check_segment_room(
+                Prefix(model_id="qwen", token_ids=(1,)),
+                InstanceId("inst-B"),
+                timeout_s=0.03,
+            )
+        )
+        long_task = asyncio.create_task(
+            b.check_segment_room(
+                Prefix(model_id="qwen", token_ids=(2,)),
+                InstanceId("inst-B"),
+                timeout_s=2.0,
+            )
+        )
+        with pytest.raises(QueryError, match="RPC timeout"):
+            await short_task
+        # 另一协程仍正常拿到共享结果
+        await long_task
+        assert len(calls) == 1
+
+    run(scenario())
+
