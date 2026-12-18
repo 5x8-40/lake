@@ -32,7 +32,7 @@ vLLM 用上一个块的摘要和当前块的 token 计算新摘要。因此同�
 
 首轮 8 个实例经常要一起比较，**同一池、同一 `layout_id` 共用一张表，按摘要分片**。
 
-- **查询。** 比较 `C` 个候选，拆表每块要查 `C` 次，再汇总各处的切片。共用表只查一次。对每个 `Slice`，`present` 给出已有该片的实例；若池内有可用 DRAM，`候选位图 & known & ~present` 就是能补这片的实例。`GET /batch_query_keys` 也按物理键一次返回全池副本位置，可以直接更新这一行。
+- **查询。** 比较 `C` 个候选，拆表每块要查 `C` 次，再汇总各处的切片。共用表只查一次。对每个 `Slice`，`present` 给出已有该片的实例；若池内有可用 DRAM，`候选位图 & known & ~present` 就是能补这片的实例。`GET /batch_query_keys` 也按物理键一次返回全池副本位置，正好对应一条切片记录。
 - **内存。** 拆表合计约 `R × N` 份键、块头和哈希槽，共用表只存 `N` 份。每个实例在每个切片上只占 2 bit（`known`、`present` 各一位），64 个实例以内无需扩容位图。公共前缀和热块在多处留有副本时，省下的重复记录最明显。
 - **并发。** 例如按摘要分 64 片，每片独立加锁，摘要均匀时每片约 `N / 64` 条。比按 8 个实例分锁更细，记录分布也不受各实例持有量偏差影响。单个热键仍落在同一片。
 
@@ -81,7 +81,7 @@ struct Slice {
 ### 3.3 容量、并发和扩展
 
 - **实例与布局。** 位图按目录槽号编码，和本次候选顺序无关。从 8 扩到 64 个实例只改目录；再扩大可把两个位图换成等长的 64 位字数组。多模型、异构 TP 分别建表，各用自己的 `F` 和端点映射。若物理键无法辨别两个模型版本，还要先隔离池命名空间。
-- **并发与回收。** 按摘要分片，每片一把锁。读时复制一个块的全部切片，写时只更新对应切片，网络查询放在锁外。空间紧时先收过期项，再用 CLOCK 跳过近期读过的块并清访问位。访问不延长位置有效期。后续可替换回收策略；新介质若也要判断本机位置，再为它单独配位图。
+- **介质与回收。** 新介质只需报告池内是否存在时，在 `media` 中分配一位；要按实例判断位置时再单独配位图。`referenced` 只影响 CLOCK 回收顺序，更换淘汰策略不改变位置判断。
 - **内存。** 一份表的记录占 `N × (56 + 40F)` 字节。`F=8` 时一块 376 B，100 万块约 359 MiB，双份约 717 MiB。进程 RSS 还要加哈希桶、分配器、队列和网络缓冲；若用 Python 对象逐项存字段，需另测对象开销。
 
 ## 4. Conductor 能复用到哪一步
@@ -98,26 +98,50 @@ struct Slice {
 
 直接接升级版的查询结果也推不出每个目标的缺片。若把切片和目标段加入 `BlockPresence`，就要维护定制版 Conductor。因此只借用查表方法，位置表放在 KVCM。
 
-## 5. 查询和差集预热
+## 5. 索引内核
 
-两个 KVCM 接口都用 HTTP POST、JSON。`/query` 接收从头开始的 token，`/query_by_hash` 接收同一顺序的完整摘要，每项 64 个十六进制字符。两者共用匹配逻辑。
+`index/table.py` 持有表和目录，`index/matcher.py` 对读出的块做集合运算。内核只暴露以下六个原语，调用方拿不到可写引用。操作先固定布局对应的视图，按摘要找到分片，在锁内校验版本和下标再写入。视图切换单独处理。
+
+### 5.1 建槽、更新和删除
+
+#### `TouchUnknown(layout_id, digest, slice_idx, view_id) → ticket`
+没有记录时分配新的 `entry_id`，全部 `F` 片初始化为未知，修订号为 0；空间不足返回错误。已有记录只置访问标记，保留位置、修订号和有效期。返回指定片的 `ticket = (view_id, entry_id, expected_revision)`。热键线索只需这一步；新写事件先用 `InvalidateSlice` 撤销旧观测。
+
+#### `ApplySliceSnapshot(layout_id, digest, slice_idx, ticket, snapshot) → applied | stale`
+这是唯一能确认位置的写入口。适配层按物理键绑定切片号和 `ticket`。锁内比较当前视图、记录编号和该片修订号。任一不符或记录已回收，返回 `stale`，不建槽。全部匹配时由内核根据 `snapshot` 生成并一次替换该片的两张位图、池内状态、介质和到期时间，`revision += 1`。
+
+| 单个物理键的核验结果 | 写入内容 |
+|---|---|
+| 成功且副本列表完整，端点可核对 | `known` 覆盖目录中所有有效目标，`present` 只含目标段实际持有者。按全部可用源段计算 `pool_dram`，盘和 NoF 单列 |
+| 明确返回 `OBJECT_NOT_FOUND` | 负观测用较短的 TTL：有效目标均已知，`present=0`、`pool_dram=无`、`media=0` |
+| 漏键、部分错误、超时、`REPLICA_IS_NOT_READY` 或端点不明 | 两张位图和介质清零，`pool_dram=未知`。超时也按原 `ticket` 提交，迟到的成功回复因修订号变化失效 |
+
+`snapshot` 包含逐键结果、端点和介质列表、请求发出时的本地单调时钟值。TTL 从发出时起算，超时或已过期的回复按未知处理。一次批查逐键提交，HTTP 成功不代表每个键都有结果。
+
+#### `InvalidateSlice(layout_id, digest, slice_idx, view_id, target_slot?)`
+只处理已有记录。省略目标时，整片位置和介质改为未知，到期时间清零；指定目标时，只清 `known` 和 `present` 对应的位，保留其他目标、介质和原到期时间。两种操作都在原修订号上加一，即使原来已是未知，也要挡住在途回复。
+
+局部撤销后，若 `present` 还有置位，池内仍有来源。若刚清掉最后一个已知持有者，`pool_dram` 降为未知：表里没存额外源段清单，无法证明另有副本。若该槽原本就未置 `present`，撤销它不影响独立的池内判断。
+
+#### `SwitchView(layout_id, new_view_id, new_directory)`
+先在锁外准备不可变目录和空表，再以 `O(1)` 原子替换该布局的视图指针，只接受更高的版本。旧记录和旧请求同时失效。在途操作持有的旧表与新表隔离，最后一个引用释放后后台回收。
+
+#### `Evict(shard_id, budget) → 回收块数`
+`shard_id` 属于当前布局和视图，`budget` 限制检查的槽数。优先回收所有切片都过期或未知的块，其余按 CLOCK 扫描：遇到访问标记就清位跳过，否则回收。只释放索引内存，Store 副本不变。同键重建时 `entry_id` 单调递增，旧回包即使修订号相同也写不进来。
+
+### 5.2 `Query(layout_id, seq_hashes, candidates, now_ms)`
+固定当前视图，按本进程的单调时钟 `now_ms` 过滤记录。每块点查一次，未建槽、`view_id` 不符或 `now_ms ≥ expires_at_ms` 的片按未知算。对 `C` 个候选逐片展开结果的成本为 `O(n × F × C)`。
+
+设 `U` 为全部 `F` 片，`P`、`D` 分别为池内确认有、确认无可用 DRAM 的片，`M` 为有盘或 NoF 的片。对每个候选，`L` 为目标已有的片，`A` 为确认目标缺失的片。每块计算：
 
 ```text
-请求：{decision_id, layout_id, candidates: [{instance_id, generation}],
-       token_ids: int[] 或 seq_hashes: hex[]}
-响应：{decision_id, layout_id, master_epoch, directory_epoch, block_size, slice_count,
-       pool_prefix_tokens, candidates: [{instance_id, generation, status,
-       local_prefix_tokens, fillable_prefix_tokens, ranges: [{start, end,
-       remote, unknown, missing, media_only, disk, local_disk, nof}]}]}
+remote     = A ∩ P                         # 本机缺，别处有 DRAM
+media_only = A ∩ D ∩ M                     # 仅盘或 NoF
+missing    = (A ∩ D) − M                   # 确认无可用副本
+unknown    = U − (L ∪ remote ∪ media_only ∪ missing)
 ```
 
-按请求顺序返回候选。`ranges` 用从 0 开始的块区间 `[start,end)`，相邻同值合并；各掩码是十六进制字符串，最低位代表**切片 0**，区别于表内的实例位图。候选代次不符时 `status=generation_mismatch`，该候选全为未知；正常为 `ok`。
-
-一次顺序扫描，每块取一次记录。对 `C` 个候选逐片分类的成本是 `O(n × F × C)`：
-
-1. `P` 是池内有可用 DRAM 的切片集合；对每个候选，`L` 是本机已有的切片，`A` 是本机确认缺失的切片。可补差集 `remote = A ∩ P`。目标未知时，即便池里有副本也先不复制。
-2. 在 `A` 中，确认全池无 DRAM 的片按是否还有盘或 NoF 分为 `media_only` 和 `missing`。其余未归入本机或上述三类的片归 `unknown`。三个介质掩码独立返回。
-3. 从头分别检查 `P`、`L`、`L ∪ remote` 是否包含全部 `F` 片，累计池内、本机、可补齐的连续 token 数。任一条件首次不满足，对应长度就停止增长，后面的块仍输出差集。
+从头分别检查 `P = U`、`L = U`、`L ∪ remote = U`，每满足一块就给 `pool_prefix_tokens`、`local_prefix_tokens`、`fillable_prefix_tokens` 中对应的长度加 `B`。某项第一次不满足后停止累计该项，后续块仍输出 `ranges`。空请求返回零长度和空区间。
 
 例如每块 128 个 token、两片，只有甲、乙两个实例，位置均已查清：
 
@@ -129,28 +153,60 @@ struct Slice {
 
 池里能拼齐 384 个 token。甲连续命中 128，乙为 0。选甲只需补 `[1,2)` 的 `0x2`，用两段长度相减会把第 2 块也算进去。
 
-Router 选定实例后直接下发请求。只取该目标 `fillable_prefix_tokens` 范围内的 `remote`，连同从头开始的原始 token 和目标代次异步提交 `SubmitIndexHint`。差集为空或缺少原始 token 时只选路。`PromoteFlow` 新增 DRAM-only 分支：重算完整计划，复核来源和目标，只复制提示中仍缺的片；若有新缺片或来源已失效，放弃本次提示。整段目标核验通过才发 READY。
+### 5.3 一致性不变量
 
-## 6. 数据同步与高可用
+- **状态。** `present ⊆ known`，`present ≠ 0` 推出 `pool_dram=有`。逐候选五类切片两两互斥、并集为 `U`，始终有 `local ≤ fillable ≤ pool ≤ nB`。
+- **并发。** 同块的 `F` 片在同一分片锁下串行写。读时锁内复制一整块，锁外计算。跨块不保证同一时刻的快照。返回前复查视图和所用观测的最早到期时间，换版或过期就丢弃结果。访问不续期。
+- **乱序。** 同一片、同一 `ticket` 的比较并交换（CAS）至多成功一次。修订号隔开更新和撤销，记录编号隔开同键重建，视图版本隔开主节点或目录变更。这三个值只在本副本内比较。
 
-- **发现和定位。** Master 开启 ZMQ 事件并保留 `object_key`。新键解析出摘要和切片，先记未知，排队做首次定位。`removed` 使对应切片失效；KVCM 的 READY 补发触发目标复查，引擎读 miss 只撤销受影响目标的判断，并重新检查来源。
-- **纠偏。** 首次定位和热点抽查按物理键去重，限速调用只读 Admin `GET /batch_query_keys`，一次查齐各候选。它不续租、不触发 SSD 晋升。只有完整结果才能确认缺失；返回不全、查询失败或端点不明时保留未知。单副本驱逐可能没有事件，查询时按 TTL 剔除过期位置。
-- **并发更新。** 发出查询时记下 `view_id、entry_id、切片号、revision`，返回时在锁内逐项比较。失效和更新都递增修订号，旧答复直接丢弃。Master 切主、目录换代或主事件流断档时更换视图，重新核对主身份、Admin/PUB 地址和段映射，从热键开始恢复。
-- **切换。** 两个热副本独立订阅、各存全表，共享池的核验总预算由两者分摊。Router 在总计 3 ms 内查首选、必要时切一次备，只用与当前主和目录版本相符的一份结果。超时或两份都不可用时按健康和负载直通，跳过预热。选路新增同步 Master 查询为 0。TTL、表分片数和后台额度待压测确定。
+**与 Store 的一致性。** 单副本驱逐可能没有事件，核验后到实际读取前也可能再次驱逐。读 miss 先撤销相关位置，限速抽查刷新热片。对位置稳定且持续核验成功的键，索引与 Store 最终一致；其余键在 TTL 到期后退回未知。消费时由 Store 和引擎检查副本、租约和实际读取结果。
 
-## 7. 模块改动与验证重点
+## 6. 内核与调用方的边界
 
-以下路径相对 `kvcm/kvcm/`。
-
-| 模块 | 改动 |
+| 边界 | 职责 |
 |---|---|
-| `engines/vllm/keys.py`、`instances.py` | 补物理键反解、布局校验、段反查和实例代次 |
-| 新增 `index/table.py`、`index/matcher.py`、`api/index_http.py` | 分片表、位图匹配、两种查询入口 |
-| `backends/mooncake/admin_main.py`、`api/events.py`、新增 `index/reconcile.py` | 逐键解析介质和错误，接事件、READY 和实际读 miss，合并定位与抽查 |
-| `../proto/kvcm_intent.proto`、`task_engine.py`、`flows/promote.py` | 新增差集意图，按决策去重，和普通整段晋升分开 |
-| `ledger.py`、`backends/mooncake/backend.py` | 现有 `rebuild()` 按完整计划核对任务数，会跳过只补一片的任务。新记录保存计划版本、预期提交序号和实际任务号，按子集恢复跟踪，按完整前缀验收。提交不全先查状态；旧记录沿用原规则 |
+| 输入适配层 → 内核 | 解析原键、核对目录、调度后台查询。位置变化只通过写原语提交 |
+| 内核 → Router | 只读接口返回长度与差集。Router 负责打分、选路、切备和直通 |
+| Router → KVCM 控制面 | 选定实例后才提交预热意图。复制、任务恢复和 READY 属于执行层 |
+| 两个热副本 | 各自订阅、各存全表、分摊同一池的后台核验预算。选路新增同步 Master 查询为 0 |
 
-先拿部署镜像写出的真实键校验正反转换。用逐片集合实现核对两种查询，覆盖中间缺片、多源拼齐和未知目标。再模拟驱逐后旧回复到达、实例复用地址、差集提交中途重启和双副本断连，检查旧位置、重复复制和误报 READY。
+### 6.1 输入适配
+
+`engines/vllm/keys.py` 和 `instances.py` 负责物理键反解、段反查和实例代次校验。`index/reconcile.py` 按物理键合并首次定位与热点抽查，限速批查。每份索引同键只保留一次有效核验，发出前用 `TouchUnknown` 取当前修订号。在途有变更则完成后重查。旧订阅回调沿用旧视图编号。
+
+| 输入 | 对应原语 |
+|---|---|
+| Master ZMQ `stored` / `removed` | 开启事件并保留 `object_key`。`stored` 先整片 `InvalidateSlice` 再 `TouchUnknown`，排队定位；`removed` 只做整片 `InvalidateSlice` |
+| Router 异步热键样本、KVCM READY | `TouchUnknown`。`api/events.py` 补发的 READY 若只有短摘要，用完整 token 重算。它没有可与 Master 比较的版本号，只提高核验优先级，不置 `present` |
+| 引擎实际读 miss | 能定位到目标代次和切片时 `InvalidateSlice(..., target_slot)`，随后复查。请求级超时只提供抽查线索 |
+| Admin `GET /batch_query_keys` | `backends/mooncake/admin_main.py` 解析逐键结果，适配层调用 `ApplySliceSnapshot`。只读核验不续租、不触发 SSD 晋升 |
+| 目录换版、Master 切主或事件断档 | 暂停使用旧视图，核对主身份、Admin/PUB 地址和段映射，`SwitchView` 后从热键恢复 |
+| 分片空间不足 | 内核调用 `Evict`，按预算回收。首次定位排不上队的片仍是未知 |
+
+### 6.2 只读接口与路由
+
+`api/index_http.py` 提供两个 JSON POST 入口。`/query` 在表外把 token 转成摘要链；`/query_by_hash` 接收从首块开始的完整摘要，每项 64 个十六进制字符。两者只调用 `Query`。响应中的 `master_epoch` 和 `directory_epoch` 来自查询固定的目录，跨进程不比较本地 `view_id`。
+
+```text
+请求：{decision_id, layout_id, candidates: [{instance_id, generation}],
+       token_ids: int[] 或 seq_hashes: hex[]}
+响应：{decision_id, layout_id, master_epoch, directory_epoch, block_size, slice_count,
+       pool_prefix_tokens, candidates: [{instance_id, generation, status,
+       local_prefix_tokens, fillable_prefix_tokens, ranges: [{start, end,
+       remote, unknown, missing, media_only, disk, local_disk, nof}]}]}
+```
+
+候选按请求顺序返回，代次不符时 `status=generation_mismatch`，该候选全未知；正常为 `ok`。`ranges` 合并掩码相同的相邻块，区间 `[start,end)` 从 0 开始。十六进制掩码的最低位是切片 0。后三个介质掩码独立于位置分类。
+
+Router 在总计 3 ms 内查首选，必要时切一次备。只用符合当前决策、布局、主身份和目录版本的一份结果。超时或两份都不可用时，按健康和负载直通，跳过预热。
+
+## 7. 下游配套接口与改造
+
+1. **提交。** Router 直接下发推理，只为选中目标取 `fillable_prefix_tokens` 范围内的 `remote`。差集非空且有原始 token 时，异步调用 `kvcm_intent.proto` 新增的 `SubmitIndexHint`，携带决策号、布局和版本、目标代次、从头开始的可补前缀及缺片区间。`task_engine.py` 按决策去重。
+2. **复制。** `flows/promote.py` 的 `PromoteFlow` 新增 DRAM-only 分支。重新检查版本、来源和目标，只复制提示中仍缺的片；新缺片超出提示或来源已失效时放弃本次意图。整个目标前缀核验通过才发 READY。
+3. **恢复。** `backends/mooncake/backend.py` 的 `rebuild()` 目前按完整计划核对任务数，会跳过只补一片的任务。`ledger.py` 新记录保存计划版本、布局、目标代次、预期提交序号和实际任务号，按子集恢复跟踪，按完整前缀验收。提交不全先查状态；旧记录沿用原规则。
+
+**验证重点。** 用部署镜像写出的真实键校验正反转换，按逐片集合核对两种查询。让旧回复分别晚于读 miss、同键重建和视图切换，检查三次 CAS 均返回 `stale`。再测差集提交中途重启和双副本断连，排查重复复制与误报 READY。
 
 8 实例下用同一批请求比较无索引、只选路、选路加预热。记录查询 P99、旁路率、未知率、RSS、Master 前台 P99，以及计入预热后的跨机字节和 TTFT，判断复制是否值得。
 
