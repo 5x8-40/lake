@@ -105,6 +105,11 @@ class PrefixLockTable:
             return
 
         entry = existing
+        if timeout_s == 0:
+            # 非阻塞快路径：避开 asyncio.wait_for(..., timeout=0) 的定时器竞态，
+            # 同时保持 FIFO 公平性（已有等待者排队时不插队）。
+            if entry is not None and (entry.lock.locked() or entry.waiters > 0):
+                raise TimeoutError
         if entry is None:
             entry = _LockEntry()
             table[prefix] = entry
@@ -112,7 +117,7 @@ class PrefixLockTable:
         entry.waiters += 1
         acquired = False
         try:
-            if timeout_s is None:
+            if timeout_s is None or timeout_s == 0:
                 await entry.lock.acquire()
             else:
                 await asyncio.wait_for(entry.lock.acquire(), timeout=timeout_s)

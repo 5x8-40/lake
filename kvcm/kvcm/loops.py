@@ -225,34 +225,44 @@ class KeepaliveLoop:
         records = await self._ledger_call(self._ledger.list_keepalive_records)
         for rec in records:
             if now - rec.registered_at >= self._window:
-                # 窗口到：停租注销（占位策略，D3 定型时替换）
-                async with self._ops.prefix_lock(rec.prefix):
-                    await self._ledger_call(
-                        self._ledger.unregister_keepalive, rec.prefix
-                    )
-                continue
-            async with self._ops.prefix_lock(rec.prefix):
-                if not await self._ledger_call(
-                    self._ledger.has_keepalive, rec.prefix
-                ):
-                    # 快照之后 unregister_keepalive（如 demote/remove）已删行。
-                    # 在前缀锁内二次确认，避免把刚停的租约又授满。
-                    continue
+                # 窗口到：停租注销（占位策略，D3 定型时替换）。
+                # 非阻塞试拿锁：若该前缀正被长任务（如 demote / 慢 copy）占用，
+                # 跳过本轮、下轮再删，避免卡住后续热前缀的续租。
                 try:
-                    present = await self._ops.renew_once(rec.prefix)
-                except QueryError as e:
-                    # 查询失败跳过本轮（lease TTL 内有多个周期容错），但要留痕
-                    print(
-                        f"[kvcm] keepalive renew failed: {type(e).__name__}: {e}",
-                        file=sys.stderr,
-                    )
-                    sys.stderr.flush()
+                    async with self._ops.prefix_lock(rec.prefix, timeout_s=0):
+                        await self._ledger_call(
+                            self._ledger.unregister_keepalive, rec.prefix
+                        )
+                except TimeoutError:
                     continue
-                if not present:
-                    # 副本已不在池：续租没有对象，注销
-                    await self._ledger_call(
-                        self._ledger.unregister_keepalive, rec.prefix
-                    )
+                continue
+            try:
+                async with self._ops.prefix_lock(rec.prefix, timeout_s=0):
+                    if not await self._ledger_call(
+                        self._ledger.has_keepalive, rec.prefix
+                    ):
+                        # 快照之后 unregister_keepalive（如 demote/remove）已删行。
+                        # 在前缀锁内二次确认，避免把刚停的租约又授满。
+                        continue
+                    try:
+                        present = await self._ops.renew_once(rec.prefix)
+                    except QueryError as e:
+                        # 查询失败跳过本轮（lease TTL 内有多个周期容错），但要留痕
+                        print(
+                            f"[kvcm] keepalive renew failed: {type(e).__name__}: {e}",
+                            file=sys.stderr,
+                        )
+                        sys.stderr.flush()
+                        continue
+                    if not present:
+                        # 副本已不在池：续租没有对象，注销
+                        await self._ledger_call(
+                            self._ledger.unregister_keepalive, rec.prefix
+                        )
+            except TimeoutError:
+                # 同前缀正有操作持锁（demote/remove 本就不该续租；copy/move
+                # 完成后会重注册），跳过本轮不阻塞后续无关前缀续租。
+                continue
         elapsed = time.monotonic() - started
         if elapsed > self._interval:
             logger.warning(

@@ -223,6 +223,13 @@ class MooncakeBackend(KvOps):
         # 「在途」不当失败）后，不再查任务、转为只核验副本——副本到位
         # 即 READY（字节是谁搬的不重要，到位是目的）。
         self._watch: dict[TaskHandle, tuple[object, ...]] = {}
+        # 同段名 /query_segment 在飞合并（Singleflight）：
+        # 防止多条等待同一满段的 copy 在管理口抖动时打满 RPC 线程池；
+        # 键为 (event_loop, segment)，请求一完成即删，不缓存旧值。
+        self._seg_inflight: dict[
+            tuple[asyncio.AbstractEventLoop, str],
+            asyncio.Task[tuple[int, int]],
+        ] = {}
 
     def capability(self) -> BackendCapability:
         return self._cap
@@ -449,6 +456,53 @@ class MooncakeBackend(KvOps):
             raise QueryError(f"RPC timeout after 0s: {_name_of(fn)}")
         return await self._rpc(fn, *args, timeout_s=left)
 
+    async def _query_segment_singleflight(
+        self, probe: str, *, deadline: float | None = None
+    ) -> tuple[int, int]:
+        """对同一目标段名的 /query_segment 做在飞合并（Singleflight）。
+
+        同一时刻每个目标段只占 1 个 RPC 线程、发 1 次管理口查询；其余等待同一
+        段名的协程直接共享这次结果（shield 保护，单方超时/取消不影响搭车人）。
+        请求完成后立即移除，不缓存旧快照，保证进闸复查仍拿到最新空间。
+        """
+        assert self._admin is not None
+        left: float | None = None
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise QueryError(
+                    f"RPC timeout after 0s: {_name_of(self._admin.query_segment)}"
+                )
+        loop = asyncio.get_running_loop()
+        key = (loop, probe)
+        task = self._seg_inflight.get(key)
+        if task is None or task.done():
+            # 共享任务不绑单个调用方的短 deadline，由 backend 默认 _rpc_timeout_s
+            # 兜底，防止快超时调用方提前中断共享查询、波及其他搭车协程。
+            task = asyncio.create_task(
+                self._rpc(self._admin.query_segment, probe),
+                name=f"kvcm-query-seg-{probe}",
+            )
+            self._seg_inflight[key] = task
+
+            def _cleanup(t: asyncio.Task[tuple[int, int]]) -> None:
+                if self._seg_inflight.get(key) is t:
+                    del self._seg_inflight[key]
+                # 所有等待者都提前超时/取消离开时消费异常，避免未检索告警。
+                if not t.cancelled():
+                    t.exception()
+
+            task.add_done_callback(_cleanup)
+
+        if left is None:
+            return await asyncio.shield(task)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=left)
+        except (asyncio.TimeoutError, TimeoutError) as e:
+            raise QueryError(
+                f"RPC timeout after {left}s: {_name_of(self._admin.query_segment)}"
+            ) from e
+
     async def _check_segment(
         self, probe: str, nbytes: int, *, deadline: float | None = None
     ) -> None:
@@ -459,8 +513,8 @@ class MooncakeBackend(KvOps):
         if self._admin is None:
             raise QueryError("没有 admin 客户端，无法知道目标段剩余，拒绝提交")
         try:
-            used, capacity = await self._bounded_rpc(
-                self._admin.query_segment, probe, deadline=deadline
+            used, capacity = await self._query_segment_singleflight(
+                probe, deadline=deadline
             )
         except SegmentNotFound as e:
             raise AdmissionStop(f"段不存在: {probe}") from e

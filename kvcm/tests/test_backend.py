@@ -3916,3 +3916,89 @@ def test_move_submit_error_attaches_partial_handle(
     finally:
         led.close()
         os.unlink(path)
+
+
+def test_admit_query_segment_singleflight_coalesces_concurrent_callers(
+    fake_store_module, monkeypatch
+) -> None:
+    """多条等待同一目标段的准入并发查 /query_segment 时合并为 1 次；完成后不缓存旧值。"""
+    key = _rank_key("a", 0)
+    client = _LayoutClient({key: [("__source__", 100, ())]})
+    calls: list[str] = []
+
+    class _CountingSlowAdmin:
+        def query_segment(self, segment: str) -> tuple[int, int]:
+            calls.append(segment)
+            time.sleep(0.08)
+            return (0, 10**9)
+
+    b = _admit_backend(
+        client, monkeypatch, admin=_CountingSlowAdmin(), segs=["seg-A"], keys=[key]
+    )
+
+    async def scenario() -> None:
+        # 10 条不同前缀同时查同一目标段 seg-A：只应发 1 次 /query_segment
+        await asyncio.gather(
+            *(
+                b.check_segment_room(
+                    Prefix(model_id="qwen", token_ids=(i,)),
+                    InstanceId("inst-B"),
+                    timeout_s=2.0,
+                )
+                for i in range(10)
+            )
+        )
+        assert len(calls) == 1, f"并发同段查询未合并: calls={calls}"
+
+        # 完成后不再缓存旧值：下一次调用会发出第 2 次查询
+        await b.check_segment_room(
+            Prefix(model_id="qwen", token_ids=(99,)),
+            InstanceId("inst-B"),
+            timeout_s=2.0,
+        )
+        assert len(calls) == 2
+
+    run(scenario())
+
+
+def test_admit_query_segment_singleflight_caller_timeout_does_not_break_peer(
+    fake_store_module, monkeypatch
+) -> None:
+    """Singleflight 搭车方之一超时离开，不影响共享同一查询的其它协程拿到结果。"""
+    key = _rank_key("a", 0)
+    client = _LayoutClient({key: [("__source__", 100, ())]})
+    calls: list[str] = []
+
+    class _SlowAdmin:
+        def query_segment(self, segment: str) -> tuple[int, int]:
+            calls.append(segment)
+            time.sleep(0.12)
+            return (0, 10**9)
+
+    b = _admit_backend(
+        client, monkeypatch, admin=_SlowAdmin(), segs=["seg-A"], keys=[key]
+    )
+
+    async def scenario() -> None:
+        short_task = asyncio.create_task(
+            b.check_segment_room(
+                Prefix(model_id="qwen", token_ids=(1,)),
+                InstanceId("inst-B"),
+                timeout_s=0.03,
+            )
+        )
+        long_task = asyncio.create_task(
+            b.check_segment_room(
+                Prefix(model_id="qwen", token_ids=(2,)),
+                InstanceId("inst-B"),
+                timeout_s=2.0,
+            )
+        )
+        with pytest.raises(QueryError, match="RPC timeout"):
+            await short_task
+        # 另一协程仍正常拿到共享结果
+        await long_task
+        assert len(calls) == 1
+
+    run(scenario())
+

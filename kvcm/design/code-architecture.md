@@ -574,7 +574,7 @@ sequenceDiagram
   - 终态：`IntentStatus` 区分两种完成态
     - `READY`：目标实例可以接请求（prefetch / move / 反查到持有方的 promote）
     - `DONE`：操作做完但没有可调度目标（demote / remove / release / session_end / drain / 反查不到持有方的 promote）；gRPC `GetTask` 查到 `DONE` 暂按 `READY` 返回，proto 扩态归 E12
-- **队列与拿取**：intent 进 `asyncio.Queue`；K 个协程循环 `get`（K 可以很大，协程便宜——在队列里等、在传输闸上等，都是协程挂起，不占线程）
+- **队列与拿取**：intent 进 `asyncio.Queue`；K 个协程循环 `get`（默认 `max(64, max_concurrent * 4)`，协程便宜——在队列里等、在传输闸上等，都是协程挂起，不占线程）
 - **传输闸 = `asyncio.Semaphore`（默认 4，参数化）**
   - 名额的边界：一个名额 = 一条已经放得下、还没到终态的传输前缀（copy 或 move）。
     - 注意分工：传输闸管的是「全进程最多同时传几条前缀」；「同一条前缀上的操作不能并行打架」归 `ops.prefix_lock`（见 L3 节）。
@@ -597,7 +597,7 @@ sequenceDiagram
     - 这里说的「这一批」= 本次准入的这条前缀展开出的全部 key，不是全池、也不是别的请求。
     - 反过来，别的请求的那一批不算在内：它自己加总、自己比。
   - 缺大小时：用本批已经读到的一个大小乘以缺的个数，日志标明是估算；一个大小都没有就停止，不填假数字。
-  - 结论怎么用：这一段的新占用大于这份剩余，整批一个 key 都不发，闸外 0.5 秒后再查。每轮只重查这一次 `/query_segment`，不重查大小。
+  - 结论怎么用：这一段的新占用大于这份剩余，整批一个 key 都不发，闸外 0.5 秒后再查。每轮只重查这一次 `/query_segment`，不重查大小。同一目标段名并发查 `/query_segment` 做在飞合并（Singleflight）：同一时刻每段只占 1 个 RPC 线程、发 1 次管理口查询，完成后即删除、不缓存旧值（单方超时/取消不影响其它共享该查询的协程）。
   - 放得下才去等前缀闸。等闸也吃同一段预算，到点还没提交就停。
   - 进闸后、`create_copy_task` 之前再查一次，不够就出闸继续等。
   - 预算：从开始等待算起。闸外这一次查询也吃剩余预算，到点就返回。
@@ -629,7 +629,7 @@ sequenceDiagram
 - **形态**：协程定时器（事件循环内 `asyncio.sleep` 周期触发），不是独立线程
 - **已知限制（量未测）**：默认约每 5s `sweep_once`，对表里每个前缀做一次全 key `batch_is_exist`。请求量与 sweep 延迟没有基线；保活前缀多或单前缀很长时，sweep 可能拖过周期。限流 / 分批 / 按前缀错峰要等真机量过再改，core 不先加策略
 - **同前缀串行化**：
-  - `sweep_once` 先拿 L3 锁表 `ops.prefix_lock(rec.prefix)`，在锁里二次确认 `has_keepalive` 还在，才调 `renew_once`
+  - `sweep_once` 以非阻塞方式试拿 L3 锁表 `ops.prefix_lock(rec.prefix, timeout_s=0)`：拿不到直接跳过本轮（避免单条长任务如 `demote` / 慢 `copy` 持锁期间阻塞其余无关热前缀续租）；拿到后在锁里二次确认 `has_keepalive` 还在，才调 `renew_once`
   - 锁表由 L3（`KvOps.prefix_lock`）持有，L2 流程、L4 按前缀操作和 `KeepaliveLoop` 共用同一把锁，避免 `demote` / `remove(force=False)` 等待租约到期时被续租打穿
   - 边界：只管本进程内的调用，外部引擎直接读写引起的续租拦不住
 

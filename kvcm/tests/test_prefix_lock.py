@@ -416,3 +416,37 @@ def test_demote_on_p1_does_not_block_exists_on_p2(monkeypatch) -> None:
     finally:
         led.close()
         os.unlink(path)
+
+
+def test_prefix_lock_try_acquire_zero_timeout() -> None:
+    """timeout_s=0 非阻塞快路径：空闲立得、被占立抛 TimeoutError、可重入。"""
+
+    async def scenario() -> None:
+        table = PrefixLockTable()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        # 空闲时 timeout_s=0 立即拿到，且同上下文可重入
+        async with table.acquire(_P1, timeout_s=0):
+            assert table.is_locked(_P1)
+            async with table.acquire(_P1, timeout_s=0):
+                assert table.is_locked(_P1)
+        assert table.active_count() == 0
+
+        # 另一协程持锁时，timeout_s=0 立即抛 TimeoutError、不阻塞且不漏条目
+        async def holder() -> None:
+            async with table.acquire(_P1):
+                entered.set()
+                await release.wait()
+
+        t = asyncio.create_task(holder())
+        await entered.wait()
+        with pytest.raises(TimeoutError):
+            async with table.acquire(_P1, timeout_s=0):
+                pass
+        release.set()
+        await t
+        assert table.active_count() == 0
+
+    run(scenario())
+

@@ -422,7 +422,7 @@ class TaskEngine:
         self._programming_errors = 0
         self._consumers: list[asyncio.Task] = []
         self._recover_tasks: list[asyncio.Task] = []
-        self._consumer_count = consumer_count or max(16, max_concurrent * 4)
+        self._consumer_count = consumer_count or max(64, max_concurrent * 4)
         self._loop: asyncio.AbstractEventLoop | None = None
 
         self._handlers: dict[IntentKind, FlowHandler] = {

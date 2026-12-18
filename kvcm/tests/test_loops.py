@@ -554,3 +554,102 @@ def test_register_await_failure_counted_not_raised(capsys) -> None:
     err = capsys.readouterr().err
     assert "keepalive register failed" in err
     assert "db gone" in err
+
+
+def test_sweep_once_skips_locked_prefix_without_blocking_others() -> None:
+    """某条前缀被长任务持锁时，sweep_once 跳过本轮、不拖慢其余热前缀续租。"""
+    p1 = Prefix(model_id="qwen", token_ids=(1, 2, 3))
+    p2 = Prefix(model_id="qwen", token_ids=(4, 5, 6))
+
+    async def scenario():
+        led, path = _ledger()
+        try:
+            ops = FakeOps(present=True)
+            led.register_keepalive(p1)
+            led.register_keepalive(p2)
+            loop = KeepaliveLoop(ops, led, interval_s=999, window_s=600)
+
+            held = asyncio.Event()
+            release = asyncio.Event()
+
+            async def slow_holder():
+                async with ops.prefix_lock(p1):
+                    held.set()
+                    await release.wait()
+
+            holder = asyncio.create_task(slow_holder())
+            await held.wait()
+            try:
+                t0 = time.monotonic()
+                await loop.sweep_once()
+                elapsed = time.monotonic() - t0
+                # 不应等 slow_holder 释放；p1 跳过、p2 正常续租
+                assert elapsed < 0.2, f"sweep_once 被持锁前缀阻塞: {elapsed:.3f}s"
+                assert ops.calls == [p2]
+            finally:
+                release.set()
+                await holder
+
+            # 解锁后下一轮 p1 和 p2 均正常续租
+            ops.calls.clear()
+            await loop.sweep_once()
+            assert set(ops.calls) == {p1, p2}
+            loop.close()
+        finally:
+            led.close()
+            import os
+
+            if os.path.exists(path):
+                os.unlink(path)
+
+    run(scenario())
+
+
+def test_sweep_once_skips_expired_locked_prefix_without_blocking_others() -> None:
+    """窗口已到期的前缀被持锁时同样跳过本轮、不挡后续前缀续租，下轮再注销。"""
+    p1 = Prefix(model_id="qwen", token_ids=(10, 11))
+    p2 = Prefix(model_id="qwen", token_ids=(20, 21))
+
+    async def scenario():
+        led, path = _ledger()
+        try:
+            ops = FakeOps(present=True)
+            led.register_keepalive(p1)
+            led._backdate_keepalive(seconds=9999)
+            led.register_keepalive(p2)
+            loop = KeepaliveLoop(ops, led, interval_s=999, window_s=600)
+
+            held = asyncio.Event()
+            release = asyncio.Event()
+
+            async def slow_holder():
+                async with ops.prefix_lock(p1):
+                    held.set()
+                    await release.wait()
+
+            holder = asyncio.create_task(slow_holder())
+            await held.wait()
+            try:
+                await loop.sweep_once()
+                assert ops.calls == [p2]
+                # p1 本轮跳过，尚未注销
+                assert led.has_keepalive(p1) is True
+            finally:
+                release.set()
+                await holder
+
+            # 解锁后下一轮注销 p1，p2 继续续租
+            ops.calls.clear()
+            await loop.sweep_once()
+            assert led.has_keepalive(p1) is False
+            assert ops.calls == [p2]
+            loop.close()
+        finally:
+            led.close()
+            import os
+
+            if os.path.exists(path):
+                os.unlink(path)
+
+    run(scenario())
+
