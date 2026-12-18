@@ -4,7 +4,7 @@
 
     IntentSpec 入队（asyncio.Queue）
         → 协程消费者出队
-        → FlowRegistry 按 IntentKind 分发到对应 Flow：
+        → 按 IntentKind 分发到对应 Flow：
             - PREFETCH    → PromoteFlow(target=...)（需 copy 时走闸路径）→ READY
             - PROMOTE     → PromoteFlow(target=可选) → READY / DONE
             - MOVE        → MoveFlow（走闸路径）→ READY
@@ -17,11 +17,8 @@
 同前缀串行化（D2.1）：
 - ``_gate``（``max_concurrent``）限制全进程同时在途传输的前缀数（copy/move），
   不是前缀互斥锁。
-- 同前缀并发操作的互斥由 ``ops.prefix_lock(prefix)``（基于 ``ContextVar`` 的
-  可重入异步锁）提供：L2 Flow 与 L4 Backend 共享同一锁表，``KeepaliveLoop``
-  的 ``sweep_once`` 同样受其保护，防止 ``exists`` / ``renew_once`` /
-  ``promote`` / ``check_promote`` / ``pin(SOFT)`` 在 ``demote`` / ``remove``
-  等待 lease TTL 期间续租打穿窗口。
+- 同前缀并发操作的互斥由 L3 ``ops.prefix_lock(prefix)`` 提供：L2 Flow、
+  L4 Backend 与 ``KeepaliveLoop.sweep_once`` 共用同一张前缀锁表。
 
 **线程边界**：``submit_intent`` / ``submit`` / ``intent_status`` /
 ``intent_detail`` 是**同步方法**，供 gRPC servicer（在其线程池线程里）调用——
@@ -112,7 +109,6 @@ class IntentSpec:
     grace_period_s: float = 0.0
     fallback_to_soft: bool = False
     fail_fast: bool = False
-    wait_lease_s: float | None = None
     poll_s: float = 0.5
     timeout_s: float | None = 120.0
 
@@ -174,16 +170,12 @@ class IntentSpec:
         cls,
         prefix: Prefix,
         *,
-        poll_s: float = 0.5,
         timeout_s: float | None = None,
-        wait_lease_s: float | None = None,
     ) -> IntentSpec:
         return cls(
             kind=IntentKind.DEMOTE,
             prefix=prefix,
-            poll_s=poll_s,
             timeout_s=timeout_s,
-            wait_lease_s=wait_lease_s,
         )
 
     @classmethod
@@ -192,18 +184,14 @@ class IntentSpec:
         prefix: Prefix,
         *,
         force: bool = False,
-        poll_s: float = 0.5,
         timeout_s: float | None = None,
-        wait_lease_s: float | None = None,
     ) -> IntentSpec:
         return cls(
             kind=IntentKind.REMOVE,
             prefix=prefix,
             force=force,
             release_level=ReleaseLevel.REMOVE,
-            poll_s=poll_s,
             timeout_s=timeout_s,
-            wait_lease_s=wait_lease_s,
         )
 
     @classmethod
@@ -213,18 +201,14 @@ class IntentSpec:
         *,
         level: ReleaseLevel = ReleaseLevel.REMOVE,
         force: bool = False,
-        poll_s: float = 0.5,
         timeout_s: float | None = None,
-        wait_lease_s: float | None = None,
     ) -> IntentSpec:
         return cls(
             kind=IntentKind.RELEASE,
             prefix=prefix,
             release_level=level,
             force=force,
-            poll_s=poll_s,
             timeout_s=timeout_s,
-            wait_lease_s=wait_lease_s,
         )
 
     @classmethod
@@ -236,9 +220,7 @@ class IntentSpec:
         force: bool = False,
         fallback_to_soft: bool = False,
         fail_fast: bool = False,
-        poll_s: float = 0.5,
         timeout_s: float | None = None,
-        wait_lease_s: float | None = None,
     ) -> IntentSpec:
         items = (prefixes,) if isinstance(prefixes, Prefix) else tuple(prefixes)
         return cls(
@@ -248,9 +230,7 @@ class IntentSpec:
             force=force,
             fallback_to_soft=fallback_to_soft,
             fail_fast=fail_fast,
-            poll_s=poll_s,
             timeout_s=timeout_s,
-            wait_lease_s=wait_lease_s,
         )
 
     @classmethod
@@ -280,25 +260,6 @@ class IntentSpec:
 
 
 FlowHandler = Callable[[IntentSpec], Awaitable[IntentStatus]]
-
-
-class FlowRegistry:
-    """IntentKind → FlowHandler 分发表（D2.2）。"""
-
-    def __init__(self) -> None:
-        self._handlers: dict[IntentKind, FlowHandler] = {}
-
-    def register(self, kind: IntentKind, handler: FlowHandler) -> None:
-        self._handlers[kind] = handler
-
-    def get(self, kind: IntentKind) -> FlowHandler:
-        handler = self._handlers.get(kind)
-        if handler is None:
-            raise IntentInputError(f"unsupported intent kind: {kind.value}")
-        return handler
-
-    def kinds(self) -> tuple[IntentKind, ...]:
-        return tuple(self._handlers.keys())
 
 
 def intent_id_of(prefix: Prefix, target: InstanceId) -> str:
@@ -415,7 +376,7 @@ _BUSINESS_ERRORS = (
 
 
 class TaskEngine:
-    """多 Flow 协程执行引擎（intent 队列 + 前缀传输闸 + FlowRegistry 分发）。"""
+    """多 Flow 协程执行引擎（intent 队列 + 前缀传输闸 + 按 IntentKind 分发）。"""
 
     def __init__(
         self,
@@ -464,26 +425,16 @@ class TaskEngine:
         self._consumer_count = consumer_count or max(16, max_concurrent * 4)
         self._loop: asyncio.AbstractEventLoop | None = None
 
-        self._registry = FlowRegistry()
-        self._register_builtin_flows()
-
-    def _register_builtin_flows(self) -> None:
-        self._registry.register(IntentKind.PREFETCH, self._handle_prefetch)
-        self._registry.register(IntentKind.PROMOTE, self._handle_promote)
-        self._registry.register(IntentKind.MOVE, self._handle_move)
-        self._registry.register(IntentKind.DEMOTE, self._handle_demote)
-        self._registry.register(IntentKind.REMOVE, self._handle_remove)
-        self._registry.register(IntentKind.RELEASE, self._handle_release)
-        self._registry.register(IntentKind.SESSION_END, self._handle_session_end)
-        self._registry.register(IntentKind.DRAIN, self._handle_drain)
-
-    @property
-    def registry(self) -> FlowRegistry:
-        return self._registry
-
-    def register_flow(self, kind: IntentKind, handler: FlowHandler) -> None:
-        """注册或替换某类 IntentKind 对应的执行处理器。"""
-        self._registry.register(kind, handler)
+        self._handlers: dict[IntentKind, FlowHandler] = {
+            IntentKind.PREFETCH: self._handle_prefetch,
+            IntentKind.PROMOTE: self._handle_promote,
+            IntentKind.MOVE: self._handle_move,
+            IntentKind.DEMOTE: self._handle_demote,
+            IntentKind.REMOVE: self._handle_remove,
+            IntentKind.RELEASE: self._handle_release,
+            IntentKind.SESSION_END: self._handle_session_end,
+            IntentKind.DRAIN: self._handle_drain,
+        }
 
     @property
     def _queue(self) -> asyncio.Queue[_IntentRecord]:
@@ -559,8 +510,9 @@ class TaskEngine:
         loop = self._loop
         if loop is None:
             raise RuntimeError("task engine not started (call start() first)")
-        # 提前校验 kind 已注册及必填字段完整
-        self._registry.get(spec.kind)
+        # 提前校验 kind 已支持及必填字段完整
+        if spec.kind not in self._handlers:
+            raise IntentInputError(f"unsupported intent kind: {spec.kind.value}")
         key = intent_id_of_spec(spec)
         rec = _IntentRecord(
             intent_id=key,
@@ -687,8 +639,10 @@ class TaskEngine:
         )
 
     async def run_spec(self, spec: IntentSpec) -> IntentStatus:
-        """直接按 FlowRegistry 分发执行一次任意 IntentSpec。"""
-        handler = self._registry.get(spec.kind)
+        """直接按 IntentKind 分发执行一次任意 IntentSpec。"""
+        handler = self._handlers.get(spec.kind)
+        if handler is None:
+            raise IntentInputError(f"unsupported intent kind: {spec.kind.value}")
         return await handler(spec)
 
     async def track(
@@ -715,7 +669,7 @@ class TaskEngine:
     # ------------------------------------------------------------------
 
     async def _consume_loop(self) -> None:
-        """消费者：出队 → FlowRegistry 分发 → 记终态。"""
+        """消费者：出队 → 按 IntentKind 分发 → 记终态。"""
         while True:
             rec = await self._queue.get()
             try:
@@ -843,12 +797,7 @@ class TaskEngine:
     async def _handle_demote(self, spec: IntentSpec) -> IntentStatus:
         if spec.prefix is None:
             raise IntentInputError("demote intent requires prefix")
-        await self._demote_flow.run(
-            spec.prefix,
-            poll_s=spec.poll_s,
-            timeout_s=spec.timeout_s,
-            wait_lease_s=spec.wait_lease_s,
-        )
+        await self._demote_flow.run(spec.prefix, timeout_s=spec.timeout_s)
         return IntentStatus.DONE
 
     async def _handle_remove(self, spec: IntentSpec) -> IntentStatus:
@@ -858,9 +807,7 @@ class TaskEngine:
             spec.prefix,
             level=ReleaseLevel.REMOVE,
             force=spec.force,
-            poll_s=spec.poll_s,
             timeout_s=spec.timeout_s,
-            wait_lease_s=spec.wait_lease_s,
         )
         return IntentStatus.DONE
 
@@ -871,9 +818,7 @@ class TaskEngine:
             spec.prefix,
             level=spec.release_level,
             force=spec.force,
-            poll_s=spec.poll_s,
             timeout_s=spec.timeout_s,
-            wait_lease_s=spec.wait_lease_s,
         )
         return IntentStatus.DONE
 
@@ -889,9 +834,7 @@ class TaskEngine:
             force=spec.force,
             fallback_to_soft=spec.fallback_to_soft,
             fail_fast=spec.fail_fast,
-            poll_s=spec.poll_s,
             timeout_s=spec.timeout_s,
-            wait_lease_s=spec.wait_lease_s,
         )
         return IntentStatus.DONE
 

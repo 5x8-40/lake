@@ -348,15 +348,14 @@ def test_concurrent_prefetch_demote_remove_pin_on_same_prefix_are_serialized(mon
             await backend.pin(_P1, PinKind.SOFT, enable=True)
 
         async def run_demote() -> None:
-            # 切回盘副本（在 demote 真正进锁前由前置钩子生效）
-            orig_validate = backend.validate_demote
+            orig_demote = backend.demote
 
-            async def _val(p):
+            async def _dem(p):
                 admin.disk_ready = True
-                return await orig_validate(p)
+                return await orig_demote(p)
 
-            backend.validate_demote = _val  # type: ignore[method-assign]
-            await DemoteFlow(backend).run(_P1, wait_lease_s=0.02)
+            backend.demote = _dem  # type: ignore[method-assign]
+            await DemoteFlow(backend).run(_P1)
 
         async def run_remove() -> None:
             await ReleaseFlow(backend).run(

@@ -227,9 +227,6 @@ class MooncakeBackend(KvOps):
     def capability(self) -> BackendCapability:
         return self._cap
 
-    def lease_ttl_s(self) -> float:
-        return self._lease_ttl_s
-
     @property
     def executor(self) -> ThreadPoolExecutor:
         """RPC executor（供其他组件复用，避免再建线程池——定稿只要两个
@@ -1113,22 +1110,6 @@ class MooncakeBackend(KvOps):
             await self._require_ledger()
             await self._in_ledger(self._ledger.unregister_keepalive, prefix)
 
-    async def keepalive_registered_at(self, prefix: Prefix) -> float | None:
-        """查询前缀原先的保活 registered_at（供 DemoteFlow 失败恢复原窗口）。"""
-        async with self.prefix_lock(prefix):
-            await self._require_ledger()
-            return await self._in_ledger(
-                self._ledger.keepalive_registered_at, prefix
-            )
-
-    async def restore_keepalive(
-        self, prefix: Prefix, registered_at: float
-    ) -> None:
-        """按原先的 registered_at 恢复保活行（已有行不动）。"""
-        async with self.prefix_lock(prefix):
-            await self._require_ledger()
-            await self._restore_demote_keepalive(prefix, registered_at)
-
     async def renew_once(self, prefix: Prefix) -> bool:
         """对前缀执行一次续租：exists → BatchExistKey（不改成 ProbeKey）。
 
@@ -1228,10 +1209,6 @@ class MooncakeBackend(KvOps):
         await self._require_ledger()
         return keys
 
-    async def validate_demote(self, prefix: Prefix) -> None:
-        async with self.prefix_lock(prefix):
-            await self._validate_demote_keys(prefix)
-
     async def _demote_missing_disk_keys(self, keys: list[str]) -> list[str]:
         """零副作用查询缺失 LOCAL_DISK 副本的 key 列表（DFS 不算）。"""
         try:
@@ -1240,23 +1217,6 @@ class MooncakeBackend(KvOps):
             raise QueryError(str(e)) from e
         self._require_admin_rows(keys, parsed)
         return [key for key in keys if parsed[key].local_disk_replicas < 1]
-
-    async def check_demote(self, prefix: Prefix) -> bool:
-        """零副作用核验前缀每 key 是否已有 LOCAL_DISK 副本（不续租）。"""
-        async with self.prefix_lock(prefix):
-            keys = await self._expand_keys(prefix.token_ids)
-            if not keys:
-                raise IntentInputError(
-                    "prefix expands to no keys (shorter than one block?)"
-                )
-            if self._admin is None:
-                raise QueryError("降层查盘副本需要主线 GET /batch_query_keys")
-            if self._cap.has_offload.channel is not Support.YES:
-                raise UnsupportedCapabilityError(
-                    "当前能力集没有盘副本字段，不能降层"
-                )
-            missing = await self._demote_missing_disk_keys(keys)
-            return not missing
 
     async def demote(self, prefix: Prefix) -> None:
         """停保活 → 睡满 ``lease_ttl_s`` → 用 ``GET /batch_query_keys`` 确认 LOCAL_DISK。
@@ -1384,16 +1344,6 @@ class MooncakeBackend(KvOps):
 
     async def retain(self, prefix: Prefix, target: InstanceId | None = None) -> TaskHandle:
         raise NotImplementedError("retain：做法见 D2 §4，尚未接通")
-
-    async def remove_keys(self, prefix: Prefix, *, force: bool = False) -> None:
-        """单次底层批量删除 RPC（不含停保活与 lease 等待，供 ReleaseFlow 编排）。"""
-        async with self.prefix_lock(prefix):
-            keys = await self._expand_keys(prefix.token_ids)
-            if not keys:
-                raise IntentInputError(
-                    "prefix expands to no keys (shorter than one block?)"
-                )
-            await self._rpc(self._client.batch_remove, keys, force)
 
     async def remove(self, prefix: Prefix, force: bool = False) -> None:
         """删除该前缀展开出的全部 key，每个 key 的全部副本一起删；不支持 target。

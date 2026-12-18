@@ -153,46 +153,6 @@ class KvOps(ABC):
             self._prefix_locks = locks
         return locks.acquire(prefix, timeout_s=timeout_s)
 
-    def lease_ttl_s(self) -> float:
-        """后端租约 TTL 秒数（部署契约，供 DemoteFlow / ReleaseFlow 等待）。"""
-        return 10.0
-
-    async def keepalive_registered_at(self, prefix: Prefix) -> float | None:
-        """查询前缀原先的保活注册时间戳（无行返回 None）。
-
-        供 DemoteFlow 在停保活前记下原窗口，失败/取消时精确恢复，
-        无需让 L2 直接访问 Ledger。
-        """
-        return None
-
-    async def restore_keepalive(
-        self, prefix: Prefix, registered_at: float
-    ) -> None:
-        """按原 ``registered_at`` 恢复被停掉的保活行（已有行不动）。"""
-        return None
-
-    async def validate_demote(self, prefix: Prefix) -> None:
-        """降层前置检查（零网络副作用）：在停保活之前校验前缀/能力/通道。
-
-        失败时直接抛 ``IntentInputError`` / ``UnsupportedCapabilityError`` /
-        ``QueryError`` / ``RuntimeError``，不修改保活登记。
-        """
-        return None
-
-    async def check_demote(self, prefix: Prefix) -> bool:
-        """零副作用核验前缀是否每 key 都有可提回盘副本（如 LOCAL_DISK）。
-
-        与 ``check_promote`` 对称，但不续租、不累计命中。查询失败抛
-        ``QueryError``；能力不具备抛 ``UnsupportedCapabilityError``。
-        """
-        raise self._unsupported("check_demote")
-
-    async def remove_keys(
-        self, prefix: Prefix, *, force: bool = False
-    ) -> None:
-        """单次底层删除 RPC（不含停保活与 lease 等待，供 ReleaseFlow 编排）。"""
-        raise self._unsupported("remove_keys")
-
     # ------------------------------------------------------------------
     # 同步 / 异步的分界：**会等待的方法一律 async**
     #

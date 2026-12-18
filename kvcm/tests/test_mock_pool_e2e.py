@@ -402,7 +402,7 @@ def test_mock_engine_full_lifecycle_grpc_prefetch_demote_promote_drain_remove(
             capability=mooncake_main(),
             ledger=led,
             admin=pool.make_admin(),
-            lease_ttl_s=lease_ttl_s,
+            lease_ttl_s=lease_ttl_s + 0.03,
             promote_hits=2,
             list_instances=lambda: [inst_a, inst_b],
         )
@@ -443,9 +443,7 @@ def test_mock_engine_full_lifecycle_grpc_prefetch_demote_promote_drain_remove(
 
         # 3. 并发 DEMOTE(P1) 与 KeepaliveLoop.sweep_once()：前缀锁防续租打穿，真实到期落盘
         async def _demote_with_concurrent_sweep():
-            t_dem = asyncio.create_task(
-                engine.run_spec(IntentSpec.demote(p1, wait_lease_s=lease_ttl_s + 0.03, poll_s=0.01))
-            )
+            t_dem = asyncio.create_task(engine.run_spec(IntentSpec.demote(p1)))
             await asyncio.sleep(0.02)
             t_sweep = asyncio.create_task(keepalive.sweep_once())
             st, _ = await asyncio.gather(t_dem, t_sweep)
@@ -478,8 +476,6 @@ def test_mock_engine_full_lifecycle_grpc_prefetch_demote_promote_drain_remove(
                 [p1, p2],
                 level=ReleaseLevel.REMOVE,
                 force=False,
-                wait_lease_s=lease_ttl_s + 0.03,
-                poll_s=0.01,
                 timeout_s=5.0,
             )
         )
@@ -558,7 +554,7 @@ def test_mock_engine_segment_admission_blocks_move_until_remove_frees_room(
             assert eng.intent_status(k_move) is IntentStatus.PENDING
 
             # 强删 P1 腾出 inst-B 空间：MOVE(P2) 自动放行并成功 READY
-            k_rem = eng.submit(IntentSpec.remove(p1, force=True, poll_s=0.01))
+            k_rem = eng.submit(IntentSpec.remove(p1, force=True))
             while eng.intent_status(k_rem) is IntentStatus.PENDING:
                 await asyncio.sleep(0.01)
             assert eng.intent_status(k_rem) is IntentStatus.DONE

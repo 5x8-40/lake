@@ -80,10 +80,10 @@ class RichFakeOps(KvOps):
         query_seq=(),
         move_error: Exception | None = None,
         copy_error: Exception | None = None,
-        demote_checks=(),
-        validate_demote_error: Exception | None = None,
+        demote_seq=(),
         remove_seq=(),
-        lease_ttl: float = 0.0,
+        demote_delay_s: float = 0.0,
+        remove_delay_s: float = 0.0,
         on_target: bool = False,
         any_memory: bool = True,
         holder: InstanceId | None = _TGT,
@@ -92,10 +92,10 @@ class RichFakeOps(KvOps):
         self._query_seq = list(query_seq)
         self._move_error = move_error
         self._copy_error = copy_error
-        self._demote_checks = list(demote_checks)
-        self._validate_demote_error = validate_demote_error
+        self._demote_seq = list(demote_seq)
         self._remove_seq = list(remove_seq)
-        self._lease_ttl = lease_ttl
+        self._demote_delay_s = demote_delay_s
+        self._remove_delay_s = remove_delay_s
         self._on_target = on_target
         self._any_memory = any_memory
         self._holder = holder
@@ -109,9 +109,6 @@ class RichFakeOps(KvOps):
 
     def capability(self) -> BackendCapability:
         raise NotImplementedError
-
-    def lease_ttl_s(self) -> float:
-        return self._lease_ttl
 
     async def exists(self, prefix: Prefix) -> bool:
         async with self.prefix_lock(prefix):
@@ -182,36 +179,29 @@ class RichFakeOps(KvOps):
             self.calls.append(("unregister_keepalive", prefix))
             self.keepalive.pop(prefix, None)
 
-    async def keepalive_registered_at(self, prefix: Prefix) -> float | None:
+    async def demote(self, prefix: Prefix) -> None:
         async with self.prefix_lock(prefix):
-            return self.keepalive.get(prefix)
-
-    async def restore_keepalive(
-        self, prefix: Prefix, registered_at: float
-    ) -> None:
-        async with self.prefix_lock(prefix):
-            self.calls.append(("restore_keepalive", prefix, registered_at))
-            self.keepalive.setdefault(prefix, registered_at)
-
-    async def validate_demote(self, prefix: Prefix) -> None:
-        async with self.prefix_lock(prefix):
-            self.calls.append(("validate_demote", prefix))
-            if self._validate_demote_error is not None:
-                raise self._validate_demote_error
-
-    async def check_demote(self, prefix: Prefix) -> bool:
-        async with self.prefix_lock(prefix):
-            self.calls.append(("check_demote", prefix))
-            nxt = self._demote_checks.pop(0) if self._demote_checks else True
-            if isinstance(nxt, Exception):
+            self.calls.append(("demote", prefix))
+            nxt = self._demote_seq.pop(0) if self._demote_seq else None
+            if isinstance(nxt, (IntentInputError, UnsupportedCapabilityError)):
                 raise nxt
-            return nxt
+            saved = self.keepalive.pop(prefix, None)
+            try:
+                if self._demote_delay_s > 0:
+                    await asyncio.sleep(self._demote_delay_s)
+                if isinstance(nxt, Exception):
+                    raise nxt
+            except BaseException:
+                if saved is not None:
+                    self.keepalive.setdefault(prefix, saved)
+                raise
 
-    async def remove_keys(
-        self, prefix: Prefix, *, force: bool = False
-    ) -> None:
+    async def remove(self, prefix: Prefix, force: bool = False) -> None:
         async with self.prefix_lock(prefix):
-            self.calls.append(("remove_keys", prefix, force))
+            self.calls.append(("remove", prefix, force))
+            self.keepalive.pop(prefix, None)
+            if not force and self._remove_delay_s > 0:
+                await asyncio.sleep(self._remove_delay_s)
             if self._remove_seq:
                 nxt = self._remove_seq.pop(0)
                 if isinstance(nxt, Exception):
@@ -307,62 +297,41 @@ def test_move_flow_propagates_admission_signals() -> None:
 
 
 def test_demote_flow_happy_path_does_not_restore_keepalive() -> None:
-    ops = RichFakeOps(demote_checks=[True], lease_ttl=0.01)
+    ops = RichFakeOps(demote_delay_s=0.01)
     ops.keepalive[_P1] = 100.0
     res = run(DemoteFlow(ops).run(_P1))
     assert res == DemoteResult(demoted=True)
     assert _P1 not in ops.keepalive
 
 
-def test_demote_flow_precondition_failure_leaves_keepalive_intact() -> None:
-    ops = RichFakeOps(
-        validate_demote_error=UnsupportedCapabilityError("no offload"),
-        lease_ttl=0.0,
-    )
+def test_demote_flow_propagates_input_and_capability_errors() -> None:
+    ops = RichFakeOps(demote_seq=[UnsupportedCapabilityError("no offload")])
     ops.keepalive[_P1] = 123.0
     with pytest.raises(UnsupportedCapabilityError, match="no offload"):
         run(DemoteFlow(ops).run(_P1))
     assert ops.keepalive[_P1] == 123.0
 
 
-def test_demote_flow_failure_restores_original_registered_at_or_none() -> None:
-    ops = RichFakeOps(demote_checks=[False], lease_ttl=0.0)
+def test_demote_flow_wraps_verify_and_query_error() -> None:
+    ops = RichFakeOps(demote_seq=[VerifyError("missing disk")])
     ops.keepalive[_P1] = 42.5
-    with pytest.raises(DemoteError, match="LOCAL_DISK"):
+    with pytest.raises(DemoteError, match="missing disk"):
         run(DemoteFlow(ops).run(_P1))
     assert ops.keepalive[_P1] == 42.5
 
-    # 原先无保活行：失败不新建
-    ops_no_row = RichFakeOps(demote_checks=[False], lease_ttl=0.0)
-    with pytest.raises(DemoteError):
-        run(DemoteFlow(ops_no_row).run(_P1))
-    assert _P1 not in ops_no_row.keepalive
+    ops_q = RichFakeOps(demote_seq=[QueryError("rpc blip")])
+    with pytest.raises(DemoteError, match="rpc blip"):
+        run(DemoteFlow(ops_q).run(_P1))
 
 
-def test_demote_flow_timeout_polls_and_retries_query_error() -> None:
-    ops = RichFakeOps(
-        demote_checks=[QueryError("blip"), False, True],
-        lease_ttl=0.0,
-    )
-    res = run(DemoteFlow(ops).run(_P1, poll_s=0.005, timeout_s=1.0))
-    assert res.demoted is True
-
-    # 超时未到位则恢复保活
-    ops_to = RichFakeOps(demote_checks=[False] * 50, lease_ttl=0.0)
-    ops_to.keepalive[_P1] = 77.0
-    with pytest.raises(DemoteError, match="timeout"):
-        run(DemoteFlow(ops_to).run(_P1, poll_s=0.005, timeout_s=0.02))
-    assert ops_to.keepalive[_P1] == 77.0
-
-
-def test_demote_flow_cancel_during_lease_wait_restores_keepalive() -> None:
-    ops = RichFakeOps(demote_checks=[True], lease_ttl=1.0)
+def test_demote_flow_cancel_and_timeout_restore_keepalive() -> None:
+    ops = RichFakeOps(demote_delay_s=1.0)
     ops.keepalive[_P1] = 88.0
 
     async def scenario() -> None:
         task = asyncio.create_task(DemoteFlow(ops).run(_P1))
         await asyncio.sleep(0.015)
-        assert _P1 not in ops.keepalive  # 已停保活
+        assert _P1 not in ops.keepalive
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -370,13 +339,11 @@ def test_demote_flow_cancel_during_lease_wait_restores_keepalive() -> None:
     run(scenario())
     assert ops.keepalive[_P1] == 88.0
 
-
-def test_demote_flow_timeout_shorter_than_lease_ttl_restores_keepalive() -> None:
-    ops = RichFakeOps(demote_checks=[True], lease_ttl=1.0)
-    ops.keepalive[_P1] = 99.0
-    with pytest.raises(DemoteError, match="waiting lease TTL"):
-        run(DemoteFlow(ops).run(_P1, timeout_s=0.02))
-    assert ops.keepalive[_P1] == 99.0
+    ops_to = RichFakeOps(demote_delay_s=1.0)
+    ops_to.keepalive[_P1] = 99.0
+    with pytest.raises(DemoteError, match="timeout"):
+        run(DemoteFlow(ops_to).run(_P1, timeout_s=0.02))
+    assert ops_to.keepalive[_P1] == 99.0
 
 
 # ---------------------------------------------------------------------------
@@ -391,17 +358,17 @@ def test_release_flow_three_levels() -> None:
     res_soft = run(ReleaseFlow(ops).run(_P1, level=ReleaseLevel.SOFT))
     assert res_soft == ReleaseResult(level=ReleaseLevel.SOFT, released=True)
     assert _P1 not in ops.keepalive
-    assert all(c[0] != "remove_keys" for c in ops.calls)
+    assert all(c[0] != "remove" for c in ops.calls)
 
     # DEMOTE
-    ops_d = RichFakeOps(demote_checks=[True], lease_ttl=0.0)
+    ops_d = RichFakeOps()
     ops_d.keepalive[_P1] = 1.0
     res_d = run(ReleaseFlow(ops_d).run(_P1, level=ReleaseLevel.DEMOTE))
     assert res_d == ReleaseResult(level=ReleaseLevel.DEMOTE, released=True)
     assert _P1 not in ops_d.keepalive
 
-    # REMOVE force=True（不等 lease）
-    ops_rf = RichFakeOps(lease_ttl=5.0)
+    # REMOVE force=True
+    ops_rf = RichFakeOps(remove_delay_s=5.0)
     ops_rf.keepalive[_P1] = 1.0
     res_rf = run(
         ReleaseFlow(ops_rf).run(_P1, level=ReleaseLevel.REMOVE, force=True)
@@ -409,18 +376,18 @@ def test_release_flow_three_levels() -> None:
     assert res_rf == ReleaseResult(
         level=ReleaseLevel.REMOVE, force=True, released=True
     )
-    assert ("remove_keys", _P1, True) in ops_rf.calls
+    assert ("remove", _P1, True) in ops_rf.calls
 
 
 def test_release_remove_does_not_restore_keepalive_on_failure_or_cancel() -> None:
     """D2 §4：remove 失败/超时/取消均不恢复保活行。"""
-    ops_err = RichFakeOps(remove_seq=[RuntimeError("master err")], lease_ttl=0.0)
+    ops_err = RichFakeOps(remove_seq=[RuntimeError("master err")])
     ops_err.keepalive[_P1] = 10.0
     with pytest.raises(ReleaseError, match="master err"):
         run(ReleaseFlow(ops_err).run(_P1, level=ReleaseLevel.REMOVE, force=True))
     assert _P1 not in ops_err.keepalive
 
-    ops_cancel = RichFakeOps(lease_ttl=1.0)
+    ops_cancel = RichFakeOps(remove_delay_s=1.0)
     ops_cancel.keepalive[_P1] = 10.0
 
     async def scenario() -> None:
@@ -438,18 +405,16 @@ def test_release_remove_does_not_restore_keepalive_on_failure_or_cancel() -> Non
     assert _P1 not in ops_cancel.keepalive
 
 
-def test_release_remove_retries_query_error_within_timeout() -> None:
-    ops = RichFakeOps(
-        remove_seq=[QueryError("transient"), None],
-        lease_ttl=0.0,
-    )
-    res = run(
-        ReleaseFlow(ops).run(
-            _P1, level=ReleaseLevel.REMOVE, force=True, poll_s=0.005, timeout_s=1.0
+def test_release_remove_timeout_raises_release_error() -> None:
+    ops = RichFakeOps(remove_delay_s=1.0)
+    ops.keepalive[_P1] = 10.0
+    with pytest.raises(ReleaseError, match="timeout"):
+        run(
+            ReleaseFlow(ops).run(
+                _P1, level=ReleaseLevel.REMOVE, force=False, timeout_s=0.02
+            )
         )
-    )
-    assert res.released is True
-    assert sum(1 for c in ops.calls if c[0] == "remove_keys") == 2
+    assert _P1 not in ops.keepalive
 
 
 # ---------------------------------------------------------------------------
@@ -460,7 +425,7 @@ def test_release_remove_retries_query_error_within_timeout() -> None:
 def test_session_end_flow_batch_and_soft_fallback() -> None:
     # 全部 demote 成功 + on_complete 回调
     seen = []
-    ops = RichFakeOps(demote_checks=[True, True], lease_ttl=0.0)
+    ops = RichFakeOps()
     ops.keepalive[_P1] = 1.0
     ops.keepalive[_P2] = 2.0
     res = run(
@@ -473,17 +438,17 @@ def test_session_end_flow_batch_and_soft_fallback() -> None:
     assert seen == [res]
 
     # 第二个前缀 demote 失败：fallback_to_soft=False 报 SessionEndError
-    ops_f = RichFakeOps(demote_checks=[True, False], lease_ttl=0.0)
+    ops_f = RichFakeOps(demote_seq=[None, VerifyError("no disk")])
     ops_f.keepalive[_P2] = 5.0
     with pytest.raises(SessionEndError) as ei:
         run(SessionEndFlow(ops_f).run([_P1, _P2], fallback_to_soft=False))
     assert ei.value.result is not None
     assert ei.value.result.succeeded == (_P1,)
     assert len(ei.value.result.failed) == 1
-    assert _P2 in ops_f.keepalive  # demote 失败恢复了保活
+    assert _P2 in ops_f.keepalive
 
     # fallback_to_soft=True：退回软释放并停掉保活
-    ops_fb = RichFakeOps(demote_checks=[True, False], lease_ttl=0.0)
+    ops_fb = RichFakeOps(demote_seq=[None, VerifyError("no disk")])
     ops_fb.keepalive[_P2] = 5.0
     res_fb = run(
         SessionEndFlow(ops_fb).run([_P1, _P2], fallback_to_soft=True)
@@ -495,7 +460,7 @@ def test_session_end_flow_batch_and_soft_fallback() -> None:
 
 
 def test_session_end_flow_fail_fast() -> None:
-    ops = RichFakeOps(demote_checks=[False, True], lease_ttl=0.0)
+    ops = RichFakeOps(demote_seq=[VerifyError("no disk"), None])
     with pytest.raises(SessionEndError) as ei:
         run(SessionEndFlow(ops).run([_P1, _P2], fail_fast=True))
     assert ei.value.result is not None
@@ -592,8 +557,6 @@ def test_task_engine_dispatches_all_builtin_flows() -> None:
     async def scenario() -> None:
         ops = RichFakeOps(
             query_seq=[TaskStatus.READY] * 10,
-            demote_checks=[True] * 10,
-            lease_ttl=0.0,
             on_target=False,
             any_memory=True,
             holder=None,  # 无 target promote 反查不到持有方 → DONE
@@ -613,19 +576,19 @@ def test_task_engine_dispatches_all_builtin_flows() -> None:
             k_pro = eng.submit(IntentSpec.promote(_P1, target=None, poll_s=0.005))
             assert await _wait_terminal(eng, k_pro) is IntentStatus.DONE
 
-            k_dem = eng.submit(IntentSpec.demote(_P1, poll_s=0.005))
+            k_dem = eng.submit(IntentSpec.demote(_P1))
             assert await _wait_terminal(eng, k_dem) is IntentStatus.DONE
 
-            k_rem = eng.submit(IntentSpec.remove(_P1, force=True, poll_s=0.005))
+            k_rem = eng.submit(IntentSpec.remove(_P1, force=True))
             assert await _wait_terminal(eng, k_rem) is IntentStatus.DONE
 
             k_rel = eng.submit(
-                IntentSpec.release(_P2, level=ReleaseLevel.SOFT, poll_s=0.005)
+                IntentSpec.release(_P2, level=ReleaseLevel.SOFT)
             )
             assert await _wait_terminal(eng, k_rel) is IntentStatus.DONE
 
             k_se = eng.submit(
-                IntentSpec.session_end([_P1, _P2], level=ReleaseLevel.DEMOTE, poll_s=0.005)
+                IntentSpec.session_end([_P1, _P2], level=ReleaseLevel.DEMOTE)
             )
             assert await _wait_terminal(eng, k_se) is IntentStatus.DONE
 
@@ -633,28 +596,6 @@ def test_task_engine_dispatches_all_builtin_flows() -> None:
                 IntentSpec.drain(_SRC, [_P1, _P2], _TGT, mode=DrainMode.MOVE, poll_s=0.005)
             )
             assert await _wait_terminal(eng, k_dr) is IntentStatus.DONE
-        finally:
-            await eng.shutdown()
-
-    run(scenario())
-
-
-def test_task_engine_custom_flow_registration() -> None:
-    """支持通过 register_flow 替换某 IntentKind 的执行器。"""
-    called: list[IntentSpec] = []
-
-    async def custom_demote(spec: IntentSpec) -> IntentStatus:
-        called.append(spec)
-        return IntentStatus.DONE
-
-    async def scenario() -> None:
-        eng = TaskEngine(RichFakeOps())
-        eng.register_flow(IntentKind.DEMOTE, custom_demote)
-        eng.start()
-        try:
-            key = eng.submit(IntentSpec.demote(_P1))
-            assert await _wait_terminal(eng, key) is IntentStatus.DONE
-            assert len(called) == 1 and called[0].prefix == _P1
         finally:
             await eng.shutdown()
 
@@ -674,19 +615,18 @@ def test_task_engine_serializes_concurrent_ops_on_same_prefix() -> None:
                 trace.append("move:end")
                 return h
 
-        async def check_demote(self, prefix):
+        async def demote(self, prefix):
             async with self.prefix_lock(prefix):
-                trace.append("demote:verify")
-                return True
+                trace.append("demote:run")
 
     async def scenario() -> None:
-        ops = TracingOps(lease_ttl=0.02)
+        ops = TracingOps()
         eng = TaskEngine(ops, max_concurrent=4)
         eng.start()
         try:
             k_move = eng.submit(IntentSpec.move(_P1, _TGT, _SRC, poll_s=0.005))
             await asyncio.sleep(0.005)
-            k_dem = eng.submit(IntentSpec.demote(_P1, poll_s=0.005))
+            k_dem = eng.submit(IntentSpec.demote(_P1))
             s1 = await _wait_terminal(eng, k_move)
             s2 = await _wait_terminal(eng, k_dem)
             assert s1 is IntentStatus.READY
@@ -695,19 +635,19 @@ def test_task_engine_serializes_concurrent_ops_on_same_prefix() -> None:
             await eng.shutdown()
 
     run(scenario())
-    assert trace == ["move:start", "move:end", "demote:verify"]
+    assert trace == ["move:start", "move:end", "demote:run"]
 
 
 def test_task_engine_shutdown_cancels_in_flight_demote_and_restores_keepalive() -> None:
     """shutdown 取消在途 DemoteFlow：恢复原先保活行，intent 记 FAILED。"""
 
     async def scenario() -> None:
-        ops = RichFakeOps(lease_ttl=2.0)
+        ops = RichFakeOps(demote_delay_s=2.0)
         ops.keepalive[_P1] = 55.0
         eng = TaskEngine(ops)
         eng.start()
         key = eng.submit(IntentSpec.demote(_P1))
-        # 等 demote 进入 lease sleep（保活已被删）
+        # 等 demote 开始（保活已被删）
         deadline = time.monotonic() + 1.0
         while _P1 in ops.keepalive and time.monotonic() < deadline:
             await asyncio.sleep(0.005)
@@ -817,7 +757,7 @@ def test_task_engine_spec_dedup_in_flight_and_resubmit_after_terminal() -> None:
     """新 IntentSpec：在途同键去重（只跑一次），到达 READY/DONE 后可重新提交。"""
 
     async def scenario() -> None:
-        ops = RichFakeOps(query_seq=[TaskStatus.READY] * 4, demote_checks=[True, True])
+        ops = RichFakeOps(query_seq=[TaskStatus.READY] * 4)
         ops.move_started = asyncio.Event()
         ops.block_move_event = asyncio.Event()
         eng = TaskEngine(ops, max_concurrent=2)
@@ -841,12 +781,12 @@ def test_task_engine_spec_dedup_in_flight_and_resubmit_after_terminal() -> None:
             assert sum(1 for c in ops.calls if c[0] == "move") == 2
 
             # DONE 终态（DEMOTE）后也可再次提交
-            dem = IntentSpec.demote(_P2, poll_s=0.005)
+            dem = IntentSpec.demote(_P2)
             kd1 = eng.submit(dem)
             assert await _wait_terminal(eng, kd1) is IntentStatus.DONE
             kd2 = eng.submit(dem)
             assert await _wait_terminal(eng, kd2) is IntentStatus.DONE
-            assert sum(1 for c in ops.calls if c[0] == "check_demote") == 2
+            assert sum(1 for c in ops.calls if c[0] == "demote") == 2
         finally:
             await eng.shutdown()
 
@@ -865,23 +805,22 @@ def test_task_engine_serializes_promote_and_demote_on_same_prefix() -> None:
                 self._any_memory = True
                 trace.append("promote:end")
 
-        async def check_demote(self, prefix):
+        async def demote(self, prefix):
             async with self.prefix_lock(prefix):
-                trace.append("demote:check")
-                return True
+                trace.append("demote:run")
 
     async def scenario() -> None:
-        ops = PromoteDemoteOps(any_memory=False, holder=_TGT, lease_ttl=0.01)
+        ops = PromoteDemoteOps(any_memory=False, holder=_TGT)
         eng = TaskEngine(ops, max_concurrent=4)
         eng.start()
         try:
             k_pro = eng.submit(IntentSpec.promote(_P1, target=None, poll_s=0.005))
             await asyncio.sleep(0.005)
-            k_dem = eng.submit(IntentSpec.demote(_P1, poll_s=0.005))
+            k_dem = eng.submit(IntentSpec.demote(_P1))
             assert await _wait_terminal(eng, k_pro) is IntentStatus.READY
             assert await _wait_terminal(eng, k_dem) is IntentStatus.DONE
         finally:
             await eng.shutdown()
 
     run(scenario())
-    assert trace == ["promote:start", "promote:end", "demote:check"]
+    assert trace == ["promote:start", "promote:end", "demote:run"]

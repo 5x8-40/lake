@@ -204,16 +204,15 @@ def test_shutdown_rejects_new_intent(rpc) -> None:
 
 def test_get_task_maps_done_status_to_ready(rpc) -> None:
     """进程内提交的无 READY 操作到达 IntentStatus.DONE 后，旧 gRPC GetTask 正常映射不崩溃。"""
-    from kvcm.task_engine import IntentKind, IntentSpec
+    from kvcm.task_engine import IntentSpec
+
+    class DemoteFakeOps(FakeOps):
+        async def demote(self, prefix: Prefix) -> None:
+            return None
 
     start, holder = rpc
-    stub = start(FakeOps())
-
-    async def fake_demote(_spec: IntentSpec) -> IntentStatus:
-        return IntentStatus.DONE
-
+    stub = start(DemoteFakeOps())
     engine = holder["engine"]
-    engine.register_flow(IntentKind.DEMOTE, fake_demote)
     intent_id = engine.submit(IntentSpec.demote(_P))
     assert _wait_status(stub, intent_id, pb.GetTaskResponse.READY) == (
         pb.GetTaskResponse.READY
