@@ -44,8 +44,8 @@ vLLM 用上一个块的摘要和当前块的 token 计算新摘要。因此同�
 
 按 `layout_id` 分表，表内只存 32 字节摘要。`layout_id` 是池、租户、模型及版本、块长 `B`、哈希配置、TP、`put_step` 和物理键模板等配置的 SHA-256。地址变化只更新实例目录。
 
-1. `engines/vllm/keys.py` 的 `hash_token_block_chain` 从第 0 块生成摘要链，沿用引擎的 `sha256`、`PYTHONHASHSEED=0`、`extra_keys=None`。不足 `B` 个 token 的尾块留给引擎。
-2. `KeyComputer.expand` 把一个摘要展开为 `F` 个物理键，按 `head_or_tp_rank` 编号。首轮 `put_step` 为 TP 的正整数因子，`F = TP / put_step`。反向解析事件时按部署模板重新编码，核对原键。
+1. 独立索引用 `engines/vllm/keys.py` 的 `IndexLayout.hash_chain` 从第 0 块生成摘要链，与引擎 `hash_token_block_chain` 对齐：`sha256`、pickle 协议 5、`PYTHONHASHSEED=0`、`extra_keys=None`。不足 `B` 个 token 的尾块留给引擎。
+2. `IndexLayout.physical_key` 按 `KeyComputer.expand` 的 `head_or_tp_rank` 顺序生成 `F` 个物理键。首轮 `put_step` 为 TP 的正整数因子，`F = TP / put_step`。反向解析事件时按部署模板重新编码，核对原键。
 3. 实例目录把稳定槽号 `i` 映射到实例 ID、进程代次和有序段列表。`build_plan` 给出切片 `r` 在实例 `i` 的目标段。只有副本端点与该段匹配才算本机，同一台机器上的其他段也可能是复制来源。
 
 ### 3.2 表的布局
@@ -105,7 +105,7 @@ struct Slice {
 ### 5.1 建槽、更新和删除
 
 #### `TouchUnknown(layout_id, digest, slice_idx, view_id) → ticket`
-没有记录时分配新的 `entry_id`，全部 `F` 片初始化为未知，修订号为 0；空间不足返回错误。已有记录只置访问标记，保留位置、修订号和有效期。返回指定片的 `ticket = (view_id, entry_id, expected_revision)`。热键线索只需这一步；新写事件先用 `InvalidateSlice` 撤销旧观测。
+没有记录时分配新的 `entry_id`，全部 `F` 片初始化为未知，修订号为 0；空间不足返回错误。已有记录只置访问标记，保留位置、修订号和有效期。返回指定片的 `ticket = (view_id, entry_id, expected_revision)`。新写事件用 `stored=True`，在同一把锁内建槽、整片失效、递增修订号并返回新 `ticket`。
 
 #### `ApplySliceSnapshot(layout_id, digest, slice_idx, ticket, snapshot) → applied | stale`
 这是唯一能确认位置的写入口。适配层按物理键绑定切片号和 `ticket`。锁内比较当前视图、记录编号和该片修订号。任一不符或记录已回收，返回 `stale`，不建槽。全部匹配时由内核根据 `snapshot` 生成并一次替换该片的两张位图、池内状态、介质和到期时间，`revision += 1`。
@@ -176,7 +176,7 @@ unknown    = U − (L ∪ remote ∪ media_only ∪ missing)
 
 | 输入 | 对应原语 |
 |---|---|
-| Master ZMQ `stored` / `removed` | 开启事件并保留 `object_key`。`stored` 先整片 `InvalidateSlice` 再 `TouchUnknown`，排队定位；`removed` 只做整片 `InvalidateSlice` |
+| Master ZMQ `stored` / `removed` | 开启事件并保留 `object_key`。`stored` 用 `TouchUnknown(..., stored=True)` 原子撤销旧位置并排队定位；`removed` 只做整片 `InvalidateSlice` |
 | Router 异步热键样本、KVCM READY | `TouchUnknown`。`api/events.py` 补发的 READY 若只有短摘要，用完整 token 重算。它没有可与 Master 比较的版本号，只提高核验优先级，不置 `present` |
 | 引擎实际读 miss | 能定位到目标代次和切片时 `InvalidateSlice(..., target_slot)`，随后复查。请求级超时只提供抽查线索 |
 | Admin `GET /batch_query_keys` | `backends/mooncake/admin_main.py` 解析逐键结果，适配层调用 `ApplySliceSnapshot`。只读核验不续租、不触发 SSD 晋升 |

@@ -18,12 +18,13 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Callable, Sequence
 
 
 class AdminMainError(RuntimeError):
@@ -104,7 +105,7 @@ class SegmentDetail:
     status: str = ""
 
 
-def parse_batch_query_keys(body: str) -> dict[str, KeyReplicaQuery]:
+def parse_batch_query_keys(body: str, *, isolate_errors: bool = False) -> dict[str, KeyReplicaQuery]:
     """解析 ``GET /batch_query_keys`` 的 JSON 正文。
 
     成功体：``{"success": true, "data": {key: {ok, error?, values?}}}``。
@@ -120,34 +121,47 @@ def parse_batch_query_keys(body: str) -> dict[str, KeyReplicaQuery]:
         raise AdminMainError("batch_query_keys: data is not an object")
     out: dict[str, KeyReplicaQuery] = {}
     for key, item in data.items():
-        if not isinstance(item, dict):
-            raise AdminMainError(f"batch_query_keys: result for {key!r} is not an object")
-        ok = bool(item.get("ok"))
-        error = item.get("error")
-        if error is not None and not isinstance(error, str):
-            raise AdminMainError(f"batch_query_keys: error for {key!r} is not a string")
-        memory: tuple[MemoryReplicaView, ...] = ()
-        nof: tuple[MemoryReplicaView, ...] = ()
-        disks = 0
-        local_disks = 0
-        local_disk: tuple[str, ...] = ()
-        if ok:
-            memory = _memory_views(key, item.get("values"))
-            nof = _memory_views(key, item.get("nof_values"))
-            local_disks = _replica_count(item.get("local_disk_values"))
-            disks = _replica_count(item.get("disk_values")) + local_disks
-            local_disk = _local_disk_endpoints(key, item.get("local_disk_values"))
-        out[str(key)] = KeyReplicaQuery(
-            key=str(key),
-            ok=ok,
-            error=error,
-            memory=memory,
-            nof=nof,
-            disk_replicas=disks,
-            local_disk_replicas=local_disks,
-            local_disk_endpoints=local_disk,
-        )
+        try:
+            out[key] = _parse_key_result(key, item, strict=isolate_errors)
+        except AdminMainError:
+            if not isolate_errors:
+                raise
+            out[key] = KeyReplicaQuery(key, False, "INVALID_RESULT")
     return out
+
+
+def _parse_key_result(key: str, item: object, *, strict: bool) -> KeyReplicaQuery:
+    if not isinstance(item, dict):
+        raise AdminMainError(f"batch_query_keys: result for {key!r} is not an object")
+    error = item.get("error")
+    if error is not None and not isinstance(error, str):
+        raise AdminMainError(f"batch_query_keys: error for {key!r} is not a string")
+    if strict:
+        if type(item.get("ok")) is not bool:
+            raise AdminMainError("missing boolean ok")
+        if item["ok"] and (error or not isinstance(item.get("values"), list)):
+            raise AdminMainError("incomplete success")
+        fields = ("values", "disk_values", "local_disk_values", "nof_values")
+        for field in fields:
+            replicas = item.get(field)
+            if replicas is None:
+                continue
+            if not isinstance(replicas, list) or not all(isinstance(d, dict) for d in replicas):
+                raise AdminMainError("malformed replica list")
+            if not item["ok"] and replicas:
+                raise AdminMainError("conflicting error and replicas")
+    if not item.get("ok"):
+        return KeyReplicaQuery(key, False, error)
+    local = item.get("local_disk_values")
+    local_count = _replica_count(local)
+    return KeyReplicaQuery(
+        key, True, error,
+        memory=_memory_views(key, item.get("values")),
+        nof=_memory_views(key, item.get("nof_values")),
+        disk_replicas=_replica_count(item.get("disk_values")) + local_count,
+        local_disk_replicas=local_count,
+        local_disk_endpoints=_local_disk_endpoints(key, local),
+    )
 
 
 def parse_segments_detail(body: str) -> tuple[SegmentDetail, ...]:
@@ -271,28 +285,64 @@ class MainlineAdmin:
         """``GET /batch_query_keys?keys=k1,k2``。key 逐个百分号编码，逗号作分隔。
 
         按请求行长度分批。单批 ``GET {path} HTTP/1.1`` 不超过 8KB
-        （见模块常量注释），各批结果合并后返回。一把 key 自己就超过
-        上限时仍单独发出（切不开）。空列表报错。
+        （见模块常量注释），各批结果合并后返回。控制面保留超长单键
+        独立发送的行为；索引调用 batches 的严格模式。
         """
         if not keys:
             raise AdminMainError("batch_query_keys requires at least one key")
         merged: dict[str, KeyReplicaQuery] = {}
-        batch: list[str] = []
-        for key in keys:
-            candidate = [*batch, str(key)]
-            if batch and self._request_line_len(candidate) > _MAX_BATCH_QUERY_REQUEST_BYTES:
-                merged.update(self._fetch_batch_query(batch))
-                batch = [str(key)]
-            else:
-                batch = candidate
-        merged.update(self._fetch_batch_query(batch))
+        for batch in self.batches(keys, strict=False):
+            merged.update(self._fetch_batch_query(batch))
         return merged
+
+    def batches(self, keys: Sequence[str], *, strict: bool = True) -> Iterator[list[str]]:
+        """Expose actual request boundaries for the index's per-GET budget."""
+        batch: list[str] = []
+        size = self.request_line_len([])
+        for key in keys:
+            if strict and (not key or "," in key):
+                raise AdminMainError("empty key or decoded comma in key")
+            encoded = len(urllib.parse.quote(key, safe=""))
+            if batch and size + 1 + encoded > _MAX_BATCH_QUERY_REQUEST_BYTES:
+                yield batch
+                batch = []
+                size = self.request_line_len([])
+            size += encoded + bool(batch)
+            if strict and size > _MAX_BATCH_QUERY_REQUEST_BYTES:
+                raise AdminMainError("key exceeds request line limit")
+            batch.append(key)
+        if batch:
+            yield batch
+
+    def index_batch(self, keys: Sequence[str], limit: int) -> tuple[dict[str, KeyReplicaQuery], int]:
+        """One bounded GET. No redirects/retries: one reservation buys one request."""
+        if (not keys or any(not key or "," in key for key in keys)
+                or self.request_line_len(keys) > _MAX_BATCH_QUERY_REQUEST_BYTES):
+            raise AdminMainError("invalid index batch")
+        path = self._batch_query_path(keys)
+        if self._fetcher is not None:
+            raw = self._fetcher(self._base + path).encode()
+        else:
+            base = urllib.parse.urlsplit(self._base)
+            connection = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
+            conn = connection(base.netloc, timeout=self._timeout)
+            try:
+                conn.request("GET", path)
+                response = conn.getresponse()
+                if response.status != 200:
+                    raise AdminMainError(f"admin HTTP {response.status}")
+                raw = response.read(limit + 1)
+            finally:
+                conn.close()
+        if len(raw) > limit:
+            raise AdminMainError("index response exceeds limit")
+        return parse_batch_query_keys(raw.decode(), isolate_errors=True), len(raw)
 
     def _batch_query_path(self, keys: Sequence[str]) -> str:
         joined = ",".join(urllib.parse.quote(k, safe="") for k in keys)
         return f"/batch_query_keys?keys={joined}"
 
-    def _request_line_len(self, keys: Sequence[str]) -> int:
+    def request_line_len(self, keys: Sequence[str]) -> int:
         """``GET {path} HTTP/1.1`` 的字节数。path 含已编码的 key。"""
         path = self._batch_query_path(keys)
         return len(b"GET ") + len(path.encode()) + len(b" HTTP/1.1")
@@ -429,7 +479,7 @@ def _quota(row: object) -> TenantQuotaSnapshot:
 
 def _u64(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"expected integer byte count, got {value!r}")
+        raise TypeError(f"expected integer byte count, got {value!r}")
     if value < 0:
         raise ValueError(f"byte count is negative: {value}")
     return value

@@ -13,9 +13,30 @@ remove 的入参都没有 segment；调用方只给实例，操作内部自己 `
 from __future__ import annotations
 
 import threading
-from typing import Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 from kvcm.ops.types import InstanceId, IntentInputError
+
+
+@dataclass(frozen=True, slots=True)
+class IndexInstance:
+    """A deployment-assigned slot, independent of registration or candidate order."""
+
+    instance_id: str
+    generation: str
+    slot: int
+    endpoints: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.slot) is not int or not 0 <= self.slot < 64:
+            raise ValueError("slot outside [0,64)")
+        if not isinstance(self.endpoints, (list, tuple)) or not self.endpoints:
+            raise ValueError("expected ordered endpoints")
+        for s in (self.instance_id, self.generation, *self.endpoints):
+            if not isinstance(s, str) or not s or s.strip() != s:
+                raise ValueError("invalid instance registration")
+        object.__setattr__(self, "endpoints", tuple(self.endpoints))
 
 
 class InstanceDirectory:

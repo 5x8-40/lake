@@ -1,6 +1,6 @@
 """vLLM / vllm-ascend 的 key 计算：token 序列 → 块 hash 链 → PoolKey 字符串。
 
-key 格式与 hash 算法全部 import 上游、不重实现：
+控制面在引擎环境中使用上游实现；独立索引只支持 IndexLayout 指定的固定格式：
 
 - 块 hash 链：vllm ``kv_cache_utils.hash_block_tokens`` +
   ``get_hash_fn_by_name``（仅容器内可用）
@@ -19,11 +19,16 @@ key 格式与 hash 算法全部 import 上游、不重实现：
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import pickle
 import re
 import sys
 from collections import defaultdict
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
+from functools import cached_property
+from typing import Literal
 
 from kvcm.ops.types import IntentInputError
 
@@ -50,7 +55,7 @@ def group_keys_by_rank(keys: list[str]) -> dict[int, list[str]]:
 # 上游 import（首选路径）
 # ---------------------------------------------------------------------------
 
-_UPSTREAM: tuple | bool | None = None  # (KeyMetadata, PoolKey) | False
+_UPSTREAM: tuple | Literal[False] | None = None  # (KeyMetadata, PoolKey) | False
 
 
 def upstream_key_classes() -> tuple | None:
@@ -70,7 +75,7 @@ def upstream_key_classes() -> tuple | None:
                 PoolKey,
             )
         _UPSTREAM = (KeyMetadata, PoolKey)
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional engine may fail during native initialization
         _UPSTREAM = False
     return _UPSTREAM or None
 
@@ -151,6 +156,83 @@ class KeySpec:
             f"@layer_id:{self.layer_id}"
             f"@{self.chunk_hash}"
         )
+
+
+@dataclass(frozen=True)
+class IndexLayout:
+    """D8c: one full-attention group, DP/PCP/DCP/PP rank zero."""
+
+    pool_id: str
+    model_name: str
+    revision: str
+    block_size: int
+    tp_size: int
+    put_step: int = 1
+    with_pcp: bool = True
+
+    def __post_init__(self) -> None:
+        for value in (self.pool_id, self.model_name, self.revision):
+            if not isinstance(value, str) or not value.strip() or value != value.strip():
+                raise ValueError("invalid pool, model or revision")
+        if any(c in self.model_name for c in ",@\r\n") or type(self.with_pcp) is not bool:
+            raise ValueError("invalid object key template")
+        for n in (self.block_size, self.tp_size, self.put_step):
+            if type(n) is not int or n <= 0:
+                raise ValueError("expected positive integer layout dimensions")
+        if self.tp_size % self.put_step:
+            raise ValueError("put_step must divide tp_size")
+
+    @property
+    def slices(self) -> int:
+        return self.tp_size // self.put_step
+
+    @cached_property
+    def layout_id(self) -> str:
+        profile = dict(
+            asdict(self), tenant="default", template="ascend-full-v1",
+            hash="sha256-pickle5", seed="0", extra_keys=None,
+        )
+        wire = json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(wire.encode()).hexdigest()
+
+    def hash_chain(self, tokens: list[int]) -> list[bytes]:
+        """vLLM sha256 + hash_block_tokens, pinned protocol 5. Never unpickle input."""
+        if not isinstance(tokens, list) or any(
+            type(t) is not int or not 0 <= t < 2**31 for t in tokens
+        ):
+            raise ValueError("invalid token_ids")
+        parent = hashlib.sha256(pickle.dumps("0", protocol=5)).digest()
+        chain = []
+        b = self.block_size
+        for end in range(b, len(tokens) + 1, b):
+            block = (parent, tuple(tokens[end-b:end]), None)
+            parent = hashlib.sha256(pickle.dumps(block, protocol=5)).digest()
+            chain.append(parent)
+        return chain
+
+    @cached_property
+    def _prefixes(self) -> tuple[str, ...]:
+        return tuple(
+            KeySpec(self.model_name, "", r).to_string().replace(
+                "@pcp:0", "@pcp:0" if self.with_pcp else ""
+            )
+            for r in range(self.slices)
+        )
+
+    def physical_key(self, digest: bytes, slice_idx: int) -> str:
+        if type(digest) is not bytes or len(digest) != 32:
+            raise ValueError("expected full digest")
+        if type(slice_idx) is not int or not 0 <= slice_idx < self.slices:
+            raise ValueError("invalid slice")
+        return self._prefixes[slice_idx] + digest.hex()
+
+    def parse_object_key(self, key: str) -> tuple[bytes, int]:
+        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key[-64:]):
+            raise ValueError("invalid pool digest")
+        digest, rank = bytes.fromhex(key[-64:]), parse_key_rank(key)
+        if self.physical_key(digest, rank) != key:
+            raise ValueError("foreign or noncanonical object key")
+        return digest, rank
 
 
 _WARNED_MIRROR = False

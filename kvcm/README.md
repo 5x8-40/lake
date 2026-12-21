@@ -9,7 +9,7 @@ KV 管理控制面：独立于推理引擎与 KV 池的第三进程。使命两�
 | 平面 | 职责 | 状态 | 文档 |
 |---|---|---|---|
 | **控制面**（Control Plane） | **执行**：八项操作 copy / move / keepalive / pin / demote / promote / retain / remove、核验、记账、事件发布 | 已实现（copy 通，其余随能力接线） | [D1](design/D1-router-scheduling.md) / [D2](design/D2-kv-operations.md) / [D9](design/D9-kv-services.md) |
-| **管理面**（Management Plane） | **决策**：请求选路、会话保留、KV 放置、扩缩容 | 设计稿（D8 系列） | [D8](design/D8-joint-scheduling.md) / [D8a](design/D8a-scheduling-algorithms.md) / [D8b](design/D8b-scheduling-sequences.md) / [D8c](design/D8c-shared-pool-index.md) |
+| **管理面**（Management Plane） | **决策**：请求选路、会话保留、KV 放置、扩缩容 | 共享池只读索引可独立运行，调度策略仍在设计 | [D8](design/D8-joint-scheduling.md) / [D8a](design/D8a-scheduling-algorithms.md) / [D8b](design/D8b-scheduling-sequences.md) / [D8c](design/D8c-shared-pool-index.md) |
 
 **部署形态是另一层**，不影响归属：管理面可以独立进程、可以嵌入 Router、也可以和控制面同进程。控制面不做选路、不做扩缩、不持有前缀索引——那些是管理面的事。
 
@@ -34,7 +34,38 @@ KV 管理控制面：独立于推理引擎与 KV 池的第三进程。使命两�
 | **demo 记录** | [demo/](demo/README.md) | precopy 预热验证（**copy** 端到端，vllm-ascend + Mooncake 实测通过）；另有 soft pin 真机实验（[EXPERIMENTS.md](demo/EXPERIMENTS.md)） |
 | **登记处** | [summary.md](summary.md) | 设计决策 D / 潜在问题 P / 工程项 E 全状态总表 |
 
-> **控制面 vs 管理面**：kvcm 当前只有**控制面**（D1/D2/D9：KV 执行、核验、记账、发布）；**管理面**是调度（D8），负责请求/KV/扩缩决策。管理面可以是独立组件，也可以嵌入 Router；控制面只执行 intent，不做选路、不做扩缩、不持有前缀索引。
+## 启动共享池索引
+
+在 `kvcm/` 下用 Python 3.12 运行。示例只监听本机，在没有 Master 和引擎时也能查空表。进程不加载 vLLM、Store 写客户端或任务账本。
+
+```bash
+python -m pip install -r requirements-index.txt
+python -m kvcm.index_service --config scripts/index.example.json --port 8181
+```
+
+另开终端验证。下面为方便试用从 `/status` 取指纹；接入 Router 时应按双方约定的 `IndexLayout.layout_id` 校验配置。
+
+```bash
+url=http://127.0.0.1:8181
+layout=$(curl -fsS "$url/status" | python -c 'import json,sys; print(json.load(sys.stdin)["layout_id"])')
+curl -fsS "$url/query" -H 'Content-Type: application/json' -d \
+  "{\"decision_id\":\"d1\",\"layout_id\":\"$layout\",\"candidates\":[{\"instance_id\":\"i0\",\"generation\":\"1\"}],\"token_ids\":[1,2,3,4]}"
+```
+
+- **查询。** [D8c §6.2](design/D8c-shared-pool-index.md) 的 `/query_by_hash` 用 `seq_hashes` 替换 `token_ids`，每块为 64 个小写十六进制字符。上限 2 MiB、1024 满块、64 个候选、`块数 × 候选数 × 切片数 ≤ 524288`。HTTP 400 参数错误、409 布局不符、413 超限、503 未就绪或视图失效；具体原因见 `error.code`。Router 自行选路；返回的 `remote` 不会发起复制。
+- **信号源。** 修改[样例](scripts/index.example.json)匹配实际模型名、版本、块长、TP、`put_step`、是否含 `@pcp:0`。引擎使用 `sha256`、`PYTHONHASHSEED=0`、无附加键。Mooncake v0.3.13.post1 需在构建和运行时打开 KV 事件，保留 `object_key`，配置对应的 `master_pub`、`backend_id` 和只读 Admin 地址。`ready_pubs` 是 KVCM 补发端点映射，无补发时填 `{}`。
+- **目录。** `slot` 稳定且唯一，`endpoints` 按切片顺序填 Admin 返回的 DRAM `transport_endpoint_`，其他已确认可复制的源段填 `external`。换实例更新 `generation` 和 `directory_epoch`，切主更新 `master_epoch` 及地址。替换配置后给两个进程分别发 `SIGHUP`，切空表重新定位；加载失败返回 503，修复后再次发信号。布局、容量和预算调整需重启。
+- **预算与观察。** 双副本用同一配置、不同端口或主机。`limits` 的 keys/s、GET/s、bytes/s、在途数按全池填写，按 `replicas` 静态平分；每次预扣编码请求行和响应体上限，成功后按实际体积返还。`sample_every` 每隔多少次非空查询异步抽查一次，0 关闭。`/live` 检查进程，`/ready` 表示能查询（含冷表），`/status` 看版本、记录数、事件断档、队列、丢弃与核验计数。只在受信内网开放接口。
+
+```bash
+# 两个真实 HTTP 副本 + 模拟 Master、Admin 和 READY 端点
+python -m pip install -r requirements-dev.txt
+python -m pytest tests/test_index_service.py -q
+# Linux 单副本，8 候选、8 切片、每次 32 块；可加 --clients 8
+python -m scripts.bench_index --entries 1000000 --requests 2000
+```
+
+基准逐片写满后读取进程 RSS。每块轮换切片来源，随机取连续块；每个线程预热 50 次。分别计内核调用和本机长连接从发送请求到接收完整响应的耗时。客户端与服务共用 Python 进程，未叠加事件流或在线 Admin 负载。
 
 ## 目录结构
 
