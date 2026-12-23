@@ -53,6 +53,7 @@ curl -fsS "$url/query" -H 'Content-Type: application/json' -d \
 ```
 
 - **查询。** [D8c §6.2](design/D8c-shared-pool-index.md) 的 `/query_by_hash` 用 `seq_hashes` 替换 `token_ids`，每块为 64 个小写十六进制字符。上限 2 MiB、1024 满块、64 个候选、`块数 × 候选数 × 切片数 ≤ 524288`。HTTP 400 参数错误、409 布局不符、413 超限、503 未就绪或视图失效；具体原因见 `error.code`。Router 自行选路；返回的 `remote` 不会发起复制。
+- **只算长度。** 两个入口均可传 `"include_ranges": false`，池前缀中断后停止扫描，热键抽样只覆盖已扫描的块。此时 `ranges: []` 表示没有请求差集。要查缺片或触发下游预热，使用默认完整模式。
 - **信号源。** 修改[样例](scripts/index.example.json)匹配实际模型名、版本、块长、TP、`put_step`、是否含 `@pcp:0`。引擎使用 `sha256`、`PYTHONHASHSEED=0`、无附加键。Mooncake v0.3.13.post1 需在构建和运行时打开 KV 事件，保留 `object_key`，配置对应的 `master_pub`、`backend_id` 和只读 Admin 地址。`ready_pubs` 是 KVCM 补发端点映射，无补发时填 `{}`。
 - **目录。** `slot` 稳定且唯一，`endpoints` 按切片顺序填 Admin 返回的 DRAM `transport_endpoint_`，其他已确认可复制的源段填 `external`。换实例更新 `generation` 和 `directory_epoch`，切主更新 `master_epoch` 及地址。替换配置后给两个进程分别发 `SIGHUP`，切空表重新定位；加载失败返回 503，修复后再次发信号。布局、容量和预算调整需重启。
 - **预算与观察。** 双副本用同一配置、不同端口或主机。`limits` 的 keys/s、GET/s、bytes/s、在途数按全池填写，按 `replicas` 静态平分；每次预扣编码请求行和响应体上限，成功后按实际体积返还。`sample_every` 每隔多少次非空查询异步抽查一次，0 关闭。`/live` 检查进程，`/ready` 表示能查询（含冷表），`/status` 看版本、记录数、事件断档、队列、丢弃与核验计数。只在受信内网开放接口。
@@ -63,9 +64,11 @@ python -m pip install -r requirements-dev.txt
 python -m pytest tests/test_index_service.py -q
 # Linux 单副本，8 候选、8 切片、每次 32 块；可加 --clients 8
 python -m scripts.bench_index --entries 1000000 --requests 2000
+# 256 块请求在命中 2 块后分叉，比较完整响应和只算长度
+python -m scripts.bench_index --entries 50000 --blocks 256 --hit-blocks 2 --requests 350
 ```
 
-基准逐片写满后读取进程 RSS。每块轮换切片来源，随机取连续块；每个线程预热 50 次。分别计内核调用和本机长连接从发送请求到接收完整响应的耗时。客户端与服务共用 Python 进程，未叠加事件流或在线 Admin 负载。
+基准按真实链式算法生成成对共享前半段的合成 token 请求，逐块轮换切片来源，填充后读取进程 RSS。固定抽取最多 32 对分支，各线程预热 50 次后，分别测内核、`/query_by_hash` 和 `/query` 长连接往返时间。`serial_p50_ms` 单独测串行 JSON 解码、输入准备与查询、响应编码；`kernel_only` 是用预计算摘要独立重放的内核时间，不参与加总。客户端与服务共用 Python 进程，不含事件流或在线 Admin 负载。用相同脚本对比旧版时，设置 `PYTHONPATH` 指向旧仓的 `kvcm/`，运行 `python scripts/bench_index.py --full-only` 并保持其余参数一致。
 
 ## 目录结构
 

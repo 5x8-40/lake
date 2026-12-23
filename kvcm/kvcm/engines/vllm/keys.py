@@ -26,6 +26,7 @@ import pickle
 import re
 import sys
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, fields
 from functools import cached_property
 from typing import Literal
@@ -197,18 +198,37 @@ class IndexLayout:
 
     def hash_chain(self, tokens: list[int]) -> list[bytes]:
         """vLLM sha256 + hash_block_tokens, pinned protocol 5. Never unpickle input."""
-        if not isinstance(tokens, list) or any(
-            type(t) is not int or not 0 <= t < 2**31 for t in tokens
-        ):
+        return list(self.iter_hashes(tokens))
+
+    def iter_hashes(self, tokens: list[int]) -> Iterator[bytes]:
+        """Validate even the unvisited tail; defer hashing until the index probes."""
+        if not self._valid_tokens(tokens):
             raise ValueError("invalid token_ids")
+        return self._hash_batches(tokens)
+
+    @staticmethod
+    def _valid_tokens(tokens: list[int]) -> bool:
+        if not isinstance(tokens, list):
+            return False
+        for t in tokens:
+            if type(t) is not int or not 0 <= t < 2**31:
+                return False
+        return True
+
+    def _hash_batches(self, tokens: list[int]) -> Iterator[bytes]:
         parent = hashlib.sha256(pickle.dumps("0", protocol=5)).digest()
-        chain = []
         b = self.block_size
-        for end in range(b, len(tokens) + 1, b):
-            block = (parent, tuple(tokens[end-b:end]), None)
-            parent = hashlib.sha256(pickle.dumps(block, protocol=5)).digest()
-            chain.append(parent)
-        return chain
+        blocks = len(tokens) // b
+        start, batch_size = 0, 8
+        while start < blocks:
+            stop = min(blocks, start + batch_size)
+            batch = []
+            for i in range(start, stop):
+                block = (parent, tuple(tokens[i * b : (i + 1) * b]), None)
+                parent = hashlib.sha256(pickle.dumps(block, protocol=5)).digest()
+                batch.append(parent)
+            yield from batch
+            start, batch_size = stop, min(512, batch_size * 2)
 
     @cached_property
     def _prefixes(self) -> tuple[str, ...]:

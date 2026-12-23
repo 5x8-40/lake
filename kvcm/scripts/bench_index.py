@@ -1,7 +1,6 @@
 """Linux synthetic benchmark: python -m scripts.bench_index --entries 1000000."""
 
 import argparse
-import hashlib
 import http.client
 import json
 import math
@@ -10,9 +9,11 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import msgspec
 
+from kvcm.api.index_http import Request
 from kvcm.engines.vllm.keys import IndexLayout
 from kvcm.index.budget import Limits
 from kvcm.index.config import Snapshot, TableConfig, monotonic_ms
@@ -28,8 +29,12 @@ def rss() -> int:
     raise RuntimeError("Linux VmRSS unavailable")
 
 
-def digest(i: int) -> bytes:
-    return hashlib.sha256(i.to_bytes(8, "big")).digest()
+def tokens(branch: int, blocks: int, block_size: int) -> list[int]:
+    """Each pair of prompts shares the first half, then diverges."""
+    ids = list(range(block_size)) * blocks
+    ids[0] = branch // 2
+    ids[(blocks // 2) * block_size] = branch
+    return ids
 
 
 def percentiles(samples: list[int]) -> dict[str, float]:
@@ -40,7 +45,15 @@ def percentiles(samples: list[int]) -> dict[str, float]:
     }
 
 
-def run(entries: int, blocks: int, requests: int, clients: int, slices: int) -> None:
+def run(
+    entries: int,
+    blocks: int,
+    requests: int,
+    clients: int,
+    slices: int,
+    hit_blocks: int,
+    full_only: bool,
+) -> None:
     layout = IndexLayout("bench", "full", "v1", 128, slices)
     members = tuple(
         IndexInstance(str(i), "1", i, tuple(f"{i}:{r}" for r in range(slices)))
@@ -66,15 +79,23 @@ def run(entries: int, blocks: int, requests: int, clients: int, slices: int) -> 
     snapshots = [
         [Snapshot(monotonic_ms(), (ep,)) for ep in inst.endpoints] for inst in members
     ]
-    for i in range(entries):
-        d = digest(i)
-        for r in range(slices):
-            ticket = table.touch_unknown(key, d, r, 1)
-            # All slices exist. Change the source every block to avoid trivial range merging.
-            if not table.apply_slice_snapshot(
-                key, d, r, ticket, snapshots[(i + r) % 8][r]
-            ):
-                raise RuntimeError("unexpected stale write")
+    inserted = complete = 0
+    while inserted < entries:
+        chain = layout.hash_chain(tokens(complete, blocks, layout.block_size))
+        first = blocks // 2 if complete % 2 else 0
+        end = min(blocks, first + entries - inserted)
+        for j in range(first, end):
+            d = chain[j]
+            for r in range(slices):
+                ticket = table.touch_unknown(key, d, r, 1)
+                # Rotate sources by depth so ranges do not collapse into one.
+                if not table.apply_slice_snapshot(
+                    key, d, r, ticket, snapshots[(j + r) % 8][r]
+                ):
+                    raise RuntimeError("unexpected stale write")
+        inserted += end - first
+        if end == blocks:
+            complete += 1
     used = rss()
     assert table.stats()["entries"] == entries
     print(
@@ -95,11 +116,19 @@ def run(entries: int, blocks: int, requests: int, clients: int, slices: int) -> 
         "layout_id": key,
         "candidates": [{"instance_id": i, "generation": g} for i, g in targets],
     }
-    replica.ready = True
-    server = threading.Thread(target=replica.http.serve_forever)
-    server.start()
+    # Precompute identical inputs outside the timed region for every path/version.
+    cases = []
+    pairs = (complete + 1) // 2
+    for pair in random.Random(42).sample(range(pairs), min(32, pairs)):
+        for branch in range(2 * pair, min(2 * pair + 2, complete)):
+            ids = tokens(branch, blocks, layout.block_size)
+            if hit_blocks < blocks:
+                ids[(hit_blocks + 1) * layout.block_size - 1] += 1
+            cases.append((ids, layout.hash_chain(ids)))
 
-    def measure(worker: int, http_mode: bool) -> list[int]:
+    def measure(
+        worker: int, path: str, bodies: list[bytes], options: dict[str, Any]
+    ) -> list[int]:
         conn = http.client.HTTPConnection(
             "127.0.0.1", replica.http.server_port, timeout=10
         )
@@ -107,17 +136,13 @@ def run(entries: int, blocks: int, requests: int, clients: int, slices: int) -> 
         samples = []
         try:
             for it in range(requests + 50):
-                pos = rng.randrange(entries - blocks + 1)
-                seq = [digest(i) for i in range(pos, pos + blocks)]
-                if http_mode:
-                    body = msgspec.json.encode(
-                        {**base, "seq_hashes": [d.hex() for d in seq]}
-                    )
+                pos = rng.randrange(len(cases))
+                if path != "Query":
                     before = time.perf_counter_ns()
                     conn.request(
                         "POST",
-                        "/query_by_hash",
-                        body,
+                        path,
+                        bodies[pos],
                         {"Content-Type": "application/json"},
                     )
                     response = conn.getresponse()
@@ -127,32 +152,83 @@ def run(entries: int, blocks: int, requests: int, clients: int, slices: int) -> 
                     result = msgspec.json.decode(data)
                 else:
                     before = time.perf_counter_ns()
-                    result = table.query(key, seq, targets)
+                    result = table.query(key, cases[pos][1], targets, **options)
                     elapsed = time.perf_counter_ns() - before
-                assert result["pool_prefix_tokens"] == blocks * 128
+                assert result["pool_prefix_tokens"] == hit_blocks * layout.block_size
+                assert bool(result["candidates"][0]["ranges"]) == (not options)
                 if it >= 50:
                     samples.append(elapsed)
         finally:
             conn.close()
         return samples
 
+    def profile(
+        path: str, bodies: list[bytes], options: dict[str, Any]
+    ) -> dict[str, float]:
+        """Single-thread stage medians, separate from concurrent latency."""
+        timings: dict[str, list[int]] = {
+            "decode": [],
+            "prepare_and_query": [],
+            "encode": [],
+            "kernel_only": [],
+        }
+        for i in range(200):
+            pos = i % len(bodies)
+            body = bodies[pos]
+            t0 = time.perf_counter_ns()
+            req = msgspec.json.decode(body, type=Request)
+            t1 = time.perf_counter_ns()
+            code, result = replica.http.query(path, req)
+            t2 = time.perf_counter_ns()
+            msgspec.json.encode(result)
+            t3 = time.perf_counter_ns()
+            # Independent replay on precomputed hashes, not an additive stage.
+            table.query(key, cases[pos][1], targets, **options)
+            t4 = time.perf_counter_ns()
+            assert code == 200
+            if i >= 20:
+                for times, elapsed in zip(
+                    timings.values(), (t1 - t0, t2 - t1, t3 - t2, t4 - t3)
+                ):
+                    times.append(elapsed)
+        return {k: percentiles(v)["p50"] for k, v in timings.items()}
+
+    replica.ready = True
+    server = threading.Thread(target=replica.http.serve_forever)
+    server.start()
     try:
         with ThreadPoolExecutor(clients) as pool:
-            for http_mode in (False, True):
-                runs = list(pool.map(measure, range(clients), [http_mode] * clients))
-                print(
-                    json.dumps(
-                        {
-                            "path": "HTTP" if http_mode else "Query",
-                            "blocks": blocks,
-                            "candidates": 8,
-                            "clients": clients,
-                            "samples": clients * requests,
-                            "ms": percentiles([t for run in runs for t in run]),
-                        }
-                    ),
-                    flush=True,
-                )
+            for full in [True] if full_only else [True, False]:
+                # Omit the optional parameter to benchmark an unmodified older service.
+                options = {} if full else {"include_ranges": False}
+                for path in ("Query", "/query_by_hash", "/query"):
+                    bodies = []
+                    info: dict[str, Any] = {
+                        "path": path,
+                        "blocks": blocks,
+                        "hit_blocks": hit_blocks,
+                        "include_ranges": full,
+                        "candidates": 8,
+                        "clients": clients,
+                        "samples": clients * requests,
+                    }
+                    if path != "Query":
+                        for ids, seq in cases:
+                            payload = (
+                                {"token_ids": ids}
+                                if path == "/query"
+                                else {"seq_hashes": [d.hex() for d in seq]}
+                            )
+                            bodies.append(
+                                msgspec.json.encode({**base, **options, **payload})
+                            )
+                        info["serial_p50_ms"] = profile(path, bodies, options)
+                    futures = [
+                        pool.submit(measure, i, path, bodies, options)
+                        for i in range(clients)
+                    ]
+                    info["ms"] = percentiles([t for f in futures for t in f.result()])
+                    print(json.dumps(info), flush=True)
     finally:
         replica.http.shutdown()
         replica.http.server_close()
@@ -169,9 +245,18 @@ if __name__ == "__main__":
     )
     parser.add_argument("--clients", type=int, default=1)
     parser.add_argument("--slices", type=int, default=8)
+    parser.add_argument(
+        "--hit-blocks", type=int, help="diverge after k matching blocks"
+    )
+    parser.add_argument(
+        "--full-only", action="store_true", help="also works against pre-cursor code"
+    )
     args = parser.parse_args()
+    if args.hit_blocks is None:
+        args.hit_blocks = args.blocks
     if (
-        min(vars(args).values()) <= 0
+        min(args.blocks, args.requests, args.clients, args.slices) <= 0
+        or not 0 <= args.hit_blocks <= args.blocks
         or args.blocks > min(1024, args.entries)
         or args.clients > 128
         or args.slices > 64

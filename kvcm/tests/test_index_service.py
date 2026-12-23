@@ -1,11 +1,13 @@
 """Real TCP/HTTP and ZMQ. No engine, Master or fixed ports required."""
 
+import hashlib
 import http.client
 import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import msgspec
@@ -155,11 +157,33 @@ def test_two_replicas(tmp_path):
 
         a, b = replicas
         assert query(a)["pool_prefix_tokens"] == 0 and not calls
+        long_tokens = {**base, "token_ids": list(range(1024)), "include_ranges": False}
+        with (
+            patch("kvcm.engines.vllm.keys.hashlib", wraps=hashlib) as hasher,
+            patch.object(a.http, "sample") as sampled,
+        ):
+            short = request(a, "/query", long_tokens)
+            assert short["pool_prefix_tokens"] == 0
+            assert hasher.sha256.call_count == 9  # root + first batch, not 512 blocks
+        assert sampled.call_args.args[1] == layout.hash_chain([0, 1])
+        for endpoint, bad_tail in (
+            ("/query", {**long_tokens, "token_ids": [*range(1024), -1]}),
+            ("/query_by_hash", {**base, "seq_hashes": ["0" * 64, "bad"]}),
+        ):
+            response = request(a, endpoint, {**bad_tail, "include_ranges": False}, 400)
+            assert response["error"]["code"] == "INVALID_ARGUMENT"
+        for full in (True, False):
+            with patch.object(a.table, "query", side_effect=StaleView):
+                response = request(
+                    a, "/query", {**by_tokens, "include_ranges": full}, 503
+                )
+                assert response["error"]["code"] == "STALE_VIEW"
         for field, bad, code, reason in (
             ("layout_id", "other", 409, "LAYOUT_MISMATCH"),
             ("seq_hashes", ["0" * 16], 400, "INVALID_ARGUMENT"),
             ("seq_hashes", ["a" * 64] * 1025, 413, "SIZE_LIMIT"),
             ("candidates", [], 400, "INVALID_ARGUMENT"),
+            ("include_ranges", 0, 400, "INVALID_ARGUMENT"),
         ):
             assert (
                 request(a, "/query_by_hash", {**by_hash, field: bad}, code)["error"][
@@ -212,6 +236,14 @@ def test_two_replicas(tmp_path):
         key = layout.physical_key(digests[1], 1)
         emit("removed", [key])
         wait_until(lambda: all(query(r)["pool_prefix_tokens"] == 2 for r in replicas))
+        full_result = query(a)
+        assert full_result["candidates"][0]["ranges"][-1]["start"] == 2
+        for endpoint, body in (("/query", by_tokens), ("/query_by_hash", by_hash)):
+            assert request(a, endpoint, {**body, "include_ranges": True}) == full_result
+            assert request(a, endpoint, {**body, "include_ranges": False}) == {
+                **full_result,
+                "candidates": [{**c, "ranges": []} for c in full_result["candidates"]],
+            }
 
         # Use the production EventPublisher with wire-compatible vLLM stand-ins.
         pub = EventPublisher(

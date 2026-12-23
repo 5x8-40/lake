@@ -3,7 +3,7 @@
 import itertools
 import threading
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -293,9 +293,11 @@ class IndexTable:
     def query(
         self,
         layout_id: str,
-        seq_hashes: Sequence[bytes],
+        seq_hashes: Iterable[bytes],
         candidates: Sequence[tuple[str, str]],
         now_ms: int | None = None,
+        *,
+        include_ranges: bool = True,
     ) -> dict[str, Any]:
         self._check_layout(layout_id)
         view = self._view
@@ -320,6 +322,7 @@ class IndexTable:
             self.layout.slices,
             self.layout.block_size,
             now,
+            include_ranges=include_ranges,
         )
         if view is not self._view or (
             deadline is not None and self.clock() >= deadline

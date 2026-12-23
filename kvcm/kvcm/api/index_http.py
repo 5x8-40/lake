@@ -3,7 +3,7 @@
 import re
 import threading
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -28,6 +28,14 @@ class Request(msgspec.Struct, forbid_unknown_fields=True):
     candidates: list[Candidate]
     token_ids: list[int] | msgspec.UnsetType = msgspec.UNSET
     seq_hashes: list[str] | msgspec.UnsetType = msgspec.UNSET
+    include_ranges: bool = True
+
+
+def _record_scanned(digests: Iterable[bytes], scanned: list[bytes]) -> Iterator[bytes]:
+    """Sampling must not force the rest of a lazy prefix chain."""
+    for digest in digests:
+        scanned.append(digest)
+        yield digest
 
 
 class IndexHTTP(ThreadingHTTPServer):
@@ -83,21 +91,30 @@ class IndexHTTP(ThreadingHTTPServer):
             count = len(req.seq_hashes)
         if count > _MAX_BLOCKS or count * len(targets) * layout.slices > 524288:
             return 413, {"error": {"code": "SIZE_LIMIT"}}
+        chain: Iterable[bytes]
         if req.token_ids is not msgspec.UNSET:
-            chain = layout.hash_chain(req.token_ids)
+            chain = layout.iter_hashes(req.token_ids)
         else:
             assert req.seq_hashes is not msgspec.UNSET
             if not all(_DIGEST.fullmatch(h) for h in req.seq_hashes):
                 raise ValueError("noncanonical digest")
-            chain = [bytes.fromhex(h) for h in req.seq_hashes]
+            chain = map(bytes.fromhex, req.seq_hashes)
+        scanned: list[bytes] = []
+        if req.include_ranges:
+            scanned = list(chain)
+            chain = scanned
+        elif self.sample:
+            chain = _record_scanned(chain, scanned)
         if not self.ready():
             return 503, {"error": {"code": "NOT_READY"}}
         view_id = self.table.view_id
-        result = self.table.query(req.layout_id, chain, targets)
+        result = self.table.query(
+            req.layout_id, chain, targets, include_ranges=req.include_ranges
+        )
         if view_id != self.table.view_id or not self.ready():
             raise StaleView()
-        if self.sample and chain:
-            self.sample(view_id, chain)
+        if self.sample and scanned:
+            self.sample(view_id, scanned)
         return 200, result
 
 

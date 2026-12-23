@@ -129,8 +129,12 @@ struct Slice {
 #### `Evict(shard_id, budget) → 回收块数`
 `shard_id` 属于当前布局和视图，`budget` 限制检查的槽数。优先回收所有切片都过期或未知的块，其余按 CLOCK 扫描：遇到访问标记就清位跳过，否则回收。只释放索引内存，Store 副本不变。同键重建时 `entry_id` 单调递增，旧回包即使修订号相同也写不进来。
 
-### 5.2 `Query(layout_id, seq_hashes, candidates, now_ms)`
-固定当前视图，按本进程的单调时钟 `now_ms` 过滤记录。每块点查一次，未建槽、`view_id` 不符或 `now_ms ≥ expires_at_ms` 的片按未知算。对 `C` 个候选逐片展开结果的成本为 `O(n × F × C)`。
+### 5.2 `Query(layout_id, seq_hashes, candidates, now_ms, *, include_ranges=True)`
+固定当前视图，按本进程的单调时钟 `now_ms` 过滤记录。每块点查一次，未建槽、`view_id` 不符或 `now_ms ≥ expires_at_ms` 的片按未知算。
+
+借鉴 Conductor `PrefixCacheTable::Query` 的连续游标，用两个 64 位实例掩码表示从头至今仍然连续的候选。初始只包含代次匹配的槽。每块先检查池中是否每片都有 DRAM；齐全时，`active_local &= 所有片 present 的交集`，`active_fillable &= 所有片 known 的交集`。后者成立是因为已知缺片的目标可从池中补齐，未知位置则不能算可补。候选第一次退出时记录当前块起点，未退出的取池前缀长度。
+
+仅长度模式（`include_ranges=false`）在池首次缺片时结束；即使所有候选提前退出，也要继续算池前缀。每个候选在两个掩码中各退出至多一次，扫描 `k` 块的匹配成本为 `O(k × F + C)`。默认完整模式继续逐块生成区间，最坏 `O(n × F × C)`，中间断开不影响后续差集。
 
 设 `U` 为全部 `F` 片，`P`、`D` 分别为池内确认有、确认无可用 DRAM 的片，`M` 为有盘或 NoF 的片。对每个候选，`L` 为目标已有的片，`A` 为确认目标缺失的片。每块计算：
 
@@ -185,10 +189,10 @@ unknown    = U − (L ∪ remote ∪ media_only ∪ missing)
 
 ### 6.2 只读接口与路由
 
-`api/index_http.py` 提供两个 JSON POST 入口。`/query` 在表外把 token 转成摘要链；`/query_by_hash` 接收从首块开始的完整摘要，每项 64 个十六进制字符。两者只调用 `Query`。响应中的 `master_epoch` 和 `directory_epoch` 来自查询固定的目录，跨进程不比较本地 `view_id`。
+`api/index_http.py` 提供两个 JSON POST 入口。`/query` 在表外把 token 转成摘要链；`/query_by_hash` 接收从首块开始的完整摘要，每项 64 个十六进制字符。两种模式均先校验全部输入。仅长度的 `/query` 按需生成摘要，首批 8 块，随后倍增至每批最多 512 块，早停后不再计算下一批。热键抽样仅提交实际扫描的摘要。响应中的 `master_epoch` 和 `directory_epoch` 来自查询固定的目录，跨进程不比较本地 `view_id`。
 
 ```text
-请求：{decision_id, layout_id, candidates: [{instance_id, generation}],
+请求：{decision_id, layout_id, candidates: [{instance_id, generation}], include_ranges?: bool,
        token_ids: int[] 或 seq_hashes: hex[]}
 响应：{decision_id, layout_id, master_epoch, directory_epoch, block_size, slice_count,
        pool_prefix_tokens, candidates: [{instance_id, generation, status,
@@ -196,7 +200,7 @@ unknown    = U − (L ∪ remote ∪ media_only ∪ missing)
        remote, unknown, missing, media_only, disk, local_disk, nof}]}]}
 ```
 
-候选按请求顺序返回，代次不符时 `status=generation_mismatch`，该候选全未知；正常为 `ok`。`ranges` 合并掩码相同的相邻块，区间 `[start,end)` 从 0 开始。十六进制掩码的最低位是切片 0。后三个介质掩码独立于位置分类。
+候选按请求顺序返回，代次不符时 `status=generation_mismatch`，该候选全未知；正常为 `ok`。`ranges` 合并掩码相同的相邻块，区间 `[start,end)` 从 0 开始。十六进制掩码的最低位是切片 0。后三个介质掩码独立于位置分类。`include_ranges` 省略或为 `true` 时返回完整差集；为 `false` 时每个候选的 `ranges` 固定为 `[]`，表示未请求差集，不能据此判定无需预热。
 
 Router 在总计 3 ms 内查首选，必要时切一次备。只用符合当前决策、布局、主身份和目录版本的一份结果。超时或两份都不可用时，按健康和负载直通，跳过预热。
 

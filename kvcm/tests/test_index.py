@@ -1,5 +1,7 @@
 """D8c core contracts, independent of network, inference engine and wall time."""
 
+import hashlib
+import pickle
 import random
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -196,12 +198,14 @@ def test_clock_and_concurrent_cas():
     assert sum(wins) == 1
 
 
-def test_query_rechecks_expiry_and_retired_view():
+@pytest.mark.parametrize("full", [True, False])
+def test_query_rechecks_expiry_and_retired_view(full):
     t = table()
     put(t, D, 0, Snapshot(10, ("a0",)))
+    put(t, D, 1, Snapshot(10, ("a1",)))
     t.clock = lambda: 110
     with pytest.raises(StaleView):
-        t.query(ID, [D], TARGETS, 109)
+        t.query(ID, [D], TARGETS, 109, include_ranges=full)
     t.clock = lambda: 10
 
     class SwitchingChain(list):
@@ -214,8 +218,22 @@ def test_query_rechecks_expiry_and_retired_view():
             yield D
 
     with pytest.raises(StaleView):
-        t.query(ID, SwitchingChain(), TARGETS)
+        t.query(ID, SwitchingChain(), TARGETS, include_ranges=full)
     assert read(t)["unknown"] == "0x3"
+
+
+def test_deadline_after_pool_gap_matters_only_for_requested_ranges():
+    t = table()
+    seq = LAYOUT.hash_chain(list(range(6)))
+    for r in range(2):
+        put(t, seq[0], r, Snapshot(10, (f"a{r}",)))
+        put(t, seq[2], r, Snapshot(10, error="OBJECT_NOT_FOUND"))
+    t.clock = lambda: 20  # short negative TTL expires while scanning the tail
+    with pytest.raises(StaleView):
+        t.query(ID, seq, TARGETS, 19)
+    short = t.query(ID, seq, TARGETS, 19, include_ranges=False)
+    assert short["pool_prefix_tokens"] == 2
+    assert short == lengths_only(t.query(ID, seq, TARGETS, 20))
 
 
 def test_partial_miss_blocks_fill_but_not_pool():
@@ -228,6 +246,92 @@ def test_partial_miss_blocks_fill_but_not_pool():
     assert result["candidates"][0]["fillable_prefix_tokens"] == 0
     assert result["candidates"][1]["fillable_prefix_tokens"] == 2
     assert result["candidates"][0]["ranges"][0]["unknown"] == "0x2"
+
+
+def lengths_only(result):
+    return {**result, "candidates": [{**c, "ranges": []} for c in result["candidates"]]}
+
+
+def test_long_shared_branches_and_middle_hole():
+    t = table(1024)
+    tokens = list(range(1024))
+    parent = hashlib.sha256(pickle.dumps("0", protocol=5)).digest()
+    reference = []
+    for i in range(0, len(tokens), 2):
+        parent = hashlib.sha256(
+            pickle.dumps((parent, tuple(tokens[i : i + 2]), None), protocol=5)
+        ).digest()
+        reference.append(parent)
+    assert LAYOUT.hash_chain(tokens) == reference
+    fork = LAYOUT.hash_chain(tokens[:512] + [42, 43] + tokens[514:])
+    assert fork[:256] == reference[:256] and fork[256] != reference[256]
+    for key in reference + fork[259:]:
+        for r in range(2):
+            put(t, key, r, Snapshot(10, (f"a{r}",)))
+
+    targets = [*reversed(TARGETS), ("stale", "2")]
+    for seq, depth in ((reference, 512), (fork, 256), ([], 0)):
+        full = t.query(ID, seq, targets)
+        assert full == t.query(ID, seq, targets, include_ranges=True)
+        assert full["pool_prefix_tokens"] == depth * 2
+        b, a, stale = full["candidates"]
+        assert a["local_prefix_tokens"] == b["fillable_prefix_tokens"] == depth * 2
+        assert stale["status"] == "generation_mismatch"
+        assert stale["local_prefix_tokens"] == stale["fillable_prefix_tokens"] == 0
+        if seq == fork:
+            assert [
+                (x["start"], x["end"], x["unknown"], x["remote"]) for x in b["ranges"]
+            ] == [
+                (0, 256, "0x0", "0x3"),
+                (256, 259, "0x3", "0x0"),
+                (259, 512, "0x0", "0x3"),
+            ]
+        it = iter(seq)
+        assert t.query(ID, it, targets, include_ranges=False) == lengths_only(full)
+        assert list(it) == seq[depth + 1 :]
+
+
+def test_lengths_continue_pool_after_all_candidates_exit():
+    t = table()
+    seq = LAYOUT.hash_chain(list(range(10)))
+    for j, key in enumerate(seq):
+        for r in range(2):
+            put(t, key, r, Snapshot(10, ("external",)))
+        if j == 0:
+            for inst in (A, B):
+                assert t.invalidate_slice(ID, key, 1, t.view_id, inst.slot)
+    result = t.query(ID, seq, TARGETS, include_ranges=False)
+    assert result["pool_prefix_tokens"] == 10
+    assert all(c["fillable_prefix_tokens"] == 0 for c in result["candidates"])
+    assert result == lengths_only(t.query(ID, seq, TARGETS))
+
+
+def test_all_64_slots_exit_at_different_depths():
+    members = tuple(
+        IndexInstance(str(i), "1", i, (f"{i}:0", f"{i}:1")) for i in range(64)
+    )
+    t = IndexTable(
+        LAYOUT, Directory("m", "d", members), TableConfig(128, 100, 10, 1), lambda: 10
+    )
+    seq = LAYOUT.hash_chain(list(range(128)))
+    for j, key in enumerate(seq):
+        for r in range(2):
+            endpoints = tuple(m.endpoints[r] for m in members[j:])
+            put(t, key, r, Snapshot(10, endpoints))
+        if j:
+            assert t.invalidate_slice(ID, key, 1, 1, j - 1)
+    targets = [(m.instance_id, "1") for m in reversed(members)]
+    result = t.query(ID, seq, targets)
+    assert lengths_only(result) == t.query(ID, seq, targets, include_ranges=False)
+    for i, candidate in enumerate(result["candidates"]):
+        assert (
+            candidate["local_prefix_tokens"]
+            == candidate["fillable_prefix_tokens"]
+            == (64 - i) * 2
+        )
+        if i:
+            assert candidate["ranges"][1]["remote"] == "0x1"
+            assert candidate["ranges"][1]["unknown"] == "0x2"
 
 
 def test_random_against_sets():
@@ -258,6 +362,7 @@ def test_random_against_sets():
                     )
             facts.append(block)
         actual = t.query(ID, seq, TARGETS)
+        assert lengths_only(actual) == t.query(ID, seq, TARGETS, include_ranges=False)
         for (name, _), result in zip(TARGETS, actual["candidates"]):
             pool = local = fill = 0
             expanded: list[dict] = []
