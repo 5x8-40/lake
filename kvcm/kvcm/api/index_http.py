@@ -5,7 +5,7 @@ import threading
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Annotated, Any
 
 import msgspec
 
@@ -15,6 +15,7 @@ from kvcm.index.table import IndexTable
 _DIGEST = re.compile("[0-9a-f]{64}")
 _MAX_BODY = 2 << 20
 _MAX_BLOCKS = 1024
+_TokenIds = list[Annotated[int, msgspec.Meta(ge=0, lt=2**31)]]
 
 
 class Candidate(msgspec.Struct, forbid_unknown_fields=True):
@@ -93,7 +94,10 @@ class IndexHTTP(ThreadingHTTPServer):
             return 413, {"error": {"code": "SIZE_LIMIT"}}
         chain: Iterable[bytes]
         if req.token_ids is not msgspec.UNSET:
-            chain = layout.iter_hashes(req.token_ids)
+            # Check bounds in C after framing, layout and size checks so errors
+            # retain the original decision_id and HTTP status precedence.
+            tokens = msgspec.convert(req.token_ids, type=_TokenIds, strict=True)
+            chain = layout.iter_validated_hashes(tokens)
         else:
             assert req.seq_hashes is not msgspec.UNSET
             if not all(_DIGEST.fullmatch(h) for h in req.seq_hashes):

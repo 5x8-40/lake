@@ -54,9 +54,10 @@ curl -fsS "$url/query" -H 'Content-Type: application/json' -d \
 
 - **查询。** [D8c §6.2](design/D8c-shared-pool-index.md) 的 `/query_by_hash` 用 `seq_hashes` 替换 `token_ids`，每块为 64 个小写十六进制字符。上限 2 MiB、1024 满块、64 个候选、`块数 × 候选数 × 切片数 ≤ 524288`。HTTP 400 参数错误、409 布局不符、413 超限、503 未就绪或视图失效；具体原因见 `error.code`。Router 自行选路；返回的 `remote` 不会发起复制。
 - **只算长度。** 两个入口均可传 `"include_ranges": false`，池前缀中断后停止扫描，热键抽样只覆盖已扫描的块。此时 `ranges: []` 表示没有请求差集。要查缺片或触发下游预热，使用默认完整模式。
-- **信号源。** 修改[样例](scripts/index.example.json)匹配实际模型名、版本、块长、TP、`put_step`、是否含 `@pcp:0`。引擎使用 `sha256`、`PYTHONHASHSEED=0`、无附加键。Mooncake v0.3.13.post1 需在构建和运行时打开 KV 事件，保留 `object_key`，配置对应的 `master_pub`、`backend_id` 和只读 Admin 地址。`ready_pubs` 是 KVCM 补发端点映射，无补发时填 `{}`。
+- **键格式。** [样例](scripts/index.example.json)按 vLLM / vLLM-Ascend 0.30.0 配置：模型名填路径最后一段，版本、块长、TP、`put_step` 与引擎一致。`sha256` 无附加键，引擎未设 `PYTHONHASHSEED` 时填 `"hash_seed": "vllm-none-hash"`，显式设为 `0` 时填 `"hash_seed": "0"`。`with_pcp` 默认 `false`，旧键含 `@pcp:0` 时填 `true`。两项都影响 `layout_id`。多插件镜像可用 `VLLM_PLUGINS=ascend python -m pytest tests/test_vllm_keys.py::test_upstream_parity -q` 核对上游模板。
+- **信号源。** Mooncake v0.3.13.post1 需带 `libzmq` 和 `-DENABLE_KV_EVENTS=ON` 构建，运行时开启 KV 事件并保留 `object_key`，配置对应的 `master_pub`、`backend_id` 和只读 Admin 地址。`ready_pubs` 是 KVCM 补发端点映射，无补发时填 `{}`。
 - **目录。** `slot` 稳定且唯一，`endpoints` 按切片顺序填 Admin 返回的 DRAM `transport_endpoint_`，其他已确认可复制的源段填 `external`。换实例更新 `generation` 和 `directory_epoch`，切主更新 `master_epoch` 及地址。替换配置后给两个进程分别发 `SIGHUP`，切空表重新定位；加载失败返回 503，修复后再次发信号。布局、容量和预算调整需重启。
-- **预算与观察。** 双副本用同一配置、不同端口或主机。`limits` 的 keys/s、GET/s、bytes/s、在途数按全池填写，按 `replicas` 静态平分；每次预扣编码请求行和响应体上限，成功后按实际体积返还。`sample_every` 每隔多少次非空查询异步抽查一次，0 关闭。`/live` 检查进程，`/ready` 表示能查询（含冷表），`/status` 看版本、记录数、事件断档、队列、丢弃与核验计数。只在受信内网开放接口。
+- **预算与观察。** 各进程用同一配置、不同端口或主机。`limits` 的 keys/s、GET/s、bytes/s、在途数按全池填写，按 `replicas`（总进程数，1–8，默认 2）静态平分。8 进程时把样例的 `inflight` 至少调到 8。每次预扣编码请求行和响应体上限，成功后按实际体积返还。`sample_every` 每隔多少次非空查询异步抽查一次，0 关闭。`/live` 检查进程，`/ready` 表示能查询（含冷表），`/status` 看版本、记录数、事件断档、队列、丢弃与核验计数。只在受信内网开放接口。
 
 ```bash
 # 两个真实 HTTP 副本 + 模拟 Master、Admin 和 READY 端点

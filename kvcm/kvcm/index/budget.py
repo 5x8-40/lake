@@ -22,10 +22,9 @@ class Limits:
             n = getattr(self, name)
             if type(n) is not int or n <= 0:
                 raise ValueError(f"invalid budget: {name}")
-        if (
-            self.replicas not in (1, 2)
-            or min(self.gets_per_s, self.keys_per_s, self.inflight) < self.replicas
-        ):
+        if self.replicas > 8:
+            raise ValueError("at most 8 replica processes per pool")
+        if min(self.gets_per_s, self.keys_per_s, self.inflight) < self.replicas:
             raise ValueError("each replica needs at least one GET, key and worker")
         if self.bytes_per_s // self.replicas < 8192 + self.response_bytes + 1:
             raise ValueError("per replica byte budget must cover one bounded GET")

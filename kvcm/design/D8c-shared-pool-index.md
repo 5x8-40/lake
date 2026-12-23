@@ -44,8 +44,8 @@ vLLM 用上一个块的摘要和当前块的 token 计算新摘要。因此同�
 
 按 `layout_id` 分表，表内只存 32 字节摘要。`layout_id` 是池、租户、模型及版本、块长 `B`、哈希配置、TP、`put_step` 和物理键模板等配置的 SHA-256。地址变化只更新实例目录。
 
-1. 独立索引用 `engines/vllm/keys.py` 的 `IndexLayout.hash_chain` 从第 0 块生成摘要链，与引擎 `hash_token_block_chain` 对齐：`sha256`、pickle 协议 5、`PYTHONHASHSEED=0`、`extra_keys=None`。不足 `B` 个 token 的尾块留给引擎。
-2. `IndexLayout.physical_key` 按 `KeyComputer.expand` 的 `head_or_tp_rank` 顺序生成 `F` 个物理键。首轮 `put_step` 为 TP 的正整数因子，`F = TP / put_step`。反向解析事件时按部署模板重新编码，核对原键。
+1. `IndexLayout.hash_chain` 按 vLLM 0.30.0 的 `hash_block_tokens` 生成满块摘要（SHA-256、pickle 协议 5、`extra_keys=None`）。引擎未设 `PYTHONHASHSEED` 时，`hash_seed` 默认 `"vllm-none-hash"`；引擎显式设为 `0` 时，索引填字符串 `"0"`。索引不读取自身进程的环境变量。首块父摘要为种子的 pickle 字节的 SHA-256。不足 `B` 个 token 的尾块留给引擎。
+2. `IndexLayout.physical_key` 按 `head_or_tp_rank` 顺序生成 `F = TP / put_step` 个物理键，`put_step` 须整除 TP。vLLM-Ascend 0.30.0 默认 `with_pcp=false`，旧模板含 `@pcp:0` 时设为 `true`。反解事件时重新编码核对原键。种子和模板都参与 `layout_id`，变更后需重启索引并同步 Router 指纹。
 3. 实例目录把稳定槽号 `i` 映射到实例 ID、进程代次和有序段列表。`build_plan` 给出切片 `r` 在实例 `i` 的目标段。只有副本端点与该段匹配才算本机，同一台机器上的其他段也可能是复制来源。
 
 ### 3.2 表的布局
@@ -178,6 +178,8 @@ unknown    = U − (L ∪ remote ∪ media_only ∪ missing)
 
 `engines/vllm/keys.py` 和 `instances.py` 负责物理键反解、段反查和实例代次校验。`index/reconcile.py` 按物理键合并首次定位与热点抽查，限速批查。每份索引同键只保留一次有效核验，发出前用 `TouchUnknown` 取当前修订号。在途有变更则完成后重查。旧订阅回调沿用旧视图编号。
 
+Kunpeng 920 核验发现，镜像里的 `mooncake_master` 能响应 Admin，但未编入 ZMQ 发布器。构建时需安装 `libzmq` 开发包并指定 `-DENABLE_KV_EVENTS=ON`，无需改 Mooncake 源码。启动时开启 `--enable_kv_events=true` 并保留 `object_key`，用 `GET /kv_events/status` 核对 `enabled=true` 和发布计数。
+
 | 输入 | 对应原语 |
 |---|---|
 | Master ZMQ `stored` / `removed` | 开启事件并保留 `object_key`。`stored` 用 `TouchUnknown(..., stored=True)` 原子撤销旧位置并排队定位；`removed` 只做整片 `InvalidateSlice` |
@@ -203,6 +205,8 @@ unknown    = U − (L ∪ remote ∪ media_only ∪ missing)
 候选按请求顺序返回，代次不符时 `status=generation_mismatch`，该候选全未知；正常为 `ok`。`ranges` 合并掩码相同的相邻块，区间 `[start,end)` 从 0 开始。十六进制掩码的最低位是切片 0。后三个介质掩码独立于位置分类。`include_ranges` 省略或为 `true` 时返回完整差集；为 `false` 时每个候选的 `ranges` 固定为 `[]`，表示未请求差集，不能据此判定无需预热。
 
 Router 在总计 3 ms 内查首选，必要时切一次备。只用符合当前决策、布局、主身份和目录版本的一份结果。超时或两份都不可用时，按健康和负载直通，跳过预热。
+
+Kunpeng 920 上，100 万块、8 切片、8 候选、32 块全命中时，单进程 8 并发 P99 为 9.2–28.4 ms，主要耗在 GIL 和线程调度。高并发部署用 4–8 个独立进程各持全表、分别监听，由前端分流。单份实测 RSS 554 MiB，8 份按约 4.4 GiB 预留，另留换表余量。`limits.replicas` 填共享全池核验预算的总进程数，`inflight` 至少等于该数。分流后 P99 能否达到 3 ms，需带上事件流和核验负载复测。
 
 ## 7. 下游配套接口与改造
 

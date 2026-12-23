@@ -49,36 +49,44 @@ def read(t, key=D, now=10):
 
 def test_layout_and_keys():
     assert HEADER.size == 24 and SLICE.size == 40
-    # vLLM 027b6f3a sha256(hash_block_tokens), PYTHONHASHSEED=0, no extra keys.
-    assert [d.hex() for d in LAYOUT.hash_chain([1, 2, 3, 4, 5])] == [
+    # Explicit legacy settings preserve both the old keys and the layout fingerprint.
+    legacy = replace(LAYOUT, with_pcp=True, hash_seed="0")
+    assert (
+        legacy.layout_id
+        == "015e795eacab9f81547b264794ff6f5cd6a8725400d31d7e0db5e0244d9c0d79"
+    )
+    assert [d.hex() for d in legacy.hash_chain([1, 2, 3, 4, 5])] == [
         "c128b7907a1dcdcf1af44a0bf6a19917e5cdc31c640fd057aa2e1f1b3a8b3ac3",
         "10b452ce5db94eaaff2f0ac96274038b7510abec2d0af1a4fab7cccc2ac5a9b8",
     ]
     digest = b"\xab" * 32
     key = (
-        "model@pcp:0@dcp:0@head_or_tp_rank:1@pp_rank:0@group:0"
+        "model@dcp:0@head_or_tp_rank:1@pp_rank:0@group:0"
         "@cache_role:kv@cache_family:default@" + digest.hex()
     )
     assert LAYOUT.physical_key(digest, 1) == key
     assert LAYOUT.parse_object_key(key) == (digest, 1)
-    short = key.replace("@pcp:0", "")
-    new = replace(LAYOUT, with_pcp=False)
-    assert new.parse_object_key(short) == (digest, 1)
+    old_key = key.replace("@dcp:", "@pcp:0@dcp:")
+    assert legacy.physical_key(digest, 1) == old_key
+    assert legacy.parse_object_key(old_key) == (digest, 1)
+    with pytest.raises(ValueError):
+        legacy.parse_object_key(key)
     assert (
         len(
             {
                 ID,
-                new.layout_id,
+                replace(LAYOUT, with_pcp=True).layout_id,
+                replace(LAYOUT, hash_seed="0").layout_id,
                 replace(LAYOUT, revision="other").layout_id,
                 replace(LAYOUT, put_step=2).layout_id,
             }
         )
-        == 4
+        == 5
     )
     for invalid in (
         key[:-1],
         key + " ",
-        short,
+        old_key,
         key.replace("ab", "AB"),
         key.replace("rank:1", "rank:01"),
         key.replace("rank:1", "rank:2"),
@@ -89,8 +97,32 @@ def test_layout_and_keys():
             LAYOUT.parse_object_key(invalid)
     with pytest.raises(ValueError):
         replace(LAYOUT, put_step=3)
-    with pytest.raises(ValueError):
-        LAYOUT.hash_chain([True])
+
+
+def test_vllm_030_seed(monkeypatch):
+    # The engine's seed is a layout property, independent of the index process.
+    monkeypatch.setenv("PYTHONHASHSEED", "123")
+    layout = replace(LAYOUT, block_size=128)
+    assert layout.hash_seed == "vllm-none-hash"
+    assert [d.hex() for d in layout.hash_chain(list(range(256)))] == [
+        "dc7cd136530ed94867f8155cbea35a6fd7f4240f08c7ee68c48edabd824f7b02",
+        "6a2573c87c9a827916abee858d76f6aee9f4bfc09ac6a3c781610cf114ad6770",
+    ]
+    assert replace(layout, hash_seed="123").hash_chain(
+        list(range(128))
+    ) != layout.hash_chain(list(range(128)))
+
+
+@pytest.mark.parametrize("seed", [0, True, None, "", " 0", "0 "])
+def test_reject_invalid_seed(seed):
+    with pytest.raises(ValueError, match="hash_seed"):
+        replace(LAYOUT, hash_seed=seed)
+
+
+@pytest.mark.parametrize("bad", [True, False, -1, 1.0, "1", None, 2**31])
+def test_validate_untrusted_tail(bad):
+    with pytest.raises(ValueError, match="invalid token_ids"):
+        LAYOUT.hash_chain([0, 1, bad])
 
 
 def test_directory_and_layout_isolation():
@@ -255,7 +287,7 @@ def lengths_only(result):
 def test_long_shared_branches_and_middle_hole():
     t = table(1024)
     tokens = list(range(1024))
-    parent = hashlib.sha256(pickle.dumps("0", protocol=5)).digest()
+    parent = hashlib.sha256(pickle.dumps("vllm-none-hash", protocol=5)).digest()
     reference = []
     for i in range(0, len(tokens), 2):
         parent = hashlib.sha256(

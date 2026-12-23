@@ -380,7 +380,7 @@ stateDiagram-v2
 
 | 子件 | 职责 | 包路径 |
 |------|------|--------|
-| KeyComputer | 前缀 → hash 链 → PoolKey。key 格式直接从 vllm-ascend 库导入（两个版本的导入路径都试），保证和引擎算得一致；容器外没有库时回退到内置的格式副本并警告可能和引擎不一致，容器内有测试逐字节比对，用来兜住这个风险。`build_plan`：每条 key 映射到目标 seg（源和目标 TP 不同时按倍数归并）。PYTHONHASHSEED 必须为 0 的检查 | `engines/vllm/keys.py` |
+| KeyComputer | 前缀 → hash 链 → PoolKey。容器内使用 vllm-ascend 的键类，离线回退到 0.30.0 模板并告警。`build_plan` 按 rank 映射目标段。控制面与引擎保持相同的 `PYTHONHASHSEED`：0.30.0 的 SHA-256 可同时留空，旧 rc1 两端显式设 `0`。独立索引另配 [D8c 的 hash_seed](D8c-shared-pool-index.md)。 | `engines/vllm/keys.py` |
 | RankTopology | rank 与 KV 切片的对应关系（TP/PP/DP 切分；异构时 `max(tp_size, peer_tp_size)` 等于引擎的 `max(本机 TP, 对端 TP)`，见下方异构前置）；rank 与 seg 对号（探测：pidfile/进程树/ss//proc，跨机时把脚本源码经 ssh 送到目标机执行，ss/ssh 带超时） | `engines/vllm/topology.py` |
 | 事件格式 | 引擎 KV 事件：`EventPublisher` 用上游 `BlockStored` / `EventBatch` / `ZmqEventPublisher` 构造并发送。一条事件装连续满块链；`hash_token_block_chain` 的 hash 发出前过 `maybe_convert_block_hash`，默认发低 64 位整数，不发原字节，也不发十六进制字符串；`group_idx` 补发填 0，同时 `kv_cache_spec_kind="full_attention"`；这次只覆盖纯文本全注意力，滑动窗口和 Mamba 不用这个 kind；`medium` 为 `MEDIUM_CPU`（`"CPU"`） | `api/events.py` |
 | engine config | block_size / num_kv_heads / head_size / 层数读取（KV 大小估算） | 待做 |

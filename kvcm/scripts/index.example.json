@@ -6,7 +6,8 @@
     "block_size": 2,
     "tp_size": 2,
     "put_step": 1,
-    "with_pcp": true
+    "with_pcp": false,
+    "hash_seed": "vllm-none-hash"
   },
   "table": {"capacity": 1000000, "ttl_ms": 30000, "negative_ttl_ms": 1000},
   "limits": {

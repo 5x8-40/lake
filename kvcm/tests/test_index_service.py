@@ -6,11 +6,13 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import msgspec
+import pytest
 import zmq
 
 from kvcm.api.events import EventPublisher
@@ -65,6 +67,23 @@ class Publisher:
 
     def shutdown(self):
         self.socket.close(linger=0)
+
+
+def test_example_layout(tmp_path):
+    path = Path(__file__).resolve().parents[1] / "scripts/index.example.json"
+    default = Settings.load(path).layout
+    assert default.hash_seed == "vllm-none-hash" and default.with_pcp is False
+    config = json.loads(path.read_bytes())
+    override = tmp_path / "legacy.json"
+    config["layout"].update(hash_seed="0", with_pcp=True)
+    override.write_text(json.dumps(config))
+    legacy = Settings.load(override).layout
+    assert legacy.hash_seed == "0" and legacy.with_pcp is True
+    assert default.layout_id != legacy.layout_id
+    config["layout"]["hash_seed"] = 0
+    override.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="hash_seed"):
+        Settings.load(override)
 
 
 def test_two_replicas(tmp_path):
@@ -157,6 +176,21 @@ def test_two_replicas(tmp_path):
 
         a, b = replicas
         assert query(a)["pool_prefix_tokens"] == 0 and not calls
+        for valid in ([], [0, 2**31 - 1]):
+            reply = request(a, "/query", {**base, "token_ids": valid})
+            assert reply["pool_prefix_tokens"] == 0
+            if not valid:
+                assert all(not c["ranges"] for c in reply["candidates"])
+        for token in (True, False, -1, 2**31, 1.0, "1", None):
+            invalid = {**base, "token_ids": [0, 1, token]}
+            # Type errors fail at JSON decode; bounds fail after decision_id is read.
+            assert request(a, "/query", invalid, 400) == {
+                "error": {"code": "INVALID_ARGUMENT"},
+                "decision_id": "req" if type(token) is int else "",
+                "layout_id": layout.layout_id,
+            }
+        oversized = {**base, "token_ids": [0] * 2049 + [-1]}
+        assert request(a, "/query", oversized, 413)["error"]["code"] == "SIZE_LIMIT"
         long_tokens = {**base, "token_ids": list(range(1024)), "include_ranges": False}
         with (
             patch("kvcm.engines.vllm.keys.hashlib", wraps=hashlib) as hasher,

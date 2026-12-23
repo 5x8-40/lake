@@ -40,6 +40,18 @@ def test_per_replica_budget():
         replace(LIMITS, inflight=1)
 
 
+@pytest.mark.parametrize("processes", [4, 8])
+def test_processes_share_pool_limits(processes):
+    limits = Limits(800, 80, 800000, 8, 65536, replicas=processes)
+    budget = Budget(limits)
+    assert budget.max_inflight * processes == 8
+    assert tuple(r * processes for r in budget.rates) == (800, 80, 800000)
+    with pytest.raises(ValueError):
+        replace(limits, inflight=processes - 1)
+    with pytest.raises(ValueError):
+        replace(limits, replicas=9, inflight=9)
+
+
 def test_admin_boundaries():
     admin = MainlineAdmin("http://test")
     key = "@" + "a" * (8192 - admin.request_line_len([]) - 3)
