@@ -1,6 +1,7 @@
 #include "kvcm_index/hasher.h"
 
 #include <openssl/evp.h>
+#include <openssl/opensslv.h>
 
 #include <chrono>
 #include <cstdio>
@@ -125,11 +126,55 @@ class Pickle5Framer {
   size_t frame_start_pos_ = 0;
 };
 
+class Sha256MdHolder {
+ public:
+  Sha256MdHolder() {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    // Pre-fetch the SHA-256 provider implementation once globally so OpenSSL 3.0
+    // does not take internal provider-lookup locks on every EVP_DigestInit_ex call.
+    md_ = EVP_MD_fetch(nullptr, "SHA256", nullptr);
+    if (!md_) {
+      throw std::runtime_error("OpenSSL EVP_MD_fetch(SHA256) failed");
+    }
+#else
+    md_ = EVP_sha256();
+    if (!md_) {
+      throw std::runtime_error("OpenSSL EVP_sha256() failed");
+    }
+#endif
+  }
+
+  ~Sha256MdHolder() {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    if (md_) {
+      EVP_MD_free(md_);
+    }
+#endif
+  }
+
+  Sha256MdHolder(const Sha256MdHolder&) = delete;
+  Sha256MdHolder& operator=(const Sha256MdHolder&) = delete;
+
+  const EVP_MD* get() const noexcept { return md_; }
+
+ private:
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+  EVP_MD* md_ = nullptr;
+#else
+  const EVP_MD* md_ = nullptr;
+#endif
+};
+
+const EVP_MD* global_sha256_md() {
+  static const Sha256MdHolder kHolder;
+  return kHolder.get();
+}
+
 Digest32 sha256_with_ctx(EVP_MD_CTX* ctx, const uint8_t* data, size_t len) {
-  static const EVP_MD* const kSha256 = EVP_sha256();
+  const EVP_MD* const md = global_sha256_md();
   Digest32 out;
   unsigned int out_len = 0;
-  if (EVP_DigestInit_ex(ctx, kSha256, nullptr) != 1 ||
+  if (EVP_DigestInit_ex(ctx, md, nullptr) != 1 ||
       EVP_DigestUpdate(ctx, data, len) != 1 ||
       EVP_DigestFinal_ex(ctx, out.bytes.data(), &out_len) != 1 ||
       out_len != 32) {
@@ -141,6 +186,9 @@ Digest32 sha256_with_ctx(EVP_MD_CTX* ctx, const uint8_t* data, size_t len) {
 struct ThreadLocalShaCtx {
   EVP_MD_CTX* ctx = nullptr;
   ThreadLocalShaCtx() {
+    // Ensure the global EVP_MD holder is initialized before this TLS context so
+    // static teardown always happens after TLS teardown (clean under ASan/LSan).
+    (void)global_sha256_md();
     ctx = EVP_MD_CTX_new();
     if (!ctx) throw std::bad_alloc();
   }

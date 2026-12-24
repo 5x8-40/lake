@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -100,9 +101,29 @@ class InstanceDirectory {
   InstanceDirectory();
   explicit InstanceDirectory(Config cfg);
 
-  // Lock-free snapshot acquisition for queries and write-lock secondary liveness checks.
+  // Monotonic publish epoch incremented on every snapshot publish.
+  // Reading this on the hot path is a single acquire-load on a shared read-only
+  // cache line (no cross-NUMA spinlock or atomic RMW).
+  uint64_t epoch() const noexcept {
+    return epoch_.load(std::memory_order_acquire);
+  }
+
+  // Unique monotonic ID of this InstanceDirectory instance (never reused across
+  // destruction/address reuse, isolating thread-local snapshot caches).
+  uint64_t dir_id() const noexcept { return dir_id_; }
+
+  // Zero-spinlock, zero-refcount-RMW hot-path snapshot access backed by a
+  // thread-local cache keyed by (dir_id_, epoch_).
+  // Lifetime: the returned reference remains valid until the calling thread next
+  // invokes thread_local_snapshot() / snapshot() on any InstanceDirectory.
+  const Snapshot& thread_local_snapshot(uint64_t* out_epoch = nullptr) const noexcept {
+    return *thread_local_snapshot_ptr(out_epoch);
+  }
+
+  // Lock-free snapshot acquisition returning an owning shared_ptr (e.g. when a
+  // caller needs to hold one immutable snapshot across a multi-query batch).
   std::shared_ptr<const Snapshot> snapshot() const noexcept {
-    return std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
+    return thread_local_snapshot_ptr(nullptr);
   }
 
   RegisterResult register_instance(std::string_view instance_name,
@@ -117,11 +138,16 @@ class InstanceDirectory {
   uint64_t manager_epoch() const noexcept { return manager_epoch_; }
 
  private:
+  const std::shared_ptr<const Snapshot>& thread_local_snapshot_ptr(
+      uint64_t* out_epoch) const noexcept;
+  void publish_snapshot_locked(std::shared_ptr<const Snapshot> next) noexcept;
   void load_high_water();
   void persist_high_water_locked(uint32_t next_id);
   static void rebuild_live_index(Snapshot& snap);
 
   Config cfg_;
+  const uint64_t dir_id_;
+  alignas(64) std::atomic<uint64_t> epoch_{0};
   mutable std::mutex write_mu_;
   uint64_t manager_epoch_ = 1;
   std::shared_ptr<const Snapshot> snapshot_;

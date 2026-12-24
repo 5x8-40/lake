@@ -608,8 +608,179 @@ void test_http_api_end_to_end() {
                       "application/json");
   EXPECT_TRUE(bad && bad->status == 400);
 
+  // Strict string type validation for `incarnation` (and `generation`) across all endpoints
+  const char* bad_inc_values[] = {"1", "true", "[\"inc-1\"]", "{\"v\":1}"};
+  for (const char* bad_val : bad_inc_values) {
+    const std::string reg_bad =
+        std::string(R"({"instance_name":"inst-bad","incarnation":)") + bad_val + "}";
+    auto r1 = cli.Post("/instances/register", reg_bad, "application/json");
+    EXPECT_TRUE(r1 && r1->status == 400);
+    EXPECT_TRUE(json::parse(r1->body)["error"].get<std::string>().find("incarnation") !=
+                std::string::npos);
+
+    const std::string unreg_bad =
+        std::string(R"({"instance_name":"inst-b","incarnation":)") + bad_val + "}";
+    auto r2 = cli.Post("/instances/unregister", unreg_bad, "application/json");
+    EXPECT_TRUE(r2 && r2->status == 400);
+
+    const std::string ready_bad =
+        std::string(R"({"layout_id":"qwen-128","instance_name":"inst-b","incarnation":)") +
+        bad_val + R"(,"digests":[")" + chain[0].to_hex() + R"("]})";
+    auto r3 = cli.Post("/batch_mark_ready", ready_bad, "application/json");
+    EXPECT_TRUE(r3 && r3->status == 400);
+
+    const std::string inv_bad =
+        std::string(R"({"layout_id":"qwen-128","instance_name":"inst-b","incarnation":)") +
+        bad_val + R"(,"digests":[")" + chain[0].to_hex() + R"("]})";
+    auto r4 = cli.Post("/batch_invalidate_instance", inv_bad, "application/json");
+    EXPECT_TRUE(r4 && r4->status == 400);
+
+    const std::string qh_bad =
+        std::string(R"({"layout_id":"qwen-128","candidates":[{"instance_name":"inst-b","incarnation":)") +
+        bad_val + R"(}],"seq_hashes":[")" + chain[0].to_hex() + R"("]})";
+    auto r5 = cli.Post("/query_by_hash", qh_bad, "application/json");
+    EXPECT_TRUE(r5 && r5->status == 400);
+
+    const std::string qt_bad =
+        std::string(R"({"layout_id":"qwen-128","candidates":[{"instance_name":"inst-b","incarnation":)") +
+        bad_val + R"(}],"token_ids":[0,1,2]})";
+    auto r6 = cli.Post("/query", qt_bad, "application/json");
+    EXPECT_TRUE(r6 && r6->status == 400);
+
+    const std::string bq_bad = std::string(R"({"queries":[)") + qh_bad + "]}";
+    auto r7 = cli.Post("/batch_query", bq_bad, "application/json");
+    EXPECT_TRUE(r7 && r7->status == 400);
+  }
+
+  // Non-string `generation` alias also returns 400; explicit `null` is treated as omitted
+  auto bad_gen = cli.Post("/instances/register",
+                          R"({"instance_name":"inst-gen","generation":42})",
+                          "application/json");
+  EXPECT_TRUE(bad_gen && bad_gen->status == 400);
+
+  auto null_inc = cli.Post("/instances/register",
+                           R"({"instance_name":"inst-null","incarnation":null})",
+                           "application/json");
+  EXPECT_TRUE(null_inc && null_inc->status == 200);
+
   srv.stop();
   srv_thread.join();
+}
+
+void test_tls_snapshot_isolation_and_refresh() {
+  // 1) Two simultaneously live directories alternating on the same thread never bleed state.
+  InstanceDirectory dir1;
+  InstanceDirectory dir2;
+  EXPECT_TRUE(dir1.dir_id() != dir2.dir_id());
+
+  auto r1 = dir1.register_instance("alpha", "inc-a");
+  auto r2 = dir2.register_instance("beta", "inc-b");
+  EXPECT_EQ(r1.inst_id, 1U);
+  EXPECT_EQ(r2.inst_id, 1U);
+
+  uint64_t ep1 = 0;
+  uint64_t ep2 = 0;
+  {
+    const auto& s1 = dir1.thread_local_snapshot(&ep1);
+    EXPECT_TRUE(s1.is_live(1U));
+    EXPECT_TRUE(s1.by_name.contains("alpha"));
+    EXPECT_TRUE(!s1.by_name.contains("beta"));
+  }
+  {
+    const auto& s2 = dir2.thread_local_snapshot(&ep2);
+    EXPECT_TRUE(s2.is_live(1U));
+    EXPECT_TRUE(s2.by_name.contains("beta"));
+    EXPECT_TRUE(!s2.by_name.contains("alpha"));
+  }
+
+  // 2) Mutations immediately bump epoch_ and refresh thread_local_snapshot().
+  dir1.unregister_instance("alpha", "inc-a");
+  EXPECT_TRUE(dir1.epoch() > ep1);
+  {
+    const auto& s1_after = dir1.thread_local_snapshot();
+    EXPECT_TRUE(!s1_after.is_live(1U));
+    EXPECT_TRUE(!s1_after.by_name.contains("alpha"));
+    EXPECT_EQ(s1_after.tombstones.size(), 1U);
+  }
+
+  // 3) Address-reuse ABA guard: destroying a directory and constructing a new one
+  //    at the exact same memory address must never serve the old TLS cached snapshot.
+  alignas(InstanceDirectory) unsigned char storage[sizeof(InstanceDirectory)];
+  auto* dir_a = new (storage) InstanceDirectory();
+  auto ra = dir_a->register_instance("ephemeral", "v1");
+  EXPECT_EQ(ra.inst_id, 1U);
+  EXPECT_TRUE(dir_a->thread_local_snapshot().is_live(1U));
+  const uint64_t old_dir_id = dir_a->dir_id();
+  dir_a->~InstanceDirectory();
+
+  auto* dir_b = new (storage) InstanceDirectory();
+  EXPECT_TRUE(dir_b->dir_id() != old_dir_id);
+  {
+    const auto& sb = dir_b->thread_local_snapshot();
+    EXPECT_TRUE(!sb.is_live(1U));
+    EXPECT_TRUE(sb.by_name.empty());
+  }
+  dir_b->~InstanceDirectory();
+
+  // 4) Multi-threaded concurrent registration/unregistration & thread exit (TSan + LSan).
+  InstanceDirectory shared_dir;
+  shared_dir.register_instance("node-0", "g0");
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> reads{0};
+  std::vector<std::thread> readers;
+  for (int t = 0; t < 4; ++t) {
+    readers.emplace_back([&]() {
+      while (!stop.load(std::memory_order_relaxed)) {
+        const auto& s = shared_dir.thread_local_snapshot();
+        (void)s.is_live(1U);
+        reads.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (int g = 1; g <= 50; ++g) {
+    shared_dir.register_instance("node-0", "g" + std::to_string(g));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  stop.store(true, std::memory_order_release);
+  for (auto& th : readers) th.join();
+  EXPECT_TRUE(reads.load() > 0U);
+  EXPECT_EQ(shared_dir.thread_local_snapshot().by_name.at("node-0").incarnation,
+            std::string("g50"));
+}
+
+void test_openssl_sha256_multithread_parity() {
+  std::vector<int64_t> tokens(256);
+  for (int i = 0; i < 256; ++i) {
+    tokens[static_cast<size_t>(i)] = i;
+  }
+  const std::string kExpectedDefault0 =
+      "dc7cd136530ed94867f8155cbea35a6fd7f4240f08c7ee68c48edabd824f7b02";
+  const std::string kExpectedDefault1 =
+      "6a2573c87c9a827916abee858d76f6aee9f4bfc09ac6a3c781610cf114ad6770";
+  const std::string kExpectedZero0 =
+      "de8d322384e7d7cf1e07eea83c78b6fe8df4c5e491e8914fe4529824dfc39301";
+  const std::string kExpectedZero1 =
+      "e40edb5160060261090cb4f307285ca55c43cd92127b29bb6456e50d5142b678";
+
+  std::atomic<uint64_t> mismatches{0};
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 8; ++t) {
+    workers.emplace_back([&]() {
+      for (int iter = 0; iter < 100; ++iter) {
+        auto h1 = VllmChainHasher::hash_chain(tokens, 128, "vllm-none-hash");
+        auto h2 = VllmChainHasher::hash_chain(tokens, 128, "0");
+        if (h1.size() != 2 || h2.size() != 2 ||
+            h1[0].to_hex() != kExpectedDefault0 ||
+            h1[1].to_hex() != kExpectedDefault1 ||
+            h2[0].to_hex() != kExpectedZero0 ||
+            h2[1].to_hex() != kExpectedZero1) {
+          mismatches.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto& th : workers) th.join();
+  EXPECT_EQ(mismatches.load(), 0U);
 }
 
 void test_concurrent_stress_tsan() {
@@ -721,6 +892,8 @@ int main() {
       {"pool_remove_and_admin_cas", test_pool_remove_and_admin_cas},
       {"ttl_clock_eviction_and_gc", test_ttl_clock_eviction_and_gc},
       {"http_api_end_to_end", test_http_api_end_to_end},
+      {"tls_snapshot_isolation_and_refresh", test_tls_snapshot_isolation_and_refresh},
+      {"openssl_sha256_multithread_parity", test_openssl_sha256_multithread_parity},
       {"concurrent_stress_tsan", test_concurrent_stress_tsan},
   };
 

@@ -257,7 +257,8 @@ QueryResult IndexEngine::query_by_hash(
     const QueryByHashRequest& req,
     std::shared_ptr<const InstanceDirectory::Snapshot> shared_snap,
     uint32_t now_sec) const {
-  auto snap = shared_snap ? std::move(shared_snap) : directory_.snapshot();
+  const InstanceDirectory::Snapshot& snap =
+      shared_snap ? *shared_snap : directory_.thread_local_snapshot();
   const uint32_t now = (now_sec > 0) ? now_sec : monotonic_now_sec();
   auto table = layouts_.find(req.layout_id);
   const uint32_t block_size =
@@ -266,7 +267,7 @@ QueryResult IndexEngine::query_by_hash(
                                            : cfg_.layout_defaults.block_size);
 
   QueryEvaluator eval(req.decision_id, req.layout_id, block_size,
-                      req.include_ranges, req.candidates, *snap, table.get(), now);
+                      req.include_ranges, req.candidates, snap, table.get(), now);
 
   for (uint32_t i = 0; i < static_cast<uint32_t>(req.seq_hashes.size()); ++i) {
     if (!eval.process_block(i, req.seq_hashes[i])) {
@@ -280,7 +281,8 @@ QueryResult IndexEngine::query_by_tokens(
     const QueryByTokensRequest& req,
     std::shared_ptr<const InstanceDirectory::Snapshot> shared_snap,
     uint32_t now_sec) const {
-  auto snap = shared_snap ? std::move(shared_snap) : directory_.snapshot();
+  const InstanceDirectory::Snapshot& snap =
+      shared_snap ? *shared_snap : directory_.thread_local_snapshot();
   const uint32_t now = (now_sec > 0) ? now_sec : monotonic_now_sec();
   auto table = layouts_.find(req.layout_id);
   const uint32_t block_size =
@@ -296,7 +298,7 @@ QueryResult IndexEngine::query_by_tokens(
                                                : cfg_.layout_defaults.hash_seed);
 
   QueryEvaluator eval(req.decision_id, req.layout_id, block_size,
-                      req.include_ranges, req.candidates, *snap, table.get(), now);
+                      req.include_ranges, req.candidates, snap, table.get(), now);
 
   const size_t num_full_blocks = req.token_ids.size() / block_size;
   if (num_full_blocks == 0) {
@@ -348,9 +350,11 @@ ChunkTable::BatchReadyResult IndexEngine::batch_mark_ready(
     uint32_t ttl_sec,
     uint32_t* out_resolved_inst_id,
     uint32_t now_sec) {
-  auto snap = directory_.snapshot();
-  const uint32_t resolved =
-      resolve_write_inst_id(*snap, instance_name, incarnation, inst_id);
+  uint32_t resolved = kEmptyInstId;
+  {
+    const auto& snap = directory_.thread_local_snapshot();
+    resolved = resolve_write_inst_id(snap, instance_name, incarnation, inst_id);
+  }
   if (out_resolved_inst_id) {
     *out_resolved_inst_id = resolved;
   }
@@ -389,8 +393,7 @@ ChunkTable::BatchInvalidateResult IndexEngine::batch_invalidate_instance(
   }
   uint32_t resolved = inst_id;
   if (resolved == kEmptyInstId && !instance_name.empty()) {
-    auto snap = directory_.snapshot();
-    snap->resolve_candidate(instance_name, incarnation, resolved);
+    directory_.thread_local_snapshot().resolve_candidate(instance_name, incarnation, resolved);
   }
   if (resolved == kEmptyInstId) {
     return ChunkTable::BatchInvalidateResult{0, digests.size()};
@@ -424,11 +427,13 @@ ChunkTable::GcStepResult IndexEngine::run_gc_step(size_t batch_size, uint32_t no
 
 EngineStats IndexEngine::stats() const {
   EngineStats out;
-  auto snap = directory_.snapshot();
-  out.live_instances = snap->live_set.size();
-  out.tombstones = snap->tombstones.size();
-  out.next_inst_id = snap->next_inst_id;
-  out.directory_epoch = snap->directory_epoch;
+  {
+    const auto& snap = directory_.thread_local_snapshot();
+    out.live_instances = snap.live_set.size();
+    out.tombstones = snap.tombstones.size();
+    out.next_inst_id = snap.next_inst_id;
+    out.directory_epoch = snap.directory_epoch;
+  }
 
   auto tables = layouts_.list_tables();
   out.layout_count = tables.size();

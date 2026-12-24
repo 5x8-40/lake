@@ -23,21 +23,45 @@ void send_error(httplib::Response& res, int status, const std::string& msg) {
 }
 
 std::string get_instance_name(const json& obj) {
-  if (obj.contains("instance_name") && obj["instance_name"].is_string()) {
-    return obj["instance_name"].get<std::string>();
+  if (obj.contains("instance_name")) {
+    const auto& v = obj["instance_name"];
+    if (v.is_string()) {
+      return v.get<std::string>();
+    }
+    if (!v.is_null()) {
+      throw std::invalid_argument("instance_name must be a string");
+    }
   }
-  if (obj.contains("instance_id") && obj["instance_id"].is_string()) {
-    return obj["instance_id"].get<std::string>();
+  if (obj.contains("instance_id")) {
+    const auto& v = obj["instance_id"];
+    if (v.is_string()) {
+      return v.get<std::string>();
+    }
+    if (!v.is_null()) {
+      throw std::invalid_argument("instance_id must be a string");
+    }
   }
   return {};
 }
 
 std::string get_incarnation(const json& obj) {
-  if (obj.contains("incarnation") && obj["incarnation"].is_string()) {
-    return obj["incarnation"].get<std::string>();
+  if (obj.contains("incarnation")) {
+    const auto& v = obj["incarnation"];
+    if (v.is_string()) {
+      return v.get<std::string>();
+    }
+    if (!v.is_null()) {
+      throw std::invalid_argument("incarnation must be a string");
+    }
   }
-  if (obj.contains("generation") && obj["generation"].is_string()) {
-    return obj["generation"].get<std::string>();
+  if (obj.contains("generation")) {
+    const auto& v = obj["generation"];
+    if (v.is_string()) {
+      return v.get<std::string>();
+    }
+    if (!v.is_null()) {
+      throw std::invalid_argument("generation must be a string");
+    }
   }
   return {};
 }
@@ -385,7 +409,7 @@ void IndexHttpServer::register_routes() {
       const auto r = engine_.batch_mark_ready(layout_id, instance_name, incarnation,
                                               inst_id, digests, media, ttl_sec,
                                               &resolved_id);
-      const auto epoch = engine_.directory().snapshot()->directory_epoch;
+      const auto epoch = engine_.directory().thread_local_snapshot().directory_epoch;
       send_json(res, 200, json{
           {"applied", r.applied},
           {"skipped_dead", r.skipped_dead},

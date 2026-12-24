@@ -392,8 +392,11 @@ ChunkTable::BatchReadyResult ChunkTable::batch_mark_ready(
     return res;
   }
 
-  // Fast pre-check outside shard locks.
-  if (!dir.snapshot()->is_live(inst_id)) {
+  // Fast pre-check outside shard locks, reusing one thread-local snapshot across
+  // the batch and only refreshing inside a shard write lock if dir.epoch() moved.
+  uint64_t snap_epoch = 0;
+  const InstanceDirectory::Snapshot* live_snap = &dir.thread_local_snapshot(&snap_epoch);
+  if (!live_snap->is_live(inst_id)) {
     res.skipped_dead = digests.size();
     return res;
   }
@@ -419,8 +422,11 @@ ChunkTable::BatchReadyResult ChunkTable::batch_mark_ready(
     Shard& shard = shards_[sid];
     std::unique_lock<std::shared_mutex> lock(shard.mu);
 
-    // Mandatory secondary liveness check inside Table 3 shard write lock.
-    auto live_snap = dir.snapshot();
+    // Mandatory secondary liveness check inside Table 3 shard write lock:
+    // steady-state cost is a single read-only acquire-load of dir.epoch().
+    if (dir.epoch() != snap_epoch) {
+      live_snap = &dir.thread_local_snapshot(&snap_epoch);
+    }
     if (!live_snap->is_live(inst_id)) {
       res.skipped_dead += (end - pos);
       pos = end;
@@ -487,6 +493,9 @@ ChunkTable::BatchPoolStatusResult ChunkTable::batch_apply_pool_status(
   std::sort(order.begin(), order.end(),
             [](const auto& a, const auto& b) { return a.first < b.first; });
 
+  // Reuse a single thread-local snapshot across the batch for eviction hints.
+  const auto& live_snap = dir.thread_local_snapshot();
+
   size_t pos = 0;
   while (pos < order.size()) {
     const size_t sid = order[pos].first;
@@ -497,7 +506,6 @@ ChunkTable::BatchPoolStatusResult ChunkTable::batch_apply_pool_status(
 
     Shard& shard = shards_[sid];
     std::unique_lock<std::shared_mutex> lock(shard.mu);
-    auto live_snap = dir.snapshot();
 
     for (size_t k = pos; k < end; ++k) {
       const PoolStatusItem& item = items[order[k].second];
@@ -509,7 +517,7 @@ ChunkTable::BatchPoolStatusResult ChunkTable::batch_apply_pool_status(
         }
       } else if (it == shard.map.end()) {
         if (max_per_shard_ > 0 && shard.map.size() >= max_per_shard_) {
-          evict_clock_locked(shard, now_sec, *live_snap, 1);
+          evict_clock_locked(shard, now_sec, live_snap, 1);
         }
         auto [inserted_it, ok] = shard.map.try_emplace(item.digest);
         it = inserted_it;
@@ -673,7 +681,7 @@ ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
       gc_sweeps_.fetch_add(1, std::memory_order_relaxed);
       return res;
     }
-    auto snap = dir.snapshot();
+    const auto& snap = dir.thread_local_snapshot();
     const auto& values = shard.map.values();
     size_t cursor = shard.gc_cursor.load(std::memory_order_relaxed) % total;
     const size_t to_scan = std::min(batch_size, total);
@@ -683,7 +691,7 @@ ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
       const auto& entry = values[cursor];
       const ChunkRow& row = entry.second;
       const bool expired = row.is_expired(now_sec);
-      const bool dead_refs = row.has_dead_inst(*snap);
+      const bool dead_refs = row.has_dead_inst(snap);
       const bool dead_row = (row.len == 0 &&
                              row.get_pool_state() != PoolState::kPresent &&
                              row.media == kMediaNone);
@@ -699,7 +707,7 @@ ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
   // Phase 2: Acquire unique_lock ONLY when dirty rows exist (zero write contention on clean shards).
   if (!dirty.empty()) {
     std::unique_lock<std::shared_mutex> lock(shard.mu);
-    auto latest_snap = dir.snapshot();
+    const auto& latest_snap = dir.thread_local_snapshot();
     for (const auto& cand : dirty) {
       auto it = shard.map.find(cand.digest);
       if (it == shard.map.end() || it->second.revision != cand.expected_revision) {
@@ -717,7 +725,7 @@ ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
       }
 
       int delta_overflow = 0;
-      const size_t pruned = row.prune_dead(*latest_snap, delta_overflow);
+      const size_t pruned = row.prune_dead(latest_snap, delta_overflow);
       res.pruned_inst_refs += pruned;
       if (delta_overflow < 0) {
         if (shard.overflow_rows > 0) {

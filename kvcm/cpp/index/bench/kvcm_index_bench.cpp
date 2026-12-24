@@ -393,7 +393,7 @@ int main(int argc, char** argv) {
   }
 
   if (cfg.mode == "all" || cfg.mode == "engine") {
-    std::cout << "\n=== [2] In-Process C++ Engine Query Throughput ===\n"
+    std::cout << "\n=== [2] In-Process C++ Engine Query & Write Throughput ===\n"
               << std::left << std::setw(26) << "Workload"
               << std::right << std::setw(6) << "Conc"
               << std::setw(12) << "QPS"
@@ -449,6 +449,51 @@ int main(int argc, char** argv) {
     bench_direct("query_by_hash(ranges)", false, true);
     bench_direct("query_tokens(len)", true, false);
     bench_direct("query_tokens(ranges)", true, true);
+
+    // Steady-state write benchmark: 32-block batch_mark_ready across existing chunks
+    // (exposes InstanceDirectory::snapshot() scaling across NUMA nodes).
+    for (int conc : cfg.concurrencies) {
+      std::atomic<bool> stop{false};
+      std::atomic<uint64_t> ops{0};
+      std::vector<std::vector<double>> samples(static_cast<size_t>(conc));
+      const size_t pool_span = std::max<size_t>(1, std::min<size_t>(8192, cfg.num_chunks));
+      const auto t_start = std::chrono::steady_clock::now();
+      std::vector<std::thread> ths;
+      for (int c = 0; c < conc; ++c) {
+        ths.emplace_back([&, c]() {
+          std::vector<Digest32> wbatch;
+          wbatch.reserve(cfg.blocks_per_req);
+          for (size_t j = 0; j < cfg.blocks_per_req; ++j) {
+            wbatch.push_back(synth_digest((static_cast<size_t>(c) * cfg.blocks_per_req + j) % pool_span));
+          }
+          const std::string inst =
+              "inst-" + std::to_string(static_cast<size_t>(c) % std::min<size_t>(cfg.num_instances, 4));
+          auto& loc = samples[static_cast<size_t>(c)];
+          loc.reserve(65536);
+          while (!stop.load(std::memory_order_relaxed)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto r = eng.batch_mark_ready("bench", inst, "inc-1", 0, wbatch);
+            (void)r.applied;
+            const auto t1 = std::chrono::steady_clock::now();
+            ops.fetch_add(1, std::memory_order_relaxed);
+            loc.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+          }
+        });
+      }
+      std::this_thread::sleep_for(std::chrono::seconds(std::max(1, cfg.duration_sec)));
+      stop.store(true, std::memory_order_release);
+      for (auto& th : ths) th.join();
+      const double sec =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+      std::vector<double> all;
+      for (const auto& s : samples) all.insert(all.end(), s.begin(), s.end());
+      std::cout << std::left << std::setw(26) << "batch_mark_ready(32)"
+                << std::right << std::setw(6) << conc
+                << std::setw(12) << std::setprecision(1) << (static_cast<double>(ops.load()) / sec)
+                << std::setw(10) << std::setprecision(3) << percentile_ms(all, 0.50)
+                << std::setw(10) << percentile_ms(all, 0.95)
+                << std::setw(10) << percentile_ms(all, 0.99) << "\n";
+    }
   }
 
   if (cfg.mode == "all" || cfg.mode == "http") {
@@ -495,6 +540,12 @@ int main(int argc, char** argv) {
         {"include_ranges", true},
         {"token_ids", query_tokens},
     }.dump();
+    const std::string p_mark_ready = json{
+        {"layout_id", "bench"},
+        {"instance_name", "inst-0"},
+        {"incarnation", "inc-1"},
+        {"digests", hashes_json},
+    }.dump();
 
     std::cout << "\n=== [3] HTTP/1.1 Keep-Alive Benchmark (threads=" << cfg.http_threads << ") ===\n"
               << std::left << std::setw(26) << "Endpoint"
@@ -515,6 +566,7 @@ int main(int argc, char** argv) {
         {"/query_by_hash (ranges)", "/query_by_hash", &p_hash_full},
         {"/query (len)", "/query", &p_tok_len},
         {"/query (ranges)", "/query", &p_tok_full},
+        {"/batch_mark_ready (32)", "/batch_mark_ready", &p_mark_ready},
     };
     for (const auto& hc : cases) {
       for (int conc : cfg.concurrencies) {

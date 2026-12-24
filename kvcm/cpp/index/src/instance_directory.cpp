@@ -9,17 +9,56 @@
 
 namespace kvcm::index {
 
+namespace {
+
+uint64_t allocate_dir_id() noexcept {
+  static std::atomic<uint64_t> next_id{1};
+  return next_id.fetch_add(1, std::memory_order_relaxed);
+}
+
+}  // namespace
+
 InstanceDirectory::InstanceDirectory() : InstanceDirectory(Config{}) {}
 
-InstanceDirectory::InstanceDirectory(Config cfg) : cfg_(std::move(cfg)) {
+InstanceDirectory::InstanceDirectory(Config cfg)
+    : cfg_(std::move(cfg)), dir_id_(allocate_dir_id()) {
   auto initial = std::make_shared<Snapshot>();
   initial->directory_epoch = 1;
   initial->next_inst_id = 1;
-  std::atomic_store_explicit(&snapshot_, std::shared_ptr<const Snapshot>(initial),
-                             std::memory_order_release);
+  publish_snapshot_locked(std::move(initial));
   if (!cfg_.high_water_path.empty()) {
     load_high_water();
   }
+}
+
+void InstanceDirectory::publish_snapshot_locked(
+    std::shared_ptr<const Snapshot> next) noexcept {
+  // Store snapshot_ first with release, then bump epoch_ with release.
+  // Readers acquire-load epoch_ before loading snapshot_, guaranteeing a reader
+  // that observes the new epoch never sees an older snapshot.
+  std::atomic_store_explicit(&snapshot_, std::move(next), std::memory_order_release);
+  epoch_.fetch_add(1, std::memory_order_release);
+}
+
+const std::shared_ptr<const InstanceDirectory::Snapshot>&
+InstanceDirectory::thread_local_snapshot_ptr(uint64_t* out_epoch) const noexcept {
+  struct TlsCache {
+    uint64_t dir_id = 0;
+    uint64_t epoch = 0;
+    std::shared_ptr<const Snapshot> snap;
+  };
+  thread_local TlsCache cache;
+
+  const uint64_t cur_epoch = epoch_.load(std::memory_order_acquire);
+  if (cache.dir_id != dir_id_ || cache.epoch != cur_epoch || !cache.snap) {
+    cache.snap = std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
+    cache.dir_id = dir_id_;
+    cache.epoch = cur_epoch;
+  }
+  if (out_epoch) {
+    *out_epoch = cur_epoch;
+  }
+  return cache.snap;
 }
 
 void InstanceDirectory::load_high_water() {
@@ -49,11 +88,10 @@ void InstanceDirectory::load_high_water() {
     }
   }
   manager_epoch_ = persisted_epoch + 1;
-  auto cur = snapshot();
+  auto cur = std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
   auto next = std::make_shared<Snapshot>(*cur);
   next->next_inst_id = std::max<uint32_t>(next->next_inst_id, persisted_next);
-  std::atomic_store_explicit(&snapshot_, std::shared_ptr<const Snapshot>(next),
-                             std::memory_order_release);
+  publish_snapshot_locked(std::move(next));
 }
 
 void InstanceDirectory::persist_high_water_locked(uint32_t next_id) {
@@ -116,7 +154,7 @@ InstanceDirectory::RegisterResult InstanceDirectory::register_instance(
     throw std::invalid_argument("instance_name must not be empty");
   }
   std::lock_guard<std::mutex> lock(write_mu_);
-  auto cur = snapshot();
+  auto cur = std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
   const std::string key(instance_name);
   const auto existing = cur->by_name.find(key);
   if (existing != cur->by_name.end() && existing->second.incarnation == incarnation) {
@@ -157,15 +195,15 @@ InstanceDirectory::RegisterResult InstanceDirectory::register_instance(
   next->directory_epoch = cur->directory_epoch + 1;
   rebuild_live_index(*next);
 
-  std::atomic_store_explicit(&snapshot_, std::shared_ptr<const Snapshot>(next),
-                             std::memory_order_release);
-  return RegisterResult{new_id, replaced_id, next->directory_epoch, false};
+  const uint64_t new_dir_epoch = next->directory_epoch;
+  publish_snapshot_locked(std::move(next));
+  return RegisterResult{new_id, replaced_id, new_dir_epoch, false};
 }
 
 InstanceDirectory::UnregisterResult InstanceDirectory::unregister_instance(
     std::string_view instance_name, std::string_view incarnation) {
   std::lock_guard<std::mutex> lock(write_mu_);
-  auto cur = snapshot();
+  auto cur = std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
   const std::string key(instance_name);
   const auto existing = cur->by_name.find(key);
   if (existing == cur->by_name.end()) {
@@ -197,14 +235,14 @@ InstanceDirectory::UnregisterResult InstanceDirectory::unregister_instance(
   next->directory_epoch = cur->directory_epoch + 1;
   rebuild_live_index(*next);
 
-  std::atomic_store_explicit(&snapshot_, std::shared_ptr<const Snapshot>(next),
-                             std::memory_order_release);
-  return UnregisterResult{true, old_id, next->directory_epoch};
+  const uint64_t new_dir_epoch = next->directory_epoch;
+  publish_snapshot_locked(std::move(next));
+  return UnregisterResult{true, old_id, new_dir_epoch};
 }
 
 size_t InstanceDirectory::prune_expired_tombstones() {
   std::lock_guard<std::mutex> lock(write_mu_);
-  auto cur = snapshot();
+  auto cur = std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
   const uint32_t now_sec = monotonic_now_sec();
   size_t expired = 0;
   for (const auto& kv : cur->tombstones) {
@@ -223,8 +261,7 @@ size_t InstanceDirectory::prune_expired_tombstones() {
       ++it;
     }
   }
-  std::atomic_store_explicit(&snapshot_, std::shared_ptr<const Snapshot>(next),
-                             std::memory_order_release);
+  publish_snapshot_locked(std::move(next));
   return expired;
 }
 
