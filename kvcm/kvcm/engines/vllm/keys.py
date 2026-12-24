@@ -1,6 +1,6 @@
 """vLLM / vllm-ascend 的 key 计算：token 序列 → 块 hash 链 → PoolKey 字符串。
 
-key 格式与 hash 算法全部 import 上游、不重实现：
+控制面在引擎环境中使用上游实现；独立索引只支持 IndexLayout 指定的固定格式：
 
 - 块 hash 链：vllm ``kv_cache_utils.hash_block_tokens`` +
   ``get_hash_fn_by_name``（仅容器内可用）
@@ -12,18 +12,24 @@ key 格式与 hash 算法全部 import 上游、不重实现：
 上游格式变化（如 rc1 的 ``pcp_rank`` 字段与 ``@pcp:`` 串在 main 被移除）
 自动跟随而不是静默漂移。
 
-容器外（vllm_ascend 不可导入）回退内置 rc1 镜像 ``KeySpec`` 并 stderr 警
+容器外（vllm_ascend 不可导入）回退内置 0.30.0 镜像 ``KeySpec`` 并 stderr 警
 告；镜像与上游的一致性由漂移哨兵
 ``tests/test_vllm_keys.py::test_upstream_parity`` 在容器内把关。
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import pickle
 import re
 import sys
 from collections import defaultdict
-from dataclasses import dataclass, fields
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass, fields
+from functools import cached_property
+from typing import Literal
 
 from kvcm.ops.types import IntentInputError
 
@@ -50,7 +56,7 @@ def group_keys_by_rank(keys: list[str]) -> dict[int, list[str]]:
 # 上游 import（首选路径）
 # ---------------------------------------------------------------------------
 
-_UPSTREAM: tuple | bool | None = None  # (KeyMetadata, PoolKey) | False
+_UPSTREAM: tuple | Literal[False] | None = None  # (KeyMetadata, PoolKey) | False
 
 
 def upstream_key_classes() -> tuple | None:
@@ -70,7 +76,13 @@ def upstream_key_classes() -> tuple | None:
                 PoolKey,
             )
         _UPSTREAM = (KeyMetadata, PoolKey)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - optional native engine initialization
+        if not isinstance(exc, ModuleNotFoundError) or exc.name != "vllm_ascend":
+            print(
+                f"WARN: cannot load vllm_ascend PoolKey ({exc}); "
+                "for multiple platform plugins set VLLM_PLUGINS=ascend before startup",
+                file=sys.stderr,
+            )
         _UPSTREAM = False
     return _UPSTREAM or None
 
@@ -109,19 +121,18 @@ def _make_keys_upstream(
 
 
 # ---------------------------------------------------------------------------
-# 离线镜像（仅回退；rc1 格式）
+# 离线镜像与独立索引
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class KeySpec:
-    """纯 Python 的 rc1 格式镜像。仅离线回退——容器路径走上游 PoolKey。
-    上游改格式则镜像漂移，test_upstream_parity 变红。"""
+    """vLLM-Ascend 0.30.0 格式；旧版显式传 pcp_rank（含 0）。"""
 
     model_name: str
     chunk_hash: str
     head_or_tp_rank: int = 0
-    pcp_rank: int = 0
+    pcp_rank: int | None = None
     dcp_rank: int = 0
     pp_rank: int = 0
     kv_cache_group_id: int = 0
@@ -130,10 +141,10 @@ class KeySpec:
     layer_id: int | None = None
 
     def to_string(self) -> str:
+        pcp = "" if self.pcp_rank is None else f"@pcp:{self.pcp_rank}"
         if self.layer_id is None:
             return (
-                f"{self.model_name}"
-                f"@pcp:{self.pcp_rank}@dcp:{self.dcp_rank}"
+                f"{self.model_name}{pcp}@dcp:{self.dcp_rank}"
                 f"@head_or_tp_rank:{self.head_or_tp_rank}"
                 f"@pp_rank:{self.pp_rank}"
                 f"@group:{self.kv_cache_group_id}"
@@ -142,8 +153,7 @@ class KeySpec:
                 f"@{self.chunk_hash}"
             )
         return (
-            f"{self.model_name}"
-            f"@pcp:{self.pcp_rank}@dcp:{self.dcp_rank}"
+            f"{self.model_name}{pcp}@dcp:{self.dcp_rank}"
             f"@head_or_tp_rank:{self.head_or_tp_rank}"
             f"@group:{self.kv_cache_group_id}"
             f"@cache_role:{self.cache_role}"
@@ -151,6 +161,119 @@ class KeySpec:
             f"@layer_id:{self.layer_id}"
             f"@{self.chunk_hash}"
         )
+
+
+@dataclass(frozen=True)
+class IndexLayout:
+    """D8c: one full-attention group, DP/PCP/DCP/PP rank zero."""
+
+    pool_id: str
+    model_name: str
+    revision: str
+    block_size: int
+    tp_size: int
+    put_step: int = 1
+    with_pcp: bool = False
+    hash_seed: str = "vllm-none-hash"
+
+    def __post_init__(self) -> None:
+        for value in (self.pool_id, self.model_name, self.revision):
+            if (
+                not isinstance(value, str)
+                or not value.strip()
+                or value != value.strip()
+            ):
+                raise ValueError("invalid pool, model or revision")
+        if (
+            any(c in self.model_name for c in ",@\r\n")
+            or type(self.with_pcp) is not bool
+        ):
+            raise ValueError("invalid object key template")
+        if (
+            not isinstance(self.hash_seed, str)
+            or not self.hash_seed
+            or self.hash_seed.strip() != self.hash_seed
+        ):
+            raise ValueError(
+                "hash_seed must be a nonempty string without surrounding whitespace"
+            )
+        for n in (self.block_size, self.tp_size, self.put_step):
+            if type(n) is not int or n <= 0:
+                raise ValueError("expected positive integer layout dimensions")
+        if self.tp_size % self.put_step:
+            raise ValueError("put_step must divide tp_size")
+
+    @property
+    def slices(self) -> int:
+        return self.tp_size // self.put_step
+
+    @cached_property
+    def layout_id(self) -> str:
+        profile = asdict(self)
+        # Keep the original fingerprint field name for explicitly pinned deployments.
+        profile["seed"] = profile.pop("hash_seed")
+        profile.update(
+            tenant="default",
+            template="ascend-full-v1",
+            hash="sha256-pickle5",
+            extra_keys=None,
+        )
+        wire = json.dumps(
+            profile, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        return hashlib.sha256(wire.encode()).hexdigest()
+
+    def hash_chain(self, tokens: list[int]) -> list[bytes]:
+        """vLLM sha256 + hash_block_tokens, pinned protocol 5. Never unpickle input."""
+        return list(self.iter_hashes(tokens))
+
+    def iter_hashes(self, tokens: list[int]) -> Iterator[bytes]:
+        """Validate untyped inputs (including READY events) before hashing."""
+        if not isinstance(tokens, list) or any(
+            type(t) is not int or not 0 <= t < 2**31 for t in tokens
+        ):
+            raise ValueError("invalid token_ids")
+        return self.iter_validated_hashes(tokens)
+
+    def iter_validated_hashes(self, tokens: list[int]) -> Iterator[bytes]:
+        """Hash full blocks lazily after the caller has checked all token IDs."""
+        parent = hashlib.sha256(pickle.dumps(self.hash_seed, protocol=5)).digest()
+        b = self.block_size
+        blocks = len(tokens) // b
+        start, batch_size = 0, 8
+        while start < blocks:
+            stop = min(blocks, start + batch_size)
+            batch = []
+            for i in range(start, stop):
+                block = (parent, tuple(tokens[i * b : (i + 1) * b]), None)
+                parent = hashlib.sha256(pickle.dumps(block, protocol=5)).digest()
+                batch.append(parent)
+            yield from batch
+            start, batch_size = stop, min(512, batch_size * 2)
+
+    @cached_property
+    def _prefixes(self) -> tuple[str, ...]:
+        return tuple(
+            KeySpec(
+                self.model_name, "", r, pcp_rank=0 if self.with_pcp else None
+            ).to_string()
+            for r in range(self.slices)
+        )
+
+    def physical_key(self, digest: bytes, slice_idx: int) -> str:
+        if type(digest) is not bytes or len(digest) != 32:
+            raise ValueError("expected full digest")
+        if type(slice_idx) is not int or not 0 <= slice_idx < self.slices:
+            raise ValueError("invalid slice")
+        return self._prefixes[slice_idx] + digest.hex()
+
+    def parse_object_key(self, key: str) -> tuple[bytes, int]:
+        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key[-64:]):
+            raise ValueError("invalid pool digest")
+        digest, rank = bytes.fromhex(key[-64:]), parse_key_rank(key)
+        if self.physical_key(digest, rank) != key:
+            raise ValueError("foreign or noncanonical object key")
+        return digest, rank
 
 
 _WARNED_MIRROR = False
@@ -170,20 +293,23 @@ def expand_store_keys(
     kv_cache_group_id: int = 0,
     cache_family: str = "default",
     prefer_upstream: bool = True,
+    with_pcp: bool = False,
 ) -> list[str]:
     """块 hash 列表 → 全 rank PoolKey 展开（与引擎调度侧查询 key 的枚举
-    口径一致）。key 字符串默认来自上游 PoolKey；内置镜像仅离线回退。"""
+    口径一致）。上游 PoolKey 自定模板；离线镜像的旧模板用 with_pcp 指定。"""
     global _WARNED_MIRROR
     if include_layers and num_layers <= 0:
         raise ValueError("include_layers requires num_layers > 0")
     use_upstream = prefer_upstream and upstream_key_classes() is not None
     if prefer_upstream and not use_upstream and not _WARNED_MIRROR:
         print(
-            "WARN: vllm_ascend not importable; using built-in rc1 key mirror "
+            "WARN: vllm_ascend not importable; using built-in key mirror "
             "(OFFLINE fallback — format may drift from engine)",
             file=sys.stderr,
         )
         _WARNED_MIRROR = True
+    # Multiple PCP ranks must remain distinguishable in the legacy mirror.
+    mirror_pcp = with_pcp or pcp_size > 1
     head_or_tp_ranks = max(tp_size // max(put_step, 1), 1)
     keys: list[str] = []
     for chunk_hash in chunk_hashes:
@@ -213,7 +339,7 @@ def expand_store_keys(
                                         model_name=model_name,
                                         chunk_hash=chunk_hash,
                                         head_or_tp_rank=head_or_tp_rank,
-                                        pcp_rank=pcp_rank,
+                                        pcp_rank=pcp_rank if mirror_pcp else None,
                                         dcp_rank=dcp_rank,
                                         pp_rank=0,
                                         kv_cache_group_id=kv_cache_group_id,
@@ -227,7 +353,7 @@ def expand_store_keys(
                                     model_name=model_name,
                                     chunk_hash=chunk_hash,
                                     head_or_tp_rank=head_or_tp_rank,
-                                    pcp_rank=pcp_rank,
+                                    pcp_rank=pcp_rank if mirror_pcp else None,
                                     dcp_rank=dcp_rank,
                                     pp_rank=pp_rank,
                                     kv_cache_group_id=kv_cache_group_id,
@@ -263,23 +389,18 @@ def hash_token_block_chain(
 ) -> TokenBlockChain:
     """token 序列 → 满块 hash 链的原值（与引擎同口径，不转十六进制）。
 
-    守卫前置：上游把 NONE_HASH 折入整条 hash 链，PYTHONHASHSEED 未设时
-    rc1 容器的 vllm 用 os.urandom(32) 充盐（对所有算法；vllm main 已改
-    为 sha256 给固定 DEFAULT_NONE_HASH_SEED）。引擎侧固定 PYTHONHASHSEED=0
-    并把 NONE_HASH=hash_fn("0") 折入每个块；控制面不带盐则每跑一次算出
-    不同的链，batch_is_exist 全 miss。实测（2026-10-12）：同 prompt 两次
-    运行两套 key。此处直接报错。
+    READY 补发与控制面跟随引擎的 PYTHONHASHSEED。vLLM 0.30.0 已为
+    sha256 提供固定默认值；旧 rc1 缺种子时使用随机字节，仍需固定为 0。
     """
-    if os.environ.get("PYTHONHASHSEED") != "0":
-        raise IntentInputError(
-            "PYTHONHASHSEED must be '0' to reproduce the engine's block-hash "
-            "chain (vllm init_none_hash salts with os.urandom when unset). "
-            "Export PYTHONHASHSEED=0 and rerun."
-        )
-
     from vllm.utils.hashing import get_hash_fn_by_name
     from vllm.v1.core import kv_cache_utils as ku
 
+    deterministic = hash_algo == "sha256" and hasattr(ku, "resolve_none_hash_seed")
+    if not deterministic and os.environ.get("PYTHONHASHSEED") != "0":
+        raise IntentInputError(
+            "This vLLM version or hash algorithm requires PYTHONHASHSEED=0 "
+            "on both the engine and the control plane"
+        )
     hash_fn = get_hash_fn_by_name(hash_algo)
     ku.init_none_hash(hash_fn)
 

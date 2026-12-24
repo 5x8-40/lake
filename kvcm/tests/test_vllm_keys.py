@@ -1,19 +1,24 @@
 """kvcm.engines.vllm.keys 单元检查。
 
 纯字符串用例随处可跑；``test_upstream_parity`` 是容器内漂移哨兵：内置
-rc1 镜像与真实 vllm-ascend PoolKey 逐字节比对——变红 = 上游改了 key 格
+离线镜像与真实 vllm-ascend PoolKey 逐字节比对——变红 = 上游改了 key 格
 式、镜像回退已过时（更新 KeySpec 或删掉回退）。容器外自动跳过。
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
+import pickle
+import sys
 import tempfile
+from dataclasses import fields
+from importlib.util import find_spec
+from types import SimpleNamespace
 
 import pytest
 
 from kvcm.engines.vllm import keys as km
-from kvcm.ops.base import IntentInputError
 from kvcm.engines.vllm.keys import (
     KeySpec,
     expand_store_keys,
@@ -21,12 +26,13 @@ from kvcm.engines.vllm.keys import (
     load_keys_file,
     parse_key_rank,
 )
+from kvcm.ops.base import IntentInputError
 
 
 def test_pool_key_format() -> None:
     s = KeySpec(model_name="qwen", chunk_hash="abc").to_string()
     assert s == (
-        "qwen@pcp:0@dcp:0@head_or_tp_rank:0@pp_rank:0"
+        "qwen@dcp:0@head_or_tp_rank:0@pp_rank:0"
         "@group:0@cache_role:kv@cache_family:default@abc"
     )
 
@@ -35,6 +41,29 @@ def test_layer_key_format() -> None:
     s = KeySpec(model_name="qwen", chunk_hash="abc", layer_id=3).to_string()
     assert "@layer_id:3@" in s
     assert "@pp_rank:" not in s
+    assert "@pcp:" not in s
+
+
+@pytest.mark.parametrize("layerwise", [True, False])
+def test_mirror_pcp_templates(layerwise):
+    def keys(with_pcp=False, pcp_size=1):
+        return expand_store_keys(
+            model_name="qwen",
+            chunk_hashes=["abc"],
+            tp_size=1,
+            pcp_size=pcp_size,
+            with_pcp=with_pcp,
+            prefer_upstream=False,
+            include_layers=layerwise,
+            num_layers=1,
+        )
+
+    (modern,) = keys()
+    assert modern.startswith("qwen@dcp:0@")
+    assert keys(with_pcp=True) == [modern.replace("@dcp:", "@pcp:0@dcp:")]
+    assert keys(pcp_size=2) == [
+        modern.replace("@dcp:", f"@pcp:{r}@dcp:") for r in range(2)
+    ]
 
 
 def test_expand_tp2() -> None:
@@ -108,7 +137,9 @@ def test_key_computer_expand() -> None:
 def test_plan_tp1_single_seg() -> None:
     kc = km.KeyComputer(model_name="qwen", tp_size=1)
     keys = kc.expand(["h0"])
-    assert kc.build_plan(keys, ["10.0.0.1:5001"]) == [(k, "10.0.0.1:5001") for k in keys]
+    assert kc.build_plan(keys, ["10.0.0.1:5001"]) == [
+        (k, "10.0.0.1:5001") for k in keys
+    ]
 
 
 def test_plan_single_rank_extra_targets_fails() -> None:
@@ -154,12 +185,52 @@ def test_plan_rank_overflow_fails() -> None:
         kc.build_plan(keys, ["10.0.0.1:5001", "10.0.0.1:5002"])
 
 
-@pytest.mark.skipif(
-    km.upstream_key_classes() is None,
-    reason="vllm_ascend not importable (offline)",
-)
+@pytest.mark.parametrize("seed", [None, "0", "123"])
+def test_control_and_index_seed(monkeypatch, seed):
+    if seed is None:
+        monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONHASHSEED", seed)
+    ku = SimpleNamespace()
+
+    def sha256(obj):
+        return hashlib.sha256(pickle.dumps(obj, protocol=5)).digest()
+
+    def init(fn):
+        ku.root = fn(os.getenv("PYTHONHASHSEED", "vllm-none-hash"))
+
+    ku.init_none_hash = init
+    ku.hash_block_tokens = lambda fn, parent, ids, extra: fn(
+        (parent or ku.root, ids, extra)
+    )
+    monkeypatch.setitem(sys.modules, "vllm.v1.core", SimpleNamespace(kv_cache_utils=ku))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.utils.hashing",
+        SimpleNamespace(get_hash_fn_by_name=lambda _: sha256),
+    )
+    tokens = tuple(range(256))
+    if seed != "0":
+        with pytest.raises(IntentInputError, match="PYTHONHASHSEED"):
+            km.hash_token_block_chain(tokens, 128, "sha256")
+    ku.resolve_none_hash_seed = lambda _: os.getenv("PYTHONHASHSEED", "vllm-none-hash")
+    layout = km.IndexLayout(
+        "p", "qwen", "v1", 128, 2, hash_seed=seed or "vllm-none-hash"
+    )
+    published = km.hash_token_block_chain(tokens, 128, "sha256")
+    assert list(published.block_hashes) == layout.hash_chain(list(tokens))
+
+
 def test_upstream_parity() -> None:
     """容器内哨兵：镜像必须与上游 PoolKey 逐字节一致。"""
+    if find_spec("vllm_ascend") is None:
+        pytest.skip("vllm_ascend not installed (offline)")
+    classes = km.upstream_key_classes()
+    assert classes is not None, (
+        "vllm_ascend is installed but PoolKey failed to load. "
+        "For multiple platform plugins rerun with VLLM_PLUGINS=ascend."
+    )
+    with_pcp = any(f.name == "pcp_rank" for f in fields(classes[0]))
     for tp, step in [(1, 1), (2, 1), (4, 1), (4, 2), (4, 4)]:
         up = expand_store_keys(
             model_name="qwen",
@@ -174,6 +245,7 @@ def test_upstream_parity() -> None:
             tp_size=tp,
             put_step=step,
             prefer_upstream=False,
+            with_pcp=with_pcp,
         )
         assert up == mir, (
             f"DRIFT: upstream PoolKey != builtin mirror (tp={tp} put_step={step})\n"
@@ -195,5 +267,6 @@ def test_upstream_parity() -> None:
         include_layers=True,
         num_layers=2,
         prefer_upstream=False,
+        with_pcp=with_pcp,
     )
     assert up_l == mir_l, f"DRIFT (layerwise): upstream={up_l}\nmirror={mir_l}"
