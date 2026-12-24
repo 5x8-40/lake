@@ -164,40 +164,50 @@ Offset  Size  Field           Semantics
 
 ## 7. 性能验证与 Kunpeng 920 实机压测记录
 
-### 7.1 Kunpeng 920 (`aarch64`, 192 核 / 8 NUMA) 首轮实机验证结果
+### 7.1 Kunpeng 920 (`aarch64`, 192 核 / 8 NUMA) 实机终态验证（对比旧 Python 基线）
 
-在昇腾服务器纯 CPU 容器（HCE 3.0 `aarch64`，`g++ 12.3.1`，`cmake 4.4.4`，`OpenSSL 3.0.12`）完成 100 万块（1,000,032 块 × 256 桶 × 8 候选 × 32 块/请求，32 HTTP 线程，全部 `Errs=0`）与真实 `vllm 0.30.0` / `vllm-ascend 0.30.0` 双种子逐字节对拍（`range(256)` 与 32 块 `range(4096)` 全部 100% 一致）：
+在昇腾服务器纯 CPU 容器（HCE 3.0 `aarch64`，`g++ 12.3.1`，`cmake 4.4.4`，`OpenSSL 3.0.12`，`Release` 零警告编译，`ctest` **11/11 全通 0.47 s**）完成 100 万块（1,000,032 块 × 256 桶 × 8 候选 × 32 块/请求，32 HTTP 线程，全部 `Errs=0`）与真实 `vllm 0.30.0` / `vllm-ascend 0.30.0` 双种子逐字节对拍（`range(256)` 与 32 块 `range(4096)` 全部 100% 一致）：
 
-| 指标 | 旧 Python 分片版（Kunpeng 920 单进程 / 8 进程） | 新 C++ 三表去分片版（Kunpeng 920 首轮，单进程） | 对比改善 |
+| 指标 | 旧 Python 分片版（Kunpeng 920 单进程 / 8 进程） | 新 C++ 三表去分片版（Kunpeng 920 二轮终态，单进程） | 对比改善 |
 |---|---|---|---|
 | **100 万块建表耗时** | 97.8 s（1p）/ 113 s（8p） | **0.43 s**（全内联 `overflow=0`） | **快 227×** |
-| **100 万块进程 RSS** | 555.7 MiB（547 B/块）；8 进程 **4.34 GiB** | **88.86 MiB 总计 / 86.39 MiB 净增（90.59 B/块）** | **单进程降 6.3×，较 8 进程省 49×** |
-| **HTTP `/query_by_hash` (len)** | 8c: 1p 9.77 ms / 8p 4,568 QPS · 3.84 ms | **8c: 48,156 QPS · P99 0.202 ms**；**32c: 181,710 QPS · P99 0.219 ms** | 8c **10.5× QPS / 19× 降 P99**；1c→32c **28.1×** 近似线性扩展 |
-| **HTTP `/query_by_hash` (ranges)** | 8c: 1p 21.46 ms / 8p **75.25 ms GC**（16c 114.4 ms） | **8c: 43,633 QPS · P99 0.218 ms**；**32c: 170,295 QPS · P99 0.227 ms** | 彻底消除 GC 尖刺，**P99 降 345×–513×** |
-| **HTTP `/query` (4,096 tok)** | 8c: 8p 4,079 QPS · 4.51 ms (len) / 2,439 QPS · 7.79 ms (ranges) | **8c: 11,150 QPS · P99 0.831 ms**；**32c: 33,171–35,328 QPS · P99 1.26–1.36 ms** | 32c 仍不到 3 ms 路由预算的一半 |
-| **HTTP `/batch_mark_ready (32)`（写）** | — | **8c: 47,167 req/s（151 万块/秒）· P99 0.346 ms**；32c: 22,338 req/s · P99 2.08 ms | 16–32c 受 `_Sp_locker` 争抢回落（已修复，见 §7.2） |
-| **动态扩缩 + ABA + GC 压测** | — | 387,473 查询 · 45,480 过期写拦截 · **0 ABA 违规** · 4,096 溢出块 100% 自动回缩内联 | 11 个 HTTP 端点与高水位落盘全通 |
+| **100 万块进程 RSS** | 555.7 MiB（547 B/块）；8 进程 **4.34 GiB** | **88.80 MiB 总计 / 86.20 MiB 净增（90.39 B/块）** | **单进程降 6.3×，较 8 进程省 49×** |
+| **HTTP `/query_by_hash` (len)** | 8c: 1p 9.77 ms / 8p 4,568 QPS · 3.84 ms | **8c: 49,057 QPS · P99 0.202 ms**；**32c: 186,376 QPS · P99 0.211 ms** | 8c **10.7× QPS / 19× 降 P99**；1c→32c **27.9×** 近似线性扩展 |
+| **HTTP `/query_by_hash` (ranges)** | 8c: 1p 21.46 ms / 8p **75.25 ms GC**（16c 114.4 ms） | **8c: 43,681 QPS · P99 0.224 ms**；**32c: 168,762 QPS · P99 0.225 ms** | 彻底消除 GC 尖刺，**P99 降 336×–515×** |
+| **HTTP `/query` (4,096 tok)** | 8c: 8p 4,079 QPS · 4.51 ms (len) / 2,439 QPS · 7.79 ms (ranges) | **8c: 11,681–11,849 QPS · P99 0.727–0.736 ms**；**32c: 46,619–47,392 QPS · P99 0.734–0.743 ms** | 8c–32c P99 稳平 **0.73–0.75 ms**（不到 3 ms 预算的 1/4），1c→32c **31×** 线性扩展 |
+| **HTTP `/batch_mark_ready (32)`（写）** | — | **8c: 61,717 req/s · P99 0.160 ms**；**32c: 242,526 req/s（776 万块/秒）· P99 0.166 ms** | 1c→32c **23.4×** 线性扩展，P99 稳压 0.17 ms |
+| **动态扩缩 + ABA + GC 压测** | — | **641,707 查询** · 45,600 过期写拦截 · **0 ABA 违规** · 4,096 溢出块 100% 自动回缩内联 | 11 个 HTTP 端点、`incarnation` 400 校验与高水位落盘全通 |
 
-### 7.2 首轮实机发现的 3 项优化及 x86_64 回归结果（待 Kunpeng 920 二轮复测）
+### 7.2 Kunpeng 920 (`aarch64`, 8 NUMA) 三项优化修复前后实机对照
 
-首轮 Kunpeng 920 实机验证定位出 3 项高并发与健壮性改进点，均已在本版本修复并补充单元测试（11/11 全通，Release / ASan+UBSan / TSan 零告警零泄漏）：
+首轮 Kunpeng 920 实机验证定位出 3 项高并发与健壮性改进点，修复后（`0a7b42f` / `860c681`）经二轮纯 CPU 实机复测全部达成并超额兑现收益：
 
-1. **消除 `InstanceDirectory::snapshot()` 在 GCC 12 下的 8-NUMA `_Sp_locker` 竞争**：引入 `dir_id_` + `alignas(64) epoch_` + `thread_local` 快照缓存，并在 `ChunkTable` / `IndexEngine` 批量接口中复用单份快照（写锁内仅做 1 ns `epoch()` 复核）。
-2. **消除 OpenSSL 3.0 `EVP_sha256()` 每块 provider 查找锁**：在 OpenSSL >= 3.0 使用全局 RAII 单例 `EVP_MD_fetch(nullptr, "SHA256", nullptr)`（退出时 `EVP_MD_free`），OpenSSL 1.1.x 保持回退 `EVP_sha256()`。
-3. **HTTP `incarnation` 严格字符串类型校验**：所有接收 `incarnation` / `generation` 的端点遇到非字符串且非 `null` JSON 值时返回 HTTP `400`。
+1. **修复 1（`InstanceDirectory::snapshot()` 8-NUMA 无锁 `dir_id`/`epoch` + `thread_local` 缓存 + 批量快照复用）**：彻底根除 GCC 12 libstdc++ `_Sp_locker` 跨 NUMA 自旋锁与引用计数争抢。
+2. **修复 2（OpenSSL 3.0 `EVP_MD_fetch("SHA256")` 全局 RAII 缓存）**：彻底消除 OpenSSL 3.0 每块 `EVP_DigestInit_ex` 的隐式 provider lookup 锁。
+3. **修复 3（HTTP `incarnation` 严格字符串类型校验）**：实启 `kvcm_index_server` 验证 `/instances/register`、`/instances/unregister`、`/batch_mark_ready`、`/batch_invalidate_instance` 及 `/query`、`/query_by_hash`、`/batch_query` 的 `candidates[].incarnation`：传入 `1`、`true`、`{}`、`[1, 2]` 全部显式返回 HTTP `400` `{"error":"incarnation must be a string"}`，合法字符串 `"inc-1"` 全部返回 `200`。
 
-优化后云端 4 vCPU x86_64（OpenSSL 3.0.13）100 万块回归对比：
+#### 修复前后核心写/哈希/读与回归对照（1,000,032 块 × 256 桶 × 32 块/请求，32 HTTP 线程，`Errs=0`）
 
-| 工作负载（1,000,032 块 × 256 桶 × 8 候选 × 32 块/请求） | 优化前（4 vCPU） | 优化后（4 vCPU） | 变化 |
-|---|---|---|---|
-| **100 万块净增 RSS** | 84.71 MiB（88.83 B/块） | **84.35 MiB（88.45 B/块），填充 0.24 s** | 保持极低内存占用 |
-| **进程内 `query_tokens` (4,096 tok, 4c)** | ~35,000 QPS / P99 0.140 ms | **71,616 QPS / P50 0.056 ms / P99 0.066 ms** | **+2.0× QPS，P99 减半**（OpenSSL 3.0 `EVP_MD_fetch` 生效） |
-| **进程内 `batch_mark_ready(32)` (4c / 16c)** | — | **1,073,497 req/s (4c) · 1,124,562 req/s (16c, P99 0.007 ms)** | 4c→16c **零回落**（`>3,500 万块/秒`） |
-| **HTTP `/batch_mark_ready (32)` (4c / 16c)** | — | **57,250 req/s (4c, P99 0.110 ms) · 57,617 req/s (16c, P99 0.505 ms)** | 4c→16c **零回落**，`Errs=0` |
-| **HTTP `/query_by_hash` (8c / 16c)** | 8c 42.1k / P99 0.294 ms | **8c 43.4k / P99 0.368 ms（ranges P99 0.294 ms）；16c 42.1k / P99 0.739 ms** | 稳定保持 < 0.8 ms |
-| **HTTP `/query` (4,096 tok, 4c / 8c)** | 8c 8,735 QPS / P99 1.495 ms | **4c 9,196 QPS / P99 0.455 ms · 8c 9,171 QPS / P99 1.334 ms** | 4 vCPU 满载下 P99 再降 11% |
+| 维度 & 工作负载 | 并发 | 首轮基线 (`9bd7966`) | 二轮复测 (`860c681`) | QPS 提升 / P99 改善 |
+|---|---:|---|---|---|
+| **100 万块净增 RSS / 填充** | — | 86.39 MiB（90.59 B/块）/ 0.43 s | **86.20 MiB（90.39 B/块）/ 0.43 s** | 零内存回归（总 RSS 88.80 MiB） |
+| **进程内 `batch_mark_ready(32)`** | 1c / 4c / 8c | 103.0k / 50.4k / 50.1k req/s | **414.3k / 787.5k / 883.6k req/s** | **4.02× / 15.63× / 17.65×** |
+| **进程内 `batch_mark_ready(32)`** | **16c** | 37,577 req/s · P99 0.716 ms | **1,704,048 req/s（5,453 万块/秒）· P99 0.025 ms** | **45.35× QPS，P99 降 28.6×** |
+| **进程内 `batch_mark_ready(32)`** | **32c** | 22,910 req/s · P99 2.191 ms | **1,294,950 req/s · P99 0.075 ms** | **56.52× QPS，P99 降 29.2×** |
+| **HTTP `/batch_mark_ready (32)`** | 8c | 47,167 req/s · P99 0.346 ms | **61,717 req/s · P99 0.160 ms** | **1.31× QPS，P99 降 2.16×** |
+| **HTTP `/batch_mark_ready (32)`** | **16c** | 28,681 req/s · P99 0.907 ms | **122,105 req/s · P99 0.164 ms** | **4.26× QPS，P99 降 5.53×** |
+| **HTTP `/batch_mark_ready (32)`** | **32c** | 22,338 req/s · P99 2.078 ms | **242,526 req/s（776 万块/秒）· P99 0.166 ms** | **10.86× QPS，P99 降 12.52×** |
+| **进程内 `query_tokens` (len)** | 8c / 16c | 41.1k / 42.2k QPS · P99 0.277 / 0.756 ms | **97.8k / 197.3k QPS · P99 0.091 / 0.094 ms** | **2.38× / 4.68× QPS，P99 降 3.0–8.0×** |
+| **进程内 `query_tokens` (len)** | **32c** | 38,140 QPS · P99 1.746 ms | **376,595 QPS · P99 0.099 ms** | **9.87× QPS，P99 降 17.64×** |
+| **进程内 `query_tokens` (ranges)** | **32c** | 35,795 QPS · P99 1.832 ms | **371,830 QPS · P99 0.104 ms** | **10.39× QPS，P99 降 17.62×** |
+| **HTTP `/query (len)` (4,096 tok)** | 8c / 16c / **32c** | 11.2k / 21.2k / 33.2k QPS · P99 0.83 / 0.89 / 1.36 ms | **11.8k / 23.7k / 47.4k QPS · P99 0.727 / 0.737 / 0.734 ms** | 32c **+42.9% QPS，P99 降 45.9%** |
+| **HTTP `/query (ranges)` (4,096 tok)** | 8c / 16c / **32c** | 11.0k / 20.7k / 35.3k QPS · P99 0.82 / 0.89 / 1.26 ms | **11.7k / 23.4k / 46.6k QPS · P99 0.736 / 0.752 / 0.743 ms** | 32c **+32.0% QPS，P99 降 41.2%** |
+| **进程内 `query_by_hash` (len/ranges)** | **32c** | 514.3k / 537.0k QPS | **660.2k / 777.9k QPS** | **+28.4% / +44.9% QPS** |
+| **动态扩缩 + ABA churn 查询** | 4 读 + 1 写 | 387,473 查询 · `aba_violations=0` | **641,707 查询** · `aba_violations=0` · `overflow_chunks=0` | **+65.6% 吞吐**，零违规、100% 回缩 |
 
-### 7.3 昇腾 Kunpeng 920 (`aarch64`) 离线编译与二轮复测命令
+> 云端 4 vCPU x86_64 CI / 本地回归（Release / ASan+UBSan / TSan `ctest` 11/11 全通零泄漏零竞态）：100 万块净增 RSS **84.35 MiB（88.45 B/块）**，进程内 `query_tokens(4c)` **71.6k QPS**（+2.0×），`batch_mark_ready(32)` 16c **1.12M req/s**（HTTP 16c **57.6k req/s**，零回落）。
+
+### 7.3 昇腾 Kunpeng 920 (`aarch64`) 离线编译与复测命令
 
 所有 C++ 第三方单头文件（`ankerl::unordered_dense`、`cpp-httplib`、`nlohmann/json`）已内置在 `kvcm/cpp/index/third_party/`，Kunpeng 920 上只需 `g++`、`cmake` 与 `libssl-dev` / `openssl-devel` 即可离线编译运行：
 
