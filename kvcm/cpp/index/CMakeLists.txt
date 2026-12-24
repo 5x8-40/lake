@@ -1,0 +1,97 @@
+cmake_minimum_required(VERSION 3.16)
+project(kvcm_shared_pool_index LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(ENABLE_ASAN "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+option(ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+option(KVCM_BUILD_TESTS "Build unit and integration tests" ON)
+option(KVCM_BUILD_BENCH "Build standalone benchmark binary" ON)
+option(KVCM_USE_SYSTEM_DEPS "Prefer system nlohmann/json and cpp-httplib over vendored headers" OFF)
+
+if(ENABLE_ASAN AND ENABLE_TSAN)
+  message(FATAL_ERROR "ENABLE_ASAN and ENABLE_TSAN are mutually exclusive")
+endif()
+
+find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
+
+add_library(kvcm_index_core STATIC
+  src/hasher.cpp
+  src/instance_directory.cpp
+  src/chunk_table.cpp
+  src/layout_registry.cpp
+  src/index_engine.cpp
+  src/http_server.cpp
+)
+
+target_include_directories(kvcm_index_core
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+
+if(KVCM_USE_SYSTEM_DEPS)
+  find_package(nlohmann_json QUIET)
+  if(nlohmann_json_FOUND)
+    target_link_libraries(kvcm_index_core PUBLIC nlohmann_json::nlohmann_json)
+  endif()
+endif()
+
+# Mark vendored single-header libraries as SYSTEM so strict compiler warnings
+# apply only to kvcm_index sources.
+target_include_directories(kvcm_index_core SYSTEM
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party>
+)
+
+target_link_libraries(kvcm_index_core
+  PUBLIC
+    OpenSSL::Crypto
+    Threads::Threads
+)
+
+target_compile_definitions(kvcm_index_core
+  PUBLIC
+    CPPHTTPLIB_TCP_NODELAY=true
+)
+
+function(kvcm_apply_flags target_name)
+  target_compile_options(${target_name} PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wno-unused-parameter
+  )
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(${target_name} PRIVATE -Wno-maybe-uninitialized)
+  endif()
+  if(ENABLE_ASAN)
+    target_compile_options(${target_name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+    target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
+  elseif(ENABLE_TSAN)
+    target_compile_options(${target_name} PRIVATE -fsanitize=thread -fno-omit-frame-pointer -g)
+    target_link_options(${target_name} PRIVATE -fsanitize=thread)
+  endif()
+endfunction()
+
+kvcm_apply_flags(kvcm_index_core)
+
+add_executable(kvcm_index_server src/main.cpp)
+target_link_libraries(kvcm_index_server PRIVATE kvcm_index_core)
+kvcm_apply_flags(kvcm_index_server)
+
+if(KVCM_BUILD_TESTS)
+  enable_testing()
+  add_executable(kvcm_index_tests tests/test_kvcm_index.cpp)
+  target_link_libraries(kvcm_index_tests PRIVATE kvcm_index_core)
+  kvcm_apply_flags(kvcm_index_tests)
+  add_test(NAME kvcm_index_tests COMMAND kvcm_index_tests)
+endif()
+
+if(KVCM_BUILD_BENCH)
+  add_executable(kvcm_index_bench bench/kvcm_index_bench.cpp)
+  target_link_libraries(kvcm_index_bench PRIVATE kvcm_index_core)
+  kvcm_apply_flags(kvcm_index_bench)
+endif()

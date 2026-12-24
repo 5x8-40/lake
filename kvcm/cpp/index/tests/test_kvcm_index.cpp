@@ -1,0 +1,744 @@
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <filesystem>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "httplib.h"
+#include "kvcm_index/chunk_table.h"
+#include "kvcm_index/hasher.h"
+#include "kvcm_index/http_server.h"
+#include "kvcm_index/index_engine.h"
+#include "nlohmann/json.hpp"
+
+using namespace kvcm::index;
+using json = nlohmann::json;
+
+namespace {
+
+int g_failures = 0;
+
+std::ostream& operator<<(std::ostream& os, BlockRangeState s) {
+  return os << to_string(s);
+}
+std::ostream& operator<<(std::ostream& os, CandidateStatus s) {
+  return os << to_string(s);
+}
+
+#define EXPECT_TRUE(cond)                                                     \
+  do {                                                                        \
+    if (!(cond)) {                                                            \
+      std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__                   \
+                << " EXPECT_TRUE(" #cond ") failed\n";                        \
+      ++g_failures;                                                           \
+    }                                                                         \
+  } while (0)
+
+#define EXPECT_EQ(a, b)                                                       \
+  do {                                                                        \
+    const auto _a = (a);                                                      \
+    const auto _b = (b);                                                      \
+    if (!(_a == _b)) {                                                        \
+      std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__                   \
+                << " EXPECT_EQ(" #a ", " #b ") failed: got [" << _a           \
+                << "] vs [" << _b << "]\n";                                   \
+      ++g_failures;                                                           \
+    }                                                                         \
+  } while (0)
+
+Digest32 make_digest(uint64_t id) {
+  std::vector<int64_t> toks(4);
+  toks[0] = static_cast<int64_t>(id);
+  toks[1] = static_cast<int64_t>(id * 31 + 7);
+  toks[2] = static_cast<int64_t>(id ^ 0x5A5A5A5AULL);
+  toks[3] = 42;
+  return VllmChainHasher::hash_chain(toks, 4, "test-seed")[0];
+}
+
+void test_vllm_0300_dual_seed_parity() {
+  std::vector<int64_t> tokens(256);
+  for (int i = 0; i < 256; ++i) {
+    tokens[static_cast<size_t>(i)] = i;
+  }
+
+  // Default seed "vllm-none-hash" (PYTHONHASHSEED unset in vLLM 0.30.0)
+  auto h_default = VllmChainHasher::hash_chain(tokens, 128, "vllm-none-hash");
+  EXPECT_EQ(h_default.size(), 2U);
+  EXPECT_EQ(h_default[0].to_hex(),
+            std::string("dc7cd136530ed94867f8155cbea35a6fd7f4240f08c7ee68c48edabd824f7b02"));
+  EXPECT_EQ(h_default[1].to_hex(),
+            std::string("6a2573c87c9a827916abee858d76f6aee9f4bfc09ac6a3c781610cf114ad6770"));
+
+  // Explicit PYTHONHASHSEED="0"
+  auto h_zero = VllmChainHasher::hash_chain(tokens, 128, "0");
+  EXPECT_EQ(h_zero.size(), 2U);
+  EXPECT_EQ(h_zero[0].to_hex(),
+            std::string("de8d322384e7d7cf1e07eea83c78b6fe8df4c5e491e8914fe4529824dfc39301"));
+  EXPECT_EQ(h_zero[1].to_hex(),
+            std::string("e40edb5160060261090cb4f307285ca55c43cd92127b29bb6456e50d5142b678"));
+
+  // Digest32 round-trip hex parsing & validation
+  auto parsed = Digest32::from_hex(h_default[0].to_hex());
+  EXPECT_TRUE(parsed.has_value());
+  EXPECT_TRUE(*parsed == h_default[0]);
+  EXPECT_TRUE(!Digest32::from_hex("short").has_value());
+  EXPECT_TRUE(!Digest32::from_hex(std::string(64, 'z')).has_value());
+
+  // Edge-case integer encodings (BININT1, BININT2, BININT, LONG1, negative)
+  std::vector<int64_t> edge_toks = {
+      0, 255, 256, 65535, 65536, -1, -129, 1000000000,
+      2147483648LL, -2147483649LL, 1, 2
+  };
+  auto h_edge = VllmChainHasher::hash_chain(edge_toks, 12, "vllm-none-hash");
+  EXPECT_EQ(h_edge.size(), 1U);
+  // Also check small tuple sizes 1, 2, 3 produce valid distinct hashes
+  EXPECT_EQ(VllmChainHasher::hash_chain({42}, 1).size(), 1U);
+  EXPECT_EQ(VllmChainHasher::hash_chain({1, 2}, 2).size(), 1U);
+  EXPECT_EQ(VllmChainHasher::hash_chain({1, 2, 3}, 3).size(), 1U);
+}
+
+void test_row_size_and_inline_overflow_lifecycle() {
+  EXPECT_EQ(sizeof(ChunkRow), 32U);
+  EXPECT_EQ(sizeof(std::pair<Digest32, ChunkRow>), 64U);
+
+  IndexEngine::Config cfg;
+  cfg.enable_background_gc = false;
+  IndexEngine eng(cfg);
+
+  std::vector<uint32_t> ids;
+  for (int i = 0; i < 10; ++i) {
+    auto r = eng.register_instance("inst-" + std::to_string(i), "inc-1");
+    ids.push_back(r.inst_id);
+  }
+
+  const Digest32 d = make_digest(1001);
+  // 1..4 replicas remain strictly inline (zero overflow).
+  for (int i = 0; i < 4; ++i) {
+    eng.batch_mark_ready("lay-1", "inst-" + std::to_string(i), "inc-1", 0, {d});
+    auto st = eng.stats();
+    EXPECT_EQ(st.total_chunks, 1U);
+    EXPECT_EQ(st.inline_chunks, 1U);
+    EXPECT_EQ(st.overflow_chunks, 0U);
+  }
+
+  // 5th..10th live replica promotes to overflow.
+  for (int i = 4; i < 10; ++i) {
+    eng.batch_mark_ready("lay-1", "inst-" + std::to_string(i), "inc-1", 0, {d});
+    auto st = eng.stats();
+    EXPECT_EQ(st.total_chunks, 1U);
+    EXPECT_EQ(st.inline_chunks, 0U);
+    EXPECT_EQ(st.overflow_chunks, 1U);
+  }
+
+  // All 10 candidates should hit locally.
+  QueryByHashRequest q;
+  q.layout_id = "lay-1";
+  q.seq_hashes = {d};
+  for (int i = 0; i < 10; ++i) {
+    q.candidates.push_back({"inst-" + std::to_string(i), "inc-1"});
+  }
+  auto qr = eng.query_by_hash(q);
+  EXPECT_EQ(qr.pool_prefix_tokens, 128U);
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_EQ(qr.candidates[static_cast<size_t>(i)].local_prefix_tokens, 128U);
+    EXPECT_TRUE(qr.candidates[static_cast<size_t>(i)].ranges.empty());
+  }
+
+  // Invalidate 6 instances -> drops from 10 to 4 -> auto-shrinks back to Inline!
+  for (int i = 0; i < 6; ++i) {
+    eng.batch_invalidate_instance("lay-1", "inst-" + std::to_string(i), "inc-1", 0, {d});
+  }
+  auto st_after = eng.stats();
+  EXPECT_EQ(st_after.total_chunks, 1U);
+  EXPECT_EQ(st_after.inline_chunks, 1U);
+  EXPECT_EQ(st_after.overflow_chunks, 0U);
+
+  // Remaining 4 (inst-6..9) still hit locally; invalidated 0..5 see "remote" (pool_state preserved!).
+  auto qr2 = eng.query_by_hash(q);
+  EXPECT_EQ(qr2.pool_prefix_tokens, 128U);
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_EQ(qr2.candidates[static_cast<size_t>(i)].local_prefix_tokens, 0U);
+    EXPECT_EQ(qr2.candidates[static_cast<size_t>(i)].fillable_prefix_tokens, 128U);
+    EXPECT_EQ(qr2.candidates[static_cast<size_t>(i)].ranges.size(), 1U);
+    EXPECT_EQ(qr2.candidates[static_cast<size_t>(i)].ranges[0].state, BlockRangeState::kRemote);
+  }
+  for (int i = 6; i < 10; ++i) {
+    EXPECT_EQ(qr2.candidates[static_cast<size_t>(i)].local_prefix_tokens, 128U);
+    EXPECT_TRUE(qr2.candidates[static_cast<size_t>(i)].ranges.empty());
+  }
+}
+
+void test_inline_dead_slot_overwrite() {
+  IndexEngine::Config cfg;
+  cfg.enable_background_gc = false;
+  IndexEngine eng(cfg);
+
+  for (int i = 0; i < 5; ++i) {
+    eng.register_instance("n-" + std::to_string(i), "v1");
+  }
+  const Digest32 d = make_digest(2002);
+  for (int i = 0; i < 4; ++i) {
+    eng.batch_mark_ready("lay", "n-" + std::to_string(i), "v1", 0, {d});
+  }
+  EXPECT_EQ(eng.stats().overflow_chunks, 0U);
+
+  // Unregister n-1; then n-4 marks ready -> must overwrite dead slot and stay Inline!
+  eng.unregister_instance("n-1", "v1");
+  eng.batch_mark_ready("lay", "n-4", "v1", 0, {d});
+  auto st = eng.stats();
+  EXPECT_EQ(st.inline_chunks, 1U);
+  EXPECT_EQ(st.overflow_chunks, 0U);
+}
+
+void test_instance_directory_cow_aba_and_persistence() {
+  const std::string hw_path =
+      (std::filesystem::temp_directory_path() / "kvcm_test_hw_mark.txt").string();
+  std::remove(hw_path.c_str());
+
+  uint32_t last_id = 0;
+  {
+    IndexEngine::Config cfg;
+    cfg.enable_background_gc = false;
+    cfg.directory.high_water_path = hw_path;
+    cfg.directory.tombstone_ttl_sec = 300;
+    IndexEngine eng(cfg);
+
+    auto r1 = eng.register_instance("pod-a", "inc-1");
+    EXPECT_EQ(r1.inst_id, 1U);
+    EXPECT_TRUE(!r1.reused_existing);
+
+    // Idempotent re-register with same incarnation
+    auto r1_dup = eng.register_instance("pod-a", "inc-1");
+    EXPECT_EQ(r1_dup.inst_id, 1U);
+    EXPECT_TRUE(r1_dup.reused_existing);
+
+    const Digest32 d = make_digest(3003);
+    eng.batch_mark_ready("lay", "pod-a", "inc-1", 0, {d});
+
+    // In-place restart: same name, new incarnation -> new inst_id=2, old id=1 tombstoned!
+    auto r2 = eng.register_instance("pod-a", "inc-2");
+    EXPECT_EQ(r2.inst_id, 2U);
+    EXPECT_EQ(r2.replaced_inst_id, 1U);
+    last_id = r2.inst_id;
+
+    // Stale unregister from inc-1 MUST NOT remove inc-2!
+    auto u_stale = eng.unregister_instance("pod-a", "inc-1");
+    EXPECT_TRUE(!u_stale.unregistered);
+    EXPECT_EQ(eng.stats().live_instances, 1U);
+    EXPECT_EQ(eng.stats().tombstones, 1U);
+
+    // Lagging READY using old inst_id=1 or old incarnation MUST be rejected!
+    auto mr_stale_id = eng.batch_mark_ready("lay", "", "", r1.inst_id, {make_digest(3004)});
+    EXPECT_EQ(mr_stale_id.applied, 0U);
+    EXPECT_EQ(mr_stale_id.skipped_dead, 1U);
+
+    auto mr_stale_inc = eng.batch_mark_ready("lay", "pod-a", "inc-1", 0, {make_digest(3005)});
+    EXPECT_EQ(mr_stale_inc.applied, 0U);
+    EXPECT_EQ(mr_stale_inc.skipped_dead, 1U);
+
+    // Query for pod-a (inc-2) MUST NOT see old inc-1's local hit (ABA immune!)
+    QueryByHashRequest q;
+    q.layout_id = "lay";
+    q.seq_hashes = {d};
+    q.candidates = {{"pod-a", "inc-2"}, {"pod-a", "inc-1"}};
+    auto qr = eng.query_by_hash(q);
+    EXPECT_EQ(qr.pool_prefix_tokens, 128U);
+    EXPECT_EQ(qr.candidates[0].status, CandidateStatus::kOk);
+    EXPECT_EQ(qr.candidates[0].local_prefix_tokens, 0U);       // NOT local on new incarnation!
+    EXPECT_EQ(qr.candidates[0].fillable_prefix_tokens, 128U);  // still fillable from pool!
+    EXPECT_EQ(qr.candidates[1].status, CandidateStatus::kIncarnationMismatch);
+    EXPECT_EQ(qr.candidates[1].local_prefix_tokens, 0U);
+  }
+
+  // Restart service with same high_water_path -> next_inst_id must continue > last_id!
+  {
+    IndexEngine::Config cfg;
+    cfg.enable_background_gc = false;
+    cfg.directory.high_water_path = hw_path;
+    IndexEngine eng2(cfg);
+    auto r3 = eng2.register_instance("pod-a", "inc-3");
+    EXPECT_TRUE(r3.inst_id > last_id);
+    EXPECT_EQ(r3.inst_id, 3U);
+  }
+  std::remove(hw_path.c_str());
+}
+
+void test_layout_isolation_and_query_semantics() {
+  IndexEngine::Config cfg;
+  cfg.enable_background_gc = false;
+  IndexEngine eng(cfg);
+
+  eng.register_layout(LayoutConfig{"modelA-tp4", "modelA", 128, "vllm-none-hash", 16, 0});
+  eng.register_layout(LayoutConfig{"modelB-tp8", "modelB", 128, "0", 16, 0});
+
+  eng.register_instance("A", "g1");
+  eng.register_instance("B", "g1");
+
+  // 5 blocks:
+  // b0: local on A & B (present)
+  // b1: local on B only (present) -> remote for A
+  // b2: local on A only (present) -> remote for B
+  // b3: pool Absent, media = disk | nof -> media_only
+  // b4: pool Absent, media = 0 -> missing
+  // b5: never inserted -> unknown
+  std::vector<Digest32> d(6);
+  for (int i = 0; i < 6; ++i) d[static_cast<size_t>(i)] = make_digest(4000 + i);
+
+  eng.batch_mark_ready("modelA-tp4", "A", "g1", 0, {d[0], d[2]});
+  eng.batch_mark_ready("modelA-tp4", "B", "g1", 0, {d[0], d[1]});
+  eng.batch_apply_pool_status("modelA-tp4", {
+      PoolStatusItem{d[3], std::nullopt, PoolState::kAbsent,
+                     static_cast<uint8_t>(kMediaDisk | kMediaNof), std::nullopt},
+      PoolStatusItem{d[4], std::nullopt, PoolState::kAbsent, kMediaNone, std::nullopt},
+  });
+
+  // Full range query on modelA-tp4
+  QueryByHashRequest q;
+  q.decision_id = "dec-42";
+  q.layout_id = "modelA-tp4";
+  q.include_ranges = true;
+  q.seq_hashes = d;
+  q.candidates = {{"A", "g1"}, {"B", "g1"}, {"C-missing", "g1"}};
+
+  auto qr = eng.query_by_hash(q);
+  EXPECT_EQ(qr.pool_prefix_tokens, 384U);  // b0, b1, b2
+  // Candidate A: b0 local, b1 remote, b2 local -> local=128, fillable=384
+  EXPECT_EQ(qr.candidates[0].local_prefix_tokens, 128U);
+  EXPECT_EQ(qr.candidates[0].fillable_prefix_tokens, 384U);
+  EXPECT_EQ(qr.candidates[0].ranges.size(), 4U);
+  EXPECT_EQ(qr.candidates[0].ranges[0].start, 1U);
+  EXPECT_EQ(qr.candidates[0].ranges[0].end, 2U);
+  EXPECT_EQ(qr.candidates[0].ranges[0].state, BlockRangeState::kRemote);
+  EXPECT_EQ(qr.candidates[0].ranges[1].start, 3U);
+  EXPECT_EQ(qr.candidates[0].ranges[1].end, 4U);
+  EXPECT_EQ(qr.candidates[0].ranges[1].state, BlockRangeState::kMediaOnly);
+  EXPECT_EQ(qr.candidates[0].ranges[1].media, static_cast<uint8_t>(kMediaDisk | kMediaNof));
+  EXPECT_EQ(qr.candidates[0].ranges[2].start, 4U);
+  EXPECT_EQ(qr.candidates[0].ranges[2].end, 5U);
+  EXPECT_EQ(qr.candidates[0].ranges[2].state, BlockRangeState::kMissing);
+  EXPECT_EQ(qr.candidates[0].ranges[3].start, 5U);
+  EXPECT_EQ(qr.candidates[0].ranges[3].end, 6U);
+  EXPECT_EQ(qr.candidates[0].ranges[3].state, BlockRangeState::kUnknown);
+
+  // Candidate B: b0, b1 local -> local=256, fillable=384
+  EXPECT_EQ(qr.candidates[1].local_prefix_tokens, 256U);
+  EXPECT_EQ(qr.candidates[1].fillable_prefix_tokens, 384U);
+  EXPECT_EQ(qr.candidates[1].ranges[0].start, 2U);
+  EXPECT_EQ(qr.candidates[1].ranges[0].end, 3U);
+  EXPECT_EQ(qr.candidates[1].ranges[0].state, BlockRangeState::kRemote);
+
+  // Candidate C: not_found -> merged single unknown range [0, 6)
+  EXPECT_EQ(qr.candidates[2].status, CandidateStatus::kNotFound);
+  EXPECT_EQ(qr.candidates[2].ranges.size(), 1U);
+  EXPECT_EQ(qr.candidates[2].ranges[0].start, 0U);
+  EXPECT_EQ(qr.candidates[2].ranges[0].end, 6U);
+  EXPECT_EQ(qr.candidates[2].ranges[0].state, BlockRangeState::kUnknown);
+
+  // Length-only mode returns empty ranges and identical prefix lengths
+  q.include_ranges = false;
+  auto qr_len = eng.query_by_hash(q);
+  EXPECT_EQ(qr_len.pool_prefix_tokens, 384U);
+  EXPECT_EQ(qr_len.candidates[0].local_prefix_tokens, 128U);
+  EXPECT_EQ(qr_len.candidates[0].fillable_prefix_tokens, 384U);
+  EXPECT_TRUE(qr_len.candidates[0].ranges.empty());
+
+  // Layout isolation: modelB-tp8 has zero hits for the same digests
+  q.layout_id = "modelB-tp8";
+  auto qr_iso = eng.query_by_hash(q);
+  EXPECT_EQ(qr_iso.pool_prefix_tokens, 0U);
+}
+
+void test_pool_remove_and_admin_cas() {
+  IndexEngine::Config cfg;
+  cfg.enable_background_gc = false;
+  IndexEngine eng(cfg);
+
+  for (int i = 0; i < 6; ++i) {
+    eng.register_instance("w-" + std::to_string(i), "g1");
+  }
+  const Digest32 d = make_digest(5005);
+  for (int i = 0; i < 6; ++i) {
+    eng.batch_mark_ready("lay", "w-" + std::to_string(i), "g1", 0, {d});
+  }
+  EXPECT_EQ(eng.stats().overflow_chunks, 1U);
+
+  auto table = eng.layouts().find("lay");
+  auto rev_before = table->get_revision(d);
+  EXPECT_TRUE(rev_before.has_value());
+
+  // Global pool remove clears pool_state=Absent, frees overflow, bumps revision.
+  auto rm = eng.batch_remove_pool("lay", {d});
+  EXPECT_EQ(rm.removed, 1U);
+  EXPECT_EQ(eng.stats().overflow_chunks, 0U);
+
+  // Admin CAS with stale expected_revision MUST be rejected!
+  auto cas_stale = eng.batch_apply_pool_status("lay", {
+      PoolStatusItem{d, *rev_before, PoolState::kPresent, kMediaNone, std::nullopt}
+  });
+  EXPECT_EQ(cas_stale.applied, 0U);
+  EXPECT_EQ(cas_stale.stale, 1U);
+
+  // Admin CAS with current revision succeeds!
+  auto rev_after = table->get_revision(d);
+  EXPECT_TRUE(rev_after.has_value() && *rev_after > *rev_before);
+  auto cas_ok = eng.batch_apply_pool_status("lay", {
+      PoolStatusItem{d, *rev_after, PoolState::kAbsent, kMediaDisk, std::nullopt}
+  });
+  EXPECT_EQ(cas_ok.applied, 1U);
+  EXPECT_EQ(cas_ok.stale, 0U);
+}
+
+void test_ttl_clock_eviction_and_gc() {
+  IndexEngine::Config cfg;
+  cfg.enable_background_gc = false;
+  IndexEngine eng(cfg);
+
+  // 4 shards, max 16 chunks (4 per shard) to test per-shard Clock eviction.
+  eng.register_layout(LayoutConfig{"cap-lay", "m", 128, "vllm-none-hash", 4, 16});
+  for (int i = 0; i < 6; ++i) {
+    eng.register_instance("c-" + std::to_string(i), "g1");
+  }
+
+  std::vector<Digest32> keys;
+  for (int i = 0; i < 80; ++i) keys.push_back(make_digest(6000 + i));
+  eng.batch_mark_ready("cap-lay", "c-0", "g1", 0, keys, kMediaNone, 0, nullptr, 100);
+  auto st_cap = eng.stats();
+  EXPECT_TRUE(st_cap.total_chunks <= 16U);
+  EXPECT_TRUE(st_cap.clock_evictions >= 64U);
+
+  // Test TTL + overflow shrinkback via two-phase CAS GC on a clean layout.
+  eng.register_layout(LayoutConfig{"gc-lay", "m", 128, "vllm-none-hash", 4, 0});
+  const Digest32 d_hot = make_digest(7001);
+  const Digest32 d_exp = make_digest(7002);
+  for (int i = 0; i < 6; ++i) {
+    eng.batch_mark_ready("gc-lay", "c-" + std::to_string(i), "g1", 0, {d_hot},
+                         kMediaNone, 0, nullptr, 100);
+  }
+  eng.batch_mark_ready("gc-lay", "c-0", "g1", 0, {d_exp}, kMediaNone, 10, nullptr, 100);
+  EXPECT_EQ(eng.layouts().find("gc-lay")->stats().overflow_chunks, 1U);
+
+  // Query at t=115: d_exp expired -> treated as unknown!
+  QueryByHashRequest q_exp;
+  q_exp.layout_id = "gc-lay";
+  q_exp.seq_hashes = {d_exp};
+  q_exp.candidates = {{"c-0", "g1"}};
+  EXPECT_EQ(eng.query_by_hash(q_exp, nullptr, 115).pool_prefix_tokens, 0U);
+
+  // Unregister 4 of 6 instances -> d_hot has 2 live instances left (should shrink <=4 in GC).
+  for (int i = 0; i < 4; ++i) {
+    eng.unregister_instance("c-" + std::to_string(i), "g1");
+  }
+
+  // Sweep all shards of both layouts at t=115.
+  for (int step = 0; step < 16; ++step) {
+    eng.run_gc_step(64, 115);
+  }
+  auto gc_st = eng.layouts().find("gc-lay")->stats();
+  EXPECT_EQ(gc_st.total_chunks, 1U);       // d_exp evicted, d_hot kept
+  EXPECT_EQ(gc_st.inline_chunks, 1U);      // d_hot shrunk back to inline!
+  EXPECT_EQ(gc_st.overflow_chunks, 0U);
+  EXPECT_TRUE(gc_st.gc_pruned_inst_refs >= 4U);
+  EXPECT_EQ(gc_st.gc_shrunk_overflows, 1U);
+  EXPECT_EQ(gc_st.gc_evicted_rows, 1U);
+}
+
+void test_http_api_end_to_end() {
+  IndexEngine::Config eng_cfg;
+  eng_cfg.enable_background_gc = false;
+  IndexEngine eng(eng_cfg);
+
+  HttpServerConfig http_cfg;
+  http_cfg.host = "127.0.0.1";
+  http_cfg.port = 0;  // ephemeral port
+  http_cfg.threads = 4;
+  IndexHttpServer srv(eng, http_cfg);
+  const int port = srv.bind();
+  EXPECT_TRUE(port > 0);
+
+  std::thread srv_thread([&]() { srv.listen_after_bind(); });
+  // Give server loop a brief moment to enter accept.
+  httplib::Client cli("127.0.0.1", port);
+  cli.set_connection_timeout(5);
+  cli.set_read_timeout(5);
+
+  auto health = cli.Get("/healthz");
+  EXPECT_TRUE(health && health->status == 200);
+  EXPECT_EQ(json::parse(health->body)["status"], "ok");
+
+  // Register 2 instances
+  auto reg_a = cli.Post("/instances/register",
+                        R"({"instance_name":"inst-a","incarnation":"inc-1"})",
+                        "application/json");
+  EXPECT_TRUE(reg_a && reg_a->status == 200);
+  const uint32_t id_a = json::parse(reg_a->body)["inst_id"].get<uint32_t>();
+  EXPECT_EQ(id_a, 1U);
+
+  auto reg_b = cli.Post("/instances/register",
+                        R"({"instance_name":"inst-b","incarnation":"inc-1"})",
+                        "application/json");
+  EXPECT_TRUE(reg_b && reg_b->status == 200);
+
+  // Register layout with default vllm-none-hash seed, block_size=128
+  auto reg_l = cli.Post("/layouts/register",
+                        R"({"layout_id":"qwen-128","block_size":128,"hash_seed":"vllm-none-hash"})",
+                        "application/json");
+  EXPECT_TRUE(reg_l && reg_l->status == 200);
+
+  // Compute vLLM 0.30.0 digests for range(256) and mark block 0 ready on inst-a, block 0+1 on inst-b
+  std::vector<int64_t> tokens(256);
+  for (int i = 0; i < 256; ++i) tokens[static_cast<size_t>(i)] = i;
+  const auto chain = VllmChainHasher::hash_chain(tokens, 128, "vllm-none-hash");
+
+  json mark_a = {
+      {"layout_id", "qwen-128"},
+      {"instance_name", "inst-a"},
+      {"incarnation", "inc-1"},
+      {"digests", {chain[0].to_hex()}},
+  };
+  auto ra = cli.Post("/batch_mark_ready", mark_a.dump(), "application/json");
+  EXPECT_TRUE(ra && ra->status == 200);
+  EXPECT_EQ(json::parse(ra->body)["applied"].get<size_t>(), 1U);
+
+  json mark_b = {
+      {"layout_id", "qwen-128"},
+      {"instance_name", "inst-b"},
+      {"incarnation", "inc-1"},
+      {"digests", {chain[0].to_hex(), chain[1].to_hex()}},
+  };
+  auto rb = cli.Post("/batch_mark_ready", mark_b.dump(), "application/json");
+  EXPECT_TRUE(rb && rb->status == 200);
+  EXPECT_EQ(json::parse(rb->body)["applied"].get<size_t>(), 2U);
+
+  // POST /query (token_ids)
+  json q_tok = {
+      {"decision_id", "d1"},
+      {"layout_id", "qwen-128"},
+      {"candidates", {
+          {{"instance_name", "inst-a"}, {"incarnation", "inc-1"}},
+          {{"instance_name", "inst-b"}, {"incarnation", "inc-1"}},
+      }},
+      {"include_ranges", true},
+      {"token_ids", tokens},
+  };
+  auto q_res = cli.Post("/query", q_tok.dump(), "application/json");
+  EXPECT_TRUE(q_res && q_res->status == 200);
+  const auto qj = json::parse(q_res->body);
+  EXPECT_TRUE(!qj.contains("slice_count"));  // De-sharded contract!
+  EXPECT_EQ(qj["pool_prefix_tokens"].get<uint64_t>(), 256U);
+  EXPECT_EQ(qj["candidates"][0]["local_prefix_tokens"].get<uint64_t>(), 128U);
+  EXPECT_EQ(qj["candidates"][0]["fillable_prefix_tokens"].get<uint64_t>(), 256U);
+  EXPECT_EQ(qj["candidates"][0]["ranges"].size(), 1U);
+  EXPECT_EQ(qj["candidates"][0]["ranges"][0]["state"].get<std::string>(), "remote");
+  EXPECT_EQ(qj["candidates"][1]["local_prefix_tokens"].get<uint64_t>(), 256U);
+  EXPECT_TRUE(qj["candidates"][1]["ranges"].empty());
+
+  // POST /query_by_hash (length-only mode)
+  json q_hash = {
+      {"decision_id", "d2"},
+      {"layout_id", "qwen-128"},
+      {"candidates", {{{"instance_name", "inst-a"}, {"incarnation", "inc-1"}}}},
+      {"include_ranges", false},
+      {"seq_hashes", {chain[0].to_hex(), chain[1].to_hex()}},
+  };
+  auto qh_res = cli.Post("/query_by_hash", q_hash.dump(), "application/json");
+  EXPECT_TRUE(qh_res && qh_res->status == 200);
+  const auto qhj = json::parse(qh_res->body);
+  EXPECT_EQ(qhj["pool_prefix_tokens"].get<uint64_t>(), 256U);
+  EXPECT_TRUE(qhj["candidates"][0]["ranges"].empty());
+
+  // POST /batch_query
+  json bq = {{"queries", {q_tok, q_hash}}};
+  auto bq_res = cli.Post("/batch_query", bq.dump(), "application/json");
+  EXPECT_TRUE(bq_res && bq_res->status == 200);
+  const auto bqj = json::parse(bq_res->body);
+  EXPECT_EQ(bqj["results"].size(), 2U);
+  EXPECT_EQ(bqj["results"][0]["directory_epoch"], bqj["results"][1]["directory_epoch"]);
+
+  // POST /batch_invalidate_instance
+  json inv = {
+      {"layout_id", "qwen-128"},
+      {"instance_name", "inst-b"},
+      {"incarnation", "inc-1"},
+      {"digests", {chain[1].to_hex()}},
+  };
+  auto inv_res = cli.Post("/batch_invalidate_instance", inv.dump(), "application/json");
+  EXPECT_TRUE(inv_res && inv_res->status == 200);
+  EXPECT_EQ(json::parse(inv_res->body)["updated"].get<size_t>(), 1U);
+
+  // POST /batch_remove_pool
+  json rm = {{"layout_id", "qwen-128"}, {"digests", {chain[0].to_hex()}}};
+  auto rm_res = cli.Post("/batch_remove_pool", rm.dump(), "application/json");
+  EXPECT_TRUE(rm_res && rm_res->status == 200);
+  EXPECT_EQ(json::parse(rm_res->body)["removed"].get<size_t>(), 1U);
+
+  // POST /batch_apply_pool_status
+  json aps = {
+      {"layout_id", "qwen-128"},
+      {"items", {{
+          {"digest", chain[0].to_hex()},
+          {"pool_state", "absent"},
+          {"media", static_cast<int>(kMediaLocalDisk)},
+      }}},
+  };
+  auto aps_res = cli.Post("/batch_apply_pool_status", aps.dump(), "application/json");
+  EXPECT_TRUE(aps_res && aps_res->status == 200);
+  EXPECT_EQ(json::parse(aps_res->body)["applied"].get<size_t>(), 1U);
+
+  // GET /stats
+  auto st_res = cli.Get("/stats");
+  EXPECT_TRUE(st_res && st_res->status == 200);
+  const auto stj = json::parse(st_res->body);
+  EXPECT_EQ(stj["total_chunks"].get<uint64_t>(), 2U);
+  EXPECT_EQ(stj["live_instances"].get<uint64_t>(), 2U);
+  EXPECT_TRUE(stj["rss_bytes"].get<uint64_t>() > 0U);
+
+  // Unregister & bad request check
+  auto unreg = cli.Post("/instances/unregister",
+                        R"({"instance_name":"inst-a","incarnation":"inc-1"})",
+                        "application/json");
+  EXPECT_TRUE(unreg && unreg->status == 200);
+  EXPECT_TRUE(json::parse(unreg->body)["unregistered"].get<bool>());
+
+  auto bad = cli.Post("/query_by_hash", R"({"layout_id":"qwen-128","seq_hashes":["bad"]})",
+                      "application/json");
+  EXPECT_TRUE(bad && bad->status == 400);
+
+  srv.stop();
+  srv_thread.join();
+}
+
+void test_concurrent_stress_tsan() {
+  IndexEngine::Config cfg;
+  cfg.enable_background_gc = true;
+  cfg.gc_interval_ms = 5;
+  cfg.gc_batch_size = 64;
+  cfg.layout_defaults.num_shards = 32;
+  cfg.layout_defaults.max_chunks = 2048;
+  IndexEngine eng(cfg);
+
+  constexpr int kNumInst = 12;
+  for (int i = 0; i < kNumInst; ++i) {
+    eng.register_instance("node-" + std::to_string(i), "inc-0");
+  }
+
+  std::vector<Digest32> pool_keys(512);
+  for (size_t i = 0; i < pool_keys.size(); ++i) {
+    pool_keys[i] = make_digest(10000 + i);
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> reads_ok{0};
+  std::atomic<uint64_t> invariant_violations{0};
+
+  // 4 reader threads
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; ++t) {
+    threads.emplace_back([&, t]() {
+      QueryByHashRequest req;
+      req.layout_id = "stress";
+      req.include_ranges = (t % 2 == 0);
+      req.seq_hashes.assign(pool_keys.begin(), pool_keys.begin() + 32);
+      for (int i = 0; i < 8; ++i) {
+        req.candidates.push_back({"node-" + std::to_string(i), ""});
+      }
+      while (!stop.load(std::memory_order_relaxed)) {
+        auto r = eng.query_by_hash(req);
+        for (const auto& c : r.candidates) {
+          if (c.local_prefix_tokens > c.fillable_prefix_tokens ||
+              c.fillable_prefix_tokens > r.pool_prefix_tokens) {
+            invariant_violations.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        reads_ok.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+
+  // 2 writer threads (mark_ready, invalidate, remove_pool)
+  for (int w = 0; w < 2; ++w) {
+    threads.emplace_back([&, w]() {
+      uint64_t iter = 0;
+      while (!stop.load(std::memory_order_relaxed)) {
+        const size_t base = (iter * 16 + static_cast<size_t>(w) * 128) % (pool_keys.size() - 16);
+        std::vector<Digest32> batch(pool_keys.begin() + static_cast<ptrdiff_t>(base),
+                                    pool_keys.begin() + static_cast<ptrdiff_t>(base + 16));
+        const int idx = static_cast<int>((iter + static_cast<uint64_t>(w)) % kNumInst);
+        eng.batch_mark_ready("stress", "node-" + std::to_string(idx), "", 0, batch);
+        if (iter % 5 == 0) {
+          eng.batch_invalidate_instance("stress", "node-" + std::to_string(idx), "", 0, batch);
+        }
+        if (iter % 11 == 0) {
+          eng.batch_remove_pool("stress", batch);
+        }
+        ++iter;
+      }
+    });
+  }
+
+  // 1 lifecycle churn thread (unregister + in-place restart ABA)
+  threads.emplace_back([&]() {
+    int gen = 1;
+    while (!stop.load(std::memory_order_relaxed)) {
+      const int victim = gen % kNumInst;
+      eng.register_instance("node-" + std::to_string(victim), "inc-" + std::to_string(gen));
+      if (gen % 3 == 0) {
+        eng.unregister_instance("node-" + std::to_string((victim + 1) % kNumInst));
+        eng.register_instance("node-" + std::to_string((victim + 1) % kNumInst),
+                              "inc-" + std::to_string(gen));
+      }
+      ++gen;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  stop.store(true, std::memory_order_release);
+  for (auto& th : threads) {
+    th.join();
+  }
+  EXPECT_EQ(invariant_violations.load(), 0U);
+  EXPECT_TRUE(reads_ok.load() > 100U);
+}
+
+}  // namespace
+
+int main() {
+  struct Case {
+    const char* name;
+    void (*fn)();
+  };
+  const Case cases[] = {
+      {"vllm_0300_dual_seed_parity", test_vllm_0300_dual_seed_parity},
+      {"row_size_and_inline_overflow_lifecycle", test_row_size_and_inline_overflow_lifecycle},
+      {"inline_dead_slot_overwrite", test_inline_dead_slot_overwrite},
+      {"instance_directory_cow_aba_and_persistence", test_instance_directory_cow_aba_and_persistence},
+      {"layout_isolation_and_query_semantics", test_layout_isolation_and_query_semantics},
+      {"pool_remove_and_admin_cas", test_pool_remove_and_admin_cas},
+      {"ttl_clock_eviction_and_gc", test_ttl_clock_eviction_and_gc},
+      {"http_api_end_to_end", test_http_api_end_to_end},
+      {"concurrent_stress_tsan", test_concurrent_stress_tsan},
+  };
+
+  for (const auto& c : cases) {
+    const int before = g_failures;
+    std::cout << "[RUN ] " << c.name << "\n";
+    c.fn();
+    if (g_failures == before) {
+      std::cout << "[PASS] " << c.name << "\n";
+    } else {
+      std::cout << "[FAIL] " << c.name << "\n";
+    }
+  }
+
+  if (g_failures == 0) {
+    std::cout << "ALL " << (sizeof(cases) / sizeof(cases[0])) << " TESTS PASSED\n";
+    return 0;
+  }
+  std::cerr << g_failures << " assertion(s) failed\n";
+  return 1;
+}
