@@ -66,7 +66,11 @@ HTTP JSON 请求 (/query, /query_by_hash, /batch_query, /batch_mark_ready, ...)
 
 ### 3.1 表 1：`InstanceDirectory`（`include/kvcm_index/instance_directory.h`）
 
-- **COW 不可变快照 + 原子指针切换**：每次注册/注销在写互斥锁内浅拷贝构建新 `Snapshot` 并通过 `std::atomic_store_explicit(..., release)` 发布；查询和分桶写前判活仅一次 `acquire` 读快照，热路径完全无锁。
+- **COW 不可变快照 + `dir_id`/`epoch` 线程本地缓存（零跨 NUMA 自旋锁）**：
+  - 每次注册/注销/清 tombstone 在写互斥锁内浅拷贝构建新 `Snapshot`，先 `std::atomic_store_explicit(&snapshot_, next, release)` 再递增 64 B 缓存行独立对齐的 `std::atomic<uint64_t> epoch_`。
+  - 针对 GCC 12 libstdc++ 下 C++17 `std::atomic_load(std::shared_ptr*)` 底层使用全局 16 槽自旋锁 `_Sp_locker` 的问题，读/写热路径改走 `thread_local_snapshot()`：以 `(dir_id_, epoch_)` 为键缓存 `thread_local std::shared_ptr<const Snapshot>`；稳态热路径仅需一次共享只读缓存行上的 `epoch_.load(acquire)`（零 `_Sp_locker` 自旋锁、零 `shared_ptr` 控制块跨 NUMA 引用计数原子写）。
+  - 单调递增永不复用的 `dir_id_` 彻底隔离多 `InstanceDirectory` 实例及析构后地址复用（ABA）场景；`thread_local` 仅持有自包含不可变 `Snapshot` 的 `shared_ptr`（无反向裸指针），线程退出时自动释放，ASan/LSan 零泄漏、TSan 零数据竞争。
+  - 批量接口（`batch_mark_ready` / `batch_apply_pool_status`）每批复用同一份线程本地快照；`batch_mark_ready` 在每个分桶写锁内仅做 1 ns 的 `dir.epoch() != snap_epoch` 校验，仅在目录发生变更时才刷新快照并执行二次 `is_live(inst_id)` 拦截。
 - **单调递增、永不复用的 `uint32_t inst_id`**：`0` 保留作空槽哨兵，有效 ID 从 `1` 起严格递增。
 - **滑窗位图 `is_live(inst_id)`**：在 `Snapshot` 构建时计算 `[min_live_id, max_live_id]`，跨度 `<= 1,048,576`（`<= 128 KiB`）时物化为紧凑 `std::vector<uint64_t>` 位图，热路径 `is_live()` 退化为两次整数比较 + 一次位测试（~1 ns）；超大跨度自动回退 `live_set` 哈希表。
 - **原地重启 ABA 免疫 + 短期 `tombstone`**：
@@ -120,7 +124,7 @@ Offset  Size  Field           Semantics
 
 ## 5. HTTP/1.1 JSON 接口契约
 
-原生多线程 C++ HTTP 服务（`cpp-httplib` + `nlohmann/json`，强制开启 `TCP_NODELAY` 与 Keep-Alive，彻底消除 Nagle + Delayed ACK 尾延迟）。响应已**彻底移除 `slice_count` 与 TP 切片掩码**。
+原生多线程 C++ HTTP 服务（`cpp-httplib` + `nlohmann/json`，强制开启 `TCP_NODELAY` 与 Keep-Alive，彻底消除 Nagle + Delayed ACK 尾延迟）。响应已**彻底移除 `slice_count` 与 TP 切片掩码**。所有接收 `incarnation`（含兼容别名 `generation`）与 `instance_name` / `instance_id` 字段的端点均执行**严格 JSON 字符串类型校验**：遇到非字符串且非 `null` 的 JSON 值（整型、布尔、数组、对象等）显式返回 HTTP `400` 及错误详情，不再静默折叠为空串。
 
 | 分类 | 端点 | 核心入参 | 核心响应 |
 |---|---|---|---|
@@ -147,6 +151,7 @@ Offset  Size  Field           Semantics
 
 1. **vLLM 0.30.0 链式 SHA-256 键格式（已逐字节对齐）**：
    - `VllmChainHasher` 内置精确复刻 CPython `pickle protocol 5`（含 `PROTO 5`、`FRAME`、`SHORT_BINUNICODE`/`BINUNICODE`、`SHORT_BINBYTES`、`BININT1/BININT2/BININT/LONG1`、`EMPTY_TUPLE`/`TUPLE1..3`/`MARK..TUPLE`、`MEMOIZE`）与 OpenSSL `EVP_MD_CTX` SHA-256（x86_64 SHA-NI / Kunpeng 920 ARMv8 Crypto 硬件加速）。
+   - **OpenSSL 3.0 Provider 锁优化**：在 `OPENSSL_VERSION_NUMBER >= 0x30000000L` 时通过进程级 RAII 单例缓存一次 `EVP_MD_fetch(nullptr, "SHA256", nullptr)`（退出时 `EVP_MD_free` 零泄漏；OpenSSL 1.1.x 自动回退 `EVP_sha256()`），消除 OpenSSL 3.0 下每块 `EVP_DigestInit_ex` 触发隐式 provider 查找锁的并发瓶颈。
    - 默认 `hash_seed="vllm-none-hash"`（对应未设 `PYTHONHASHSEED`），同时支持 `"0"`（对应 `PYTHONHASHSEED=0`）。
    - 对 `range(256)`、`B=128` 的两块摘要与上游 vLLM 0.30.0 实机值逐字节一致（纳入 CI 单元测试门禁）：
      - `seed="vllm-none-hash"`：`dc7cd136530ed94867f8155cbea35a6fd7f4240f08c7ee68c48edabd824f7b02`、`6a2573c87c9a827916abee858d76f6aee9f4bfc09ac6a3c781610cf114ad6770`
@@ -157,36 +162,56 @@ Offset  Size  Field           Semantics
 
 ---
 
-## 7. 性能验证与 Kunpeng 920 实机压测指引
+## 7. 性能验证与 Kunpeng 920 实机压测记录
 
-### 7.1 云端 4 vCPU x86_64 实测（1,000,032 块 × 256 桶 × 8 候选 × 32 块/请求）
+### 7.1 Kunpeng 920 (`aarch64`, 192 核 / 8 NUMA) 首轮实机验证结果
 
-与原 Python 分片原型（Kunpeng 920 实测，100 万块 × 8 切片）对比：
+在昇腾服务器纯 CPU 容器（HCE 3.0 `aarch64`，`g++ 12.3.1`，`cmake 4.4.4`，`OpenSSL 3.0.12`）完成 100 万块（1,000,032 块 × 256 桶 × 8 候选 × 32 块/请求，32 HTTP 线程，全部 `Errs=0`）与真实 `vllm 0.30.0` / `vllm-ascend 0.30.0` 双种子逐字节对拍（`range(256)` 与 32 块 `range(4096)` 全部 100% 一致）：
 
-| 指标 | 旧 Python 分片版（单进程 / 8 进程） | 新 C++ 三表去分片版（单进程，4 vCPU VM） | 改善 |
+| 指标 | 旧 Python 分片版（Kunpeng 920 单进程 / 8 进程） | 新 C++ 三表去分片版（Kunpeng 920 首轮，单进程） | 对比改善 |
 |---|---|---|---|
-| **100 万块进程 RSS** | 555.7 MiB（547 B/块）；8 进程 4.34 GiB | **89.96 MiB 总计 / 84.71 MiB 净增（88.83 B/块）** | **−6.2×**（单进程即可抗高并发） |
-| **`/query_by_hash` (len) 8c** | 单进程 9.77 ms；8 进程 4,568 QPS / P99 3.84 ms | **42,086 QPS / P50 0.188 ms / P99 0.294 ms** | **9.2× QPS，P99 降 13×** |
-| **`/query_by_hash` (ranges) 8c** | 单进程 21.46 ms；8 进程 P99 75.25 ms（GC 尖刺） | **40,300 QPS / P50 0.196 ms / P99 0.344 ms** | **彻底消除 GC 尖刺（降 218×）** |
-| **`/query_by_hash` 16c** | 8 进程 6,863 QPS / P99 6.35 ms (len) / 114.39 ms (ranges) | **42,222 QPS / P99 0.722 ms (len) · 38,641 QPS / P99 0.833 ms (ranges)** | 均远低于 3 ms 路由预算 |
-| **`/query` (4,096 tok) 8c** | 8 进程 4,079 QPS / P99 4.51 ms (len) / 7.79 ms (ranges) | **8,735 QPS / P99 1.495 ms (len) · 8,815 QPS / P99 1.439 ms (ranges)** | 4 vCPU 满载下仍稳压 < 1.5 ms |
-| **动态扩缩 + ABA + GC 压测** | — | 623,632 查询 · 44,880 过期写拦截 · **0 ABA 违规** · 4,096 溢出块 100% 自动回缩内联 | Release + ASan + TSan 全绿 |
+| **100 万块建表耗时** | 97.8 s（1p）/ 113 s（8p） | **0.43 s**（全内联 `overflow=0`） | **快 227×** |
+| **100 万块进程 RSS** | 555.7 MiB（547 B/块）；8 进程 **4.34 GiB** | **88.86 MiB 总计 / 86.39 MiB 净增（90.59 B/块）** | **单进程降 6.3×，较 8 进程省 49×** |
+| **HTTP `/query_by_hash` (len)** | 8c: 1p 9.77 ms / 8p 4,568 QPS · 3.84 ms | **8c: 48,156 QPS · P99 0.202 ms**；**32c: 181,710 QPS · P99 0.219 ms** | 8c **10.5× QPS / 19× 降 P99**；1c→32c **28.1×** 近似线性扩展 |
+| **HTTP `/query_by_hash` (ranges)** | 8c: 1p 21.46 ms / 8p **75.25 ms GC**（16c 114.4 ms） | **8c: 43,633 QPS · P99 0.218 ms**；**32c: 170,295 QPS · P99 0.227 ms** | 彻底消除 GC 尖刺，**P99 降 345×–513×** |
+| **HTTP `/query` (4,096 tok)** | 8c: 8p 4,079 QPS · 4.51 ms (len) / 2,439 QPS · 7.79 ms (ranges) | **8c: 11,150 QPS · P99 0.831 ms**；**32c: 33,171–35,328 QPS · P99 1.26–1.36 ms** | 32c 仍不到 3 ms 路由预算的一半 |
+| **HTTP `/batch_mark_ready (32)`（写）** | — | **8c: 47,167 req/s（151 万块/秒）· P99 0.346 ms**；32c: 22,338 req/s · P99 2.08 ms | 16–32c 受 `_Sp_locker` 争抢回落（已修复，见 §7.2） |
+| **动态扩缩 + ABA + GC 压测** | — | 387,473 查询 · 45,480 过期写拦截 · **0 ABA 违规** · 4,096 溢出块 100% 自动回缩内联 | 11 个 HTTP 端点与高水位落盘全通 |
 
-### 7.2 昇腾 Kunpeng 920 (`aarch64`) 离线编译与压测命令
+### 7.2 首轮实机发现的 3 项优化及 x86_64 回归结果（待 Kunpeng 920 二轮复测）
+
+首轮 Kunpeng 920 实机验证定位出 3 项高并发与健壮性改进点，均已在本版本修复并补充单元测试（11/11 全通，Release / ASan+UBSan / TSan 零告警零泄漏）：
+
+1. **消除 `InstanceDirectory::snapshot()` 在 GCC 12 下的 8-NUMA `_Sp_locker` 竞争**：引入 `dir_id_` + `alignas(64) epoch_` + `thread_local` 快照缓存，并在 `ChunkTable` / `IndexEngine` 批量接口中复用单份快照（写锁内仅做 1 ns `epoch()` 复核）。
+2. **消除 OpenSSL 3.0 `EVP_sha256()` 每块 provider 查找锁**：在 OpenSSL >= 3.0 使用全局 RAII 单例 `EVP_MD_fetch(nullptr, "SHA256", nullptr)`（退出时 `EVP_MD_free`），OpenSSL 1.1.x 保持回退 `EVP_sha256()`。
+3. **HTTP `incarnation` 严格字符串类型校验**：所有接收 `incarnation` / `generation` 的端点遇到非字符串且非 `null` JSON 值时返回 HTTP `400`。
+
+优化后云端 4 vCPU x86_64（OpenSSL 3.0.13）100 万块回归对比：
+
+| 工作负载（1,000,032 块 × 256 桶 × 8 候选 × 32 块/请求） | 优化前（4 vCPU） | 优化后（4 vCPU） | 变化 |
+|---|---|---|---|
+| **100 万块净增 RSS** | 84.71 MiB（88.83 B/块） | **84.35 MiB（88.45 B/块），填充 0.24 s** | 保持极低内存占用 |
+| **进程内 `query_tokens` (4,096 tok, 4c)** | ~35,000 QPS / P99 0.140 ms | **71,616 QPS / P50 0.056 ms / P99 0.066 ms** | **+2.0× QPS，P99 减半**（OpenSSL 3.0 `EVP_MD_fetch` 生效） |
+| **进程内 `batch_mark_ready(32)` (4c / 16c)** | — | **1,073,497 req/s (4c) · 1,124,562 req/s (16c, P99 0.007 ms)** | 4c→16c **零回落**（`>3,500 万块/秒`） |
+| **HTTP `/batch_mark_ready (32)` (4c / 16c)** | — | **57,250 req/s (4c, P99 0.110 ms) · 57,617 req/s (16c, P99 0.505 ms)** | 4c→16c **零回落**，`Errs=0` |
+| **HTTP `/query_by_hash` (8c / 16c)** | 8c 42.1k / P99 0.294 ms | **8c 43.4k / P99 0.368 ms（ranges P99 0.294 ms）；16c 42.1k / P99 0.739 ms** | 稳定保持 < 0.8 ms |
+| **HTTP `/query` (4,096 tok, 4c / 8c)** | 8c 8,735 QPS / P99 1.495 ms | **4c 9,196 QPS / P99 0.455 ms · 8c 9,171 QPS / P99 1.334 ms** | 4 vCPU 满载下 P99 再降 11% |
+
+### 7.3 昇腾 Kunpeng 920 (`aarch64`) 离线编译与二轮复测命令
 
 所有 C++ 第三方单头文件（`ankerl::unordered_dense`、`cpp-httplib`、`nlohmann/json`）已内置在 `kvcm/cpp/index/third_party/`，Kunpeng 920 上只需 `g++`、`cmake` 与 `libssl-dev` / `openssl-devel` 即可离线编译运行：
 
 ```bash
-# 1. Release 编译并运行单元测试（含 vLLM 0.30.0 双种子对拍）
+# 1. Release 编译并运行单元测试（11/11，含 vLLM 0.30.0 双种子对拍、TLS 快照隔离、incarnation 400 校验）
 cmake -S kvcm/cpp/index -B /tmp/kvcm-index-release -DCMAKE_BUILD_TYPE=Release
 cmake --build /tmp/kvcm-index-release -j"$(nproc)"
 ctest --test-dir /tmp/kvcm-index-release --output-on-failure
 
-# 2. 运行 100 万块全量基准（RSS + 1c/4c/8c/16c 吞吐/尾延迟 + 动态扩缩 ABA 压测）
+# 2. 运行 100 万块全量基准（RSS + 1c..32c 读写吞吐/尾延迟 + 动态扩缩 ABA 压测）
 /tmp/kvcm-index-release/kvcm_index_bench \
   --chunks 1000000 --shards 256 --instances 8 \
-  --blocks-per-req 32 --http-threads 16 \
-  --duration-sec 5 --concurrencies 1,4,8,16 --mode all
+  --blocks-per-req 32 --http-threads 32 \
+  --duration-sec 4 --concurrencies 1,4,8,16,32 --mode all
 ```
 
 ## 参考
