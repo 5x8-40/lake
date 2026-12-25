@@ -27,7 +27,44 @@
 
 ## 2. 索引长什么样？（30 秒看懂三张表）
 
-整个服务的核心数据结构非常简单——内存里只有**三张查找表**，没有前缀树，也不维护「实例 → 块」反向索引：
+整个服务的核心数据结构非常简单——内存里只有**三张查找表**，没有前缀树，也不维护「实例 → 块」反向索引。一图总览三张表与 Router / 控制面 / Mooncake Master 的交互关系：
+
+```mermaid
+flowchart TB
+    Router["Router / 管理面<br/>请求: K 个候选实例 + chunk_hash 序列"]
+    CP["KVCM 控制面<br/>接实例级 Intent，按 TP 展开分片读写<br/>上报实例级 READY 与 读 Miss"]
+    MC["Mooncake Master<br/>持有物理分片与全局副本真值<br/>上报全局 removed / 接受低频 Admin 抽查"]
+
+    subgraph Index["管理面索引服务 (C++，无 TP 分片，无反向索引)"]
+        direction TB
+        subgraph Meta["两张极小辅助表 (共几 KB)"]
+            T1["表1: InstanceDirectory<br/>外部名映射单调 u32 inst_id<br/>live_set + tombstone + 持久化高水位"]
+            T2["表2: LayoutRegistry<br/>按 layout_id 隔离模型/块大小/哈希种子/精度<br/>路由至对应 ChunkTable（PD 异构 TP 共用）"]
+        end
+
+        subgraph Main["表3: ChunkTable (按 layout_id 分表，占 99.9% 内存)"]
+            Shards["256 / 1024 个分段锁分桶<br/>shared_mutex + flat_hash_map + Clock 淘汰"]
+            Key["Key (32 B)<br/>chunk_hash 链式块摘要"]
+            RowHead["Value 行头 (16 B)<br/>pool_state(未知/无/有) · media(3FS)<br/>flags · len · referenced · deadline · revision"]
+            Inline["内联模式 (16 B，覆盖 95%+ 普通块)<br/>行内直存 4 个 u32 inst_id<br/>零堆分配，Key + Value = 64 B"]
+            Overflow["溢出模式 (极少数热点 System Prompt)<br/>16 B 原地变为 ptr + cap<br/>指向堆上有序 vector(u32)，缩回 4 以内释放"]
+        end
+    end
+
+    Router -->|"1. 前缀查询 (P99 < 2ms)"| T1
+    Router -->|"2. 选表"| T2
+    T1 -.->|"翻译活跃 inst_id，O(1) 屏蔽死实例"| Shards
+    T2 --> Shards
+    Shards --> Key
+    Key --> RowHead
+    RowHead -->|"存活副本不超过 4"| Inline
+    RowHead -->|"存活副本超过 4"| Overflow
+
+    Router -->|"3. 下发实例级 Intent"| CP
+    CP -->|"实例级 READY / 读 Miss 清位"| T1
+    MC -->|"全局 removed 清 pool_state 与实例槽"| Shards
+    CP <-->|"按实例 TP 展开物理分片键"| MC
+```
 
 ```text
 Router 请求 (layout_id, 候选实例列表, 逻辑块哈希序列)
