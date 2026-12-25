@@ -9,10 +9,25 @@ option(ENABLE_ASAN "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 option(ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(KVCM_BUILD_TESTS "Build unit and integration tests" ON)
 option(KVCM_BUILD_BENCH "Build standalone benchmark binary" ON)
-option(KVCM_USE_SYSTEM_DEPS "Prefer system nlohmann/json and cpp-httplib over vendored headers" OFF)
+option(KVCM_USE_SYSTEM_DEPS "Prefer system nlohmann/json over submodule header" OFF)
 
 if(ENABLE_ASAN AND ENABLE_TSAN)
   message(FATAL_ERROR "ENABLE_ASAN and ENABLE_TSAN are mutually exclusive")
+endif()
+
+set(KVCM_TP_UNORDERED_DENSE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/unordered_dense/include")
+set(KVCM_TP_HTTPLIB "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib")
+set(KVCM_TP_JSON "${CMAKE_CURRENT_SOURCE_DIR}/third_party/json/single_include")
+
+if(NOT EXISTS "${KVCM_TP_UNORDERED_DENSE}/ankerl/unordered_dense.h" OR
+   NOT EXISTS "${KVCM_TP_HTTPLIB}/httplib.h" OR
+   NOT EXISTS "${KVCM_TP_JSON}/nlohmann/json.hpp")
+  message(FATAL_ERROR
+    "Missing C++ third-party submodules under kvcm/cpp/index/third_party/. Run:\n"
+    "  git submodule update --init --depth 1 "
+    "kvcm/cpp/index/third_party/unordered_dense "
+    "kvcm/cpp/index/third_party/cpp-httplib "
+    "kvcm/cpp/index/third_party/json")
 endif()
 
 find_package(Threads REQUIRED)
@@ -39,11 +54,13 @@ if(KVCM_USE_SYSTEM_DEPS)
   endif()
 endif()
 
-# Mark vendored single-header libraries as SYSTEM so strict compiler warnings
+# Mark submodule header directories as SYSTEM so strict compiler warnings
 # apply only to kvcm_index sources.
 target_include_directories(kvcm_index_core SYSTEM
   PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party>
+    $<BUILD_INTERFACE:${KVCM_TP_UNORDERED_DENSE}>
+    $<BUILD_INTERFACE:${KVCM_TP_HTTPLIB}>
+    $<BUILD_INTERFACE:${KVCM_TP_JSON}>
 )
 
 target_link_libraries(kvcm_index_core

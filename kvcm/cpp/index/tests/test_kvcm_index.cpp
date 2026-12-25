@@ -273,8 +273,8 @@ void test_layout_isolation_and_query_semantics() {
   cfg.enable_background_gc = false;
   IndexEngine eng(cfg);
 
-  eng.register_layout(LayoutConfig{"modelA-tp4", "modelA", 128, "vllm-none-hash", 16, 0});
-  eng.register_layout(LayoutConfig{"modelB-tp8", "modelB", 128, "0", 16, 0});
+  eng.register_layout(LayoutConfig{"qwen3-b128", "qwen3", 128, "vllm-none-hash", 16, 0});
+  eng.register_layout(LayoutConfig{"llama3-b128", "llama3", 128, "0", 16, 0});
 
   eng.register_instance("A", "g1");
   eng.register_instance("B", "g1");
@@ -289,18 +289,18 @@ void test_layout_isolation_and_query_semantics() {
   std::vector<Digest32> d(6);
   for (int i = 0; i < 6; ++i) d[static_cast<size_t>(i)] = make_digest(4000 + i);
 
-  eng.batch_mark_ready("modelA-tp4", "A", "g1", 0, {d[0], d[2]});
-  eng.batch_mark_ready("modelA-tp4", "B", "g1", 0, {d[0], d[1]});
-  eng.batch_apply_pool_status("modelA-tp4", {
+  eng.batch_mark_ready("qwen3-b128", "A", "g1", 0, {d[0], d[2]});
+  eng.batch_mark_ready("qwen3-b128", "B", "g1", 0, {d[0], d[1]});
+  eng.batch_apply_pool_status("qwen3-b128", {
       PoolStatusItem{d[3], std::nullopt, PoolState::kAbsent,
                      static_cast<uint8_t>(kMediaDisk | kMediaNof), std::nullopt},
       PoolStatusItem{d[4], std::nullopt, PoolState::kAbsent, kMediaNone, std::nullopt},
   });
 
-  // Full range query on modelA-tp4
+  // Full range query on qwen3-b128
   QueryByHashRequest q;
   q.decision_id = "dec-42";
-  q.layout_id = "modelA-tp4";
+  q.layout_id = "qwen3-b128";
   q.include_ranges = true;
   q.seq_hashes = d;
   q.candidates = {{"A", "g1"}, {"B", "g1"}, {"C-missing", "g1"}};
@@ -347,8 +347,8 @@ void test_layout_isolation_and_query_semantics() {
   EXPECT_EQ(qr_len.candidates[0].fillable_prefix_tokens, 384U);
   EXPECT_TRUE(qr_len.candidates[0].ranges.empty());
 
-  // Layout isolation: modelB-tp8 has zero hits for the same digests
-  q.layout_id = "modelB-tp8";
+  // Layout isolation: llama3-b128 has zero hits for the same digests
+  q.layout_id = "llama3-b128";
   auto qr_iso = eng.query_by_hash(q);
   EXPECT_EQ(qr_iso.pool_prefix_tokens, 0U);
 }

@@ -13,8 +13,9 @@
 namespace kvcm::index {
 
 // Table 2: LayoutRegistry
-// Routes each layout_id (model + block_size + hash_seed/version + incompatible TP
-// layout isolation) to its dedicated Table 3 ChunkTable.
+// Routes each layout_id (model_id + revision + block_size + hash_seed + kv_dtype)
+// to its dedicated Table 3 ChunkTable. Heterogeneous P/D TP ratios share the same
+// logical layout_id; physical slice mapping belongs to the control/transfer plane.
 class LayoutRegistry {
  public:
   struct Defaults {
