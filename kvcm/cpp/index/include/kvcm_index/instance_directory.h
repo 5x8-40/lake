@@ -24,14 +24,9 @@ struct TombstoneEntry {
   uint32_t expire_sec = 0;
 };
 
-// Table 1: InstanceDirectory
-// - Copy-On-Write immutable Snapshot swapped atomically for lock-free hot-path reads.
-// - Monotonic never-reused uint32_t inst_id (0 = empty sentinel).
-// - Short-term tombstone blocks lagging READY events after unregister/restart.
-// - In-place restart (same instance_name, new incarnation) allocates a fresh inst_id
-//   and tombstones the old ID, providing natural ABA immunity.
-// - Optional atomic file persistence of next_inst_id high-water mark prevents reverse
-//   ABA across index service restarts.
+// Copy-On-Write instance directory with monotonic never-reused uint32_t inst_ids,
+// short-term tombstones for ABA isolation, optional high-water persistence, and
+// an (dir_id_, epoch_) thread-local snapshot cache to avoid cross-NUMA lock contention.
 class InstanceDirectory {
  public:
   struct Config {
@@ -61,22 +56,12 @@ class InstanceDirectory {
       return live_set.contains(inst_id);
     }
 
-    bool is_tombstoned(uint32_t inst_id, uint32_t now_sec) const noexcept {
-      auto it = tombstones.find(inst_id);
-      if (it == tombstones.end()) {
-        return false;
-      }
-      return it->second.expire_sec == 0 || now_sec < it->second.expire_sec;
-    }
-
     CandidateStatus resolve_candidate(std::string_view instance_name,
                                       std::string_view incarnation,
                                       uint32_t& out_inst_id) const noexcept {
       out_inst_id = kEmptyInstId;
       auto it = by_name.find(std::string(instance_name));
-      if (it == by_name.end()) {
-        return CandidateStatus::kNotFound;
-      }
+      if (it == by_name.end()) return CandidateStatus::kNotFound;
       if (!incarnation.empty() && it->second.incarnation != incarnation) {
         return CandidateStatus::kIncarnationMismatch;
       }
@@ -101,41 +86,17 @@ class InstanceDirectory {
   InstanceDirectory();
   explicit InstanceDirectory(Config cfg);
 
-  // Monotonic publish epoch incremented on every snapshot publish.
-  // Reading this on the hot path is a single acquire-load on a shared read-only
-  // cache line (no cross-NUMA spinlock or atomic RMW).
-  uint64_t epoch() const noexcept {
-    return epoch_.load(std::memory_order_acquire);
-  }
-
-  // Unique monotonic ID of this InstanceDirectory instance (never reused across
-  // destruction/address reuse, isolating thread-local snapshot caches).
+  uint64_t epoch() const noexcept { return epoch_.load(std::memory_order_acquire); }
   uint64_t dir_id() const noexcept { return dir_id_; }
 
-  // Zero-spinlock, zero-refcount-RMW hot-path snapshot access backed by a
-  // thread-local cache keyed by (dir_id_, epoch_).
-  // Lifetime: the returned reference remains valid until the calling thread next
-  // invokes thread_local_snapshot() / snapshot() on any InstanceDirectory.
   const Snapshot& thread_local_snapshot(uint64_t* out_epoch = nullptr) const noexcept {
     return *thread_local_snapshot_ptr(out_epoch);
   }
 
-  // Lock-free snapshot acquisition returning an owning shared_ptr (e.g. when a
-  // caller needs to hold one immutable snapshot across a multi-query batch).
-  std::shared_ptr<const Snapshot> snapshot() const noexcept {
-    return thread_local_snapshot_ptr(nullptr);
-  }
-
   RegisterResult register_instance(std::string_view instance_name,
                                    std::string_view incarnation);
-
   UnregisterResult unregister_instance(std::string_view instance_name,
                                        std::string_view incarnation = {});
-
-  // Prune expired tombstones (optional periodic maintenance).
-  size_t prune_expired_tombstones();
-
-  uint64_t manager_epoch() const noexcept { return manager_epoch_; }
 
  private:
   const std::shared_ptr<const Snapshot>& thread_local_snapshot_ptr(

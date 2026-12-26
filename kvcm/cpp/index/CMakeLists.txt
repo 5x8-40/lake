@@ -37,7 +37,6 @@ add_library(kvcm_index_core STATIC
   src/hasher.cpp
   src/instance_directory.cpp
   src/chunk_table.cpp
-  src/layout_registry.cpp
   src/index_engine.cpp
   src/http_server.cpp
 )

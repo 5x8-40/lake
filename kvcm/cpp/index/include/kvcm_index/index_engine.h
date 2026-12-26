@@ -6,14 +6,15 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
+#include "ankerl/unordered_dense.h"
 #include "kvcm_index/chunk_table.h"
 #include "kvcm_index/instance_directory.h"
-#include "kvcm_index/layout_registry.h"
 #include "kvcm_index/types.h"
 
 namespace kvcm::index {
@@ -38,15 +39,21 @@ struct QueryByTokensRequest {
   std::string hash_seed_override;
 };
 
-// Unified management-plane index engine orchestrating the three lock-free/sharded tables:
-//   Table 1: InstanceDirectory (COW snapshot, monotonic u32, tombstone, high-water persistence)
-//   Table 2: LayoutRegistry    (layout_id -> ChunkTable isolation)
-//   Table 3: ChunkTable        (256-shard flat hash table, inline[4]+overflow, Clock + CAS GC)
+// Management-plane prefix index engine holding InstanceDirectory and per-layout
+// ChunkTables (PD heterogeneous TP ratios share the same logical layout_id).
 class IndexEngine {
  public:
+  struct LayoutDefaults {
+    uint32_t block_size = 128;
+    std::string hash_seed = "vllm-none-hash";
+    size_t num_shards = 256;
+    size_t max_chunks = 0;
+    bool auto_create = true;
+  };
+
   struct Config {
     InstanceDirectory::Config directory;
-    LayoutRegistry::Defaults layout_defaults;
+    LayoutDefaults layout_defaults;
     bool enable_background_gc = true;
     uint32_t gc_interval_ms = 50;
     size_t gc_batch_size = 64;
@@ -59,25 +66,17 @@ class IndexEngine {
   IndexEngine(const IndexEngine&) = delete;
   IndexEngine& operator=(const IndexEngine&) = delete;
 
-  // Table 1: Instance lifecycle
   InstanceDirectory::RegisterResult register_instance(std::string_view instance_name,
                                                       std::string_view incarnation);
   InstanceDirectory::UnregisterResult unregister_instance(std::string_view instance_name,
                                                           std::string_view incarnation = {});
 
-  // Table 2: Layout registration
   std::shared_ptr<ChunkTable> register_layout(const LayoutConfig& cfg);
+  std::shared_ptr<ChunkTable> find_layout(std::string_view layout_id) const;
 
-  // Query APIs (de-sharded block-level prefix lengths and ranges)
-  QueryResult query_by_hash(const QueryByHashRequest& req,
-                            std::shared_ptr<const InstanceDirectory::Snapshot> shared_snap = nullptr,
-                            uint32_t now_sec = 0) const;
+  QueryResult query_by_hash(const QueryByHashRequest& req, uint32_t now_sec = 0) const;
+  QueryResult query_by_tokens(const QueryByTokensRequest& req, uint32_t now_sec = 0) const;
 
-  QueryResult query_by_tokens(const QueryByTokensRequest& req,
-                              std::shared_ptr<const InstanceDirectory::Snapshot> shared_snap = nullptr,
-                              uint32_t now_sec = 0) const;
-
-  // Write / Update APIs (batch-first, shard-grouped)
   ChunkTable::BatchReadyResult batch_mark_ready(std::string_view layout_id,
                                                 std::string_view instance_name,
                                                 std::string_view incarnation,
@@ -93,7 +92,6 @@ class IndexEngine {
       const std::vector<PoolStatusItem>& items,
       uint32_t now_sec = 0);
 
-  // Delete / Invalidate APIs (batch-first, shard-grouped)
   ChunkTable::BatchInvalidateResult batch_invalidate_instance(
       std::string_view layout_id,
       std::string_view instance_name,
@@ -106,22 +104,21 @@ class IndexEngine {
                                                   uint32_t ttl_sec = 0,
                                                   uint32_t now_sec = 0);
 
-  // Deterministic GC step (also driven periodically by background thread when enabled).
   ChunkTable::GcStepResult run_gc_step(size_t batch_size = 64, uint32_t now_sec = 0);
-
   EngineStats stats() const;
 
   InstanceDirectory& directory() noexcept { return directory_; }
   const InstanceDirectory& directory() const noexcept { return directory_; }
-  LayoutRegistry& layouts() noexcept { return layouts_; }
-  const LayoutRegistry& layouts() const noexcept { return layouts_; }
 
  private:
+  std::shared_ptr<ChunkTable> get_or_create_layout(std::string_view layout_id);
+  std::vector<std::shared_ptr<ChunkTable>> list_tables() const;
   void gc_loop();
 
   Config cfg_;
   InstanceDirectory directory_;
-  LayoutRegistry layouts_;
+  mutable std::shared_mutex layouts_mu_;
+  ankerl::unordered_dense::map<std::string, std::shared_ptr<ChunkTable>> layouts_;
 
   std::atomic<bool> stop_gc_{false};
   std::mutex gc_mu_;

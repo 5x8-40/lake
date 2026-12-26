@@ -1,10 +1,9 @@
 #include "kvcm_index/chunk_table.h"
 
 #include <algorithm>
-#include <cstring>
-#include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace kvcm::index {
 
@@ -14,253 +13,180 @@ bool is_power_of_two(size_t n) noexcept {
   return n != 0 && (n & (n - 1)) == 0;
 }
 
-void shrink_overflow_to_inline(ChunkRow& row, int& delta_overflow) noexcept {
-  uint32_t tmp[kInlineInstSlots] = {0, 0, 0, 0};
-  const uint16_t count = row.len;
-  for (uint16_t i = 0; i < count; ++i) {
-    tmp[i] = row.slots_.overflow.ptr[i];
+template <typename ShardFn, typename GroupFn>
+void for_each_shard_group(size_t count, ShardFn&& shard_of, GroupFn&& fn) {
+  std::vector<std::pair<size_t, size_t>> order;
+  order.reserve(count);
+  for (size_t i = 0; i < count; ++i) order.emplace_back(shard_of(i), i);
+  std::sort(order.begin(), order.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  for (size_t pos = 0; pos < order.size();) {
+    const size_t sid = order[pos].first;
+    size_t end = pos + 1;
+    while (end < order.size() && order[end].first == sid) ++end;
+    fn(sid, order, pos, end);
+    pos = end;
   }
-  delete[] row.slots_.overflow.ptr;
-  row.flags &= static_cast<uint8_t>(~kRowFlagOverflow);
-  std::memcpy(row.slots_.inline_ids, tmp, sizeof(tmp));
-  row.len = count;
-  delta_overflow = -1;
+}
+
+void adjust_overflow_count(uint64_t& counter, int delta) noexcept {
+  if (delta > 0) {
+    counter += static_cast<uint64_t>(delta);
+  } else if (delta < 0 && counter > 0) {
+    counter -= std::min(counter, static_cast<uint64_t>(-delta));
+  }
+}
+
+bool is_reclaimable_row(const ChunkRow& row) noexcept {
+  return row.instance_count() == 0 &&
+         row.get_pool_state() != PoolState::kPresent &&
+         row.media == kMediaNone;
 }
 
 }  // namespace
 
+void ChunkRow::shrink_to_inline(int& delta_overflow) noexcept {
+  inline_ids.fill(kEmptyInstId);
+  const size_t n = overflow->size();
+  for (size_t i = 0; i < n; ++i) inline_ids[i] = (*overflow)[i];
+  set_inline_len(static_cast<uint8_t>(n));
+  overflow.reset();
+  delta_overflow = -1;
+}
+
 bool ChunkRow::contains_inst(uint32_t inst_id) const noexcept {
-  if (inst_id == kEmptyInstId || len == 0) {
-    return false;
-  }
-  if (!is_overflow()) {
-    for (uint16_t i = 0; i < len; ++i) {
-      if (slots_.inline_ids[i] == inst_id) {
-        return true;
-      }
+  if (inst_id == kEmptyInstId) return false;
+  if (!overflow) {
+    const uint8_t n = inline_len();
+    for (uint8_t i = 0; i < n; ++i) {
+      if (inline_ids[i] == inst_id) return true;
     }
     return false;
   }
-  const uint32_t* begin = slots_.overflow.ptr;
-  const uint32_t* end = begin + len;
-  return std::binary_search(begin, end, inst_id);
+  return std::binary_search(overflow->begin(), overflow->end(), inst_id);
 }
 
 bool ChunkRow::has_dead_inst(const InstanceDirectory::Snapshot& snap) const noexcept {
-  if (len == 0) {
-    return false;
-  }
-  const uint32_t* data = is_overflow() ? slots_.overflow.ptr : slots_.inline_ids;
-  for (uint16_t i = 0; i < len; ++i) {
-    if (!snap.is_live(data[i])) {
-      return true;
-    }
+  const uint32_t* p = overflow ? overflow->data() : inline_ids.data();
+  const size_t n = instance_count();
+  for (size_t i = 0; i < n; ++i) {
+    if (!snap.is_live(p[i])) return true;
   }
   return false;
 }
 
 bool ChunkRow::has_any_live_inst(const InstanceDirectory::Snapshot& snap) const noexcept {
-  if (len == 0) {
-    return false;
-  }
-  const uint32_t* data = is_overflow() ? slots_.overflow.ptr : slots_.inline_ids;
-  for (uint16_t i = 0; i < len; ++i) {
-    if (snap.is_live(data[i])) {
-      return true;
-    }
+  const uint32_t* p = overflow ? overflow->data() : inline_ids.data();
+  const size_t n = instance_count();
+  for (size_t i = 0; i < n; ++i) {
+    if (snap.is_live(p[i])) return true;
   }
   return false;
 }
 
 void ChunkRow::clear_instances() noexcept {
-  if (is_overflow()) {
-    delete[] slots_.overflow.ptr;
-    flags &= static_cast<uint8_t>(~kRowFlagOverflow);
+  overflow.reset();
+  inline_ids.fill(kEmptyInstId);
+  set_inline_len(0);
+}
+
+bool ChunkRow::compact_live(const InstanceDirectory::Snapshot& snap,
+                            uint32_t check_id, size_t& removed) noexcept {
+  bool found = false;
+  if (!overflow) {
+    const uint8_t n = inline_len();
+    uint8_t w = 0;
+    for (uint8_t i = 0; i < n; ++i) {
+      const uint32_t cur = inline_ids[i];
+      if (cur == check_id) found = true;
+      if (cur != kEmptyInstId && snap.is_live(cur)) inline_ids[w++] = cur;
+    }
+    for (size_t i = w; i < kInlineInstSlots; ++i) inline_ids[i] = kEmptyInstId;
+    set_inline_len(w);
+    removed = static_cast<size_t>(n - w);
+    return found;
   }
-  std::memset(slots_.inline_ids, 0, sizeof(slots_.inline_ids));
-  len = 0;
+  auto& vec = *overflow;
+  const size_t before = vec.size();
+  size_t w = 0;
+  for (uint32_t cur : vec) {
+    if (cur == check_id) found = true;
+    if (snap.is_live(cur)) vec[w++] = cur;
+  }
+  vec.resize(w);
+  removed = before - w;
+  return found;
 }
 
 void ChunkRow::add_instance(uint32_t inst_id, const InstanceDirectory::Snapshot& snap,
                             int& delta_overflow) {
   delta_overflow = 0;
-  if (inst_id == kEmptyInstId) {
-    return;
-  }
+  if (inst_id == kEmptyInstId) return;
 
-  if (!is_overflow()) {
-    // Compact dead IDs out in-place and check for duplicate in a single 4-slot scan.
-    uint16_t write_idx = 0;
-    bool found = false;
-    for (uint16_t i = 0; i < len; ++i) {
-      const uint32_t cur = slots_.inline_ids[i];
-      if (cur == inst_id) {
-        found = true;
-      }
-      if (cur != kEmptyInstId && snap.is_live(cur)) {
-        slots_.inline_ids[write_idx++] = cur;
-      }
-    }
-    for (uint16_t i = write_idx; i < kInlineInstSlots; ++i) {
-      slots_.inline_ids[i] = kEmptyInstId;
-    }
-    len = write_idx;
-    if (found) {
+  size_t ignored = 0;
+  const bool found = compact_live(snap, inst_id, ignored);
+  if (!overflow) {
+    if (found) return;
+    const uint8_t n = inline_len();
+    if (n < kInlineInstSlots) {
+      inline_ids[n] = inst_id;
+      set_inline_len(static_cast<uint8_t>(n + 1));
       return;
     }
-    if (len < kInlineInstSlots) {
-      slots_.inline_ids[len++] = inst_id;
-      return;
-    }
-    // All 4 existing slots are live -> promote to sorted heap overflow array.
-    constexpr uint32_t kInitialOverflowCap = 8;
-    auto* buf = new uint32_t[kInitialOverflowCap];
-    for (size_t i = 0; i < kInlineInstSlots; ++i) {
-      buf[i] = slots_.inline_ids[i];
-    }
-    buf[kInlineInstSlots] = inst_id;
-    std::sort(buf, buf + kInlineInstSlots + 1);
-    slots_.overflow.ptr = buf;
-    slots_.overflow.cap = kInitialOverflowCap;
-    slots_.overflow.pad = 0;
-    len = static_cast<uint16_t>(kInlineInstSlots + 1);
-    flags |= kRowFlagOverflow;
+    auto vec = std::make_unique<std::vector<uint32_t>>();
+    vec->reserve(8);
+    vec->insert(vec->end(), inline_ids.begin(), inline_ids.end());
+    vec->push_back(inst_id);
+    std::sort(vec->begin(), vec->end());
+    inline_ids.fill(kEmptyInstId);
+    set_inline_len(0);
+    overflow = std::move(vec);
     delta_overflow = 1;
     return;
   }
 
-  // Overflow mode: compact dead IDs (preserving sorted order) while checking membership.
-  uint32_t* ptr = slots_.overflow.ptr;
-  uint16_t write_idx = 0;
-  bool found = false;
-  for (uint16_t i = 0; i < len; ++i) {
-    const uint32_t cur = ptr[i];
-    if (cur == inst_id) {
-      found = true;
-    }
-    if (snap.is_live(cur)) {
-      ptr[write_idx++] = cur;
-    }
-  }
-  len = write_idx;
-
+  auto& vec = *overflow;
   if (found) {
-    if (len <= kInlineInstSlots) {
-      shrink_overflow_to_inline(*this, delta_overflow);
-    }
+    if (vec.size() <= kInlineInstSlots) shrink_to_inline(delta_overflow);
     return;
   }
-
-  // If adding inst_id still fits inline after pruning dead IDs, shrink directly.
-  if (static_cast<size_t>(len) + 1 <= kInlineInstSlots) {
-    uint32_t tmp[kInlineInstSlots] = {0, 0, 0, 0};
-    for (uint16_t i = 0; i < len; ++i) {
-      tmp[i] = ptr[i];
-    }
-    tmp[len] = inst_id;
-    const uint16_t new_len = static_cast<uint16_t>(len + 1);
-    delete[] ptr;
-    flags &= static_cast<uint8_t>(~kRowFlagOverflow);
-    std::memcpy(slots_.inline_ids, tmp, sizeof(tmp));
-    len = new_len;
-    delta_overflow = -1;
+  if (vec.size() + 1 <= kInlineInstSlots) {
+    vec.push_back(inst_id);
+    shrink_to_inline(delta_overflow);
     return;
   }
-
-  if (len == std::numeric_limits<uint16_t>::max()) {
-    return;
-  }
-
-  if (len >= slots_.overflow.cap) {
-    const uint32_t new_cap =
-        std::min<uint32_t>(static_cast<uint32_t>(std::numeric_limits<uint16_t>::max()),
-                           slots_.overflow.cap * 2U);
-    auto* new_ptr = new uint32_t[new_cap];
-    std::memcpy(new_ptr, ptr, static_cast<size_t>(len) * sizeof(uint32_t));
-    delete[] ptr;
-    slots_.overflow.ptr = new_ptr;
-    slots_.overflow.cap = new_cap;
-    ptr = new_ptr;
-  }
-
-  uint32_t* pos = std::lower_bound(ptr, ptr + len, inst_id);
-  const size_t idx = static_cast<size_t>(pos - ptr);
-  if (idx < len) {
-    std::memmove(ptr + idx + 1, ptr + idx, (len - idx) * sizeof(uint32_t));
-  }
-  ptr[idx] = inst_id;
-  ++len;
+  vec.insert(std::lower_bound(vec.begin(), vec.end(), inst_id), inst_id);
 }
 
 bool ChunkRow::remove_instance(uint32_t inst_id, int& delta_overflow) noexcept {
   delta_overflow = 0;
-  if (inst_id == kEmptyInstId || len == 0) {
-    return false;
-  }
-
-  if (!is_overflow()) {
-    for (uint16_t i = 0; i < len; ++i) {
-      if (slots_.inline_ids[i] == inst_id) {
-        slots_.inline_ids[i] = slots_.inline_ids[len - 1];
-        slots_.inline_ids[len - 1] = kEmptyInstId;
-        --len;
+  if (inst_id == kEmptyInstId) return false;
+  if (!overflow) {
+    const uint8_t n = inline_len();
+    for (uint8_t i = 0; i < n; ++i) {
+      if (inline_ids[i] == inst_id) {
+        inline_ids[i] = inline_ids[n - 1];
+        inline_ids[n - 1] = kEmptyInstId;
+        set_inline_len(static_cast<uint8_t>(n - 1));
         return true;
       }
     }
     return false;
   }
-
-  uint32_t* ptr = slots_.overflow.ptr;
-  uint32_t* pos = std::lower_bound(ptr, ptr + len, inst_id);
-  if (pos == ptr + len || *pos != inst_id) {
-    return false;
-  }
-  const size_t idx = static_cast<size_t>(pos - ptr);
-  if (idx + 1 < len) {
-    std::memmove(ptr + idx, ptr + idx + 1, (len - idx - 1) * sizeof(uint32_t));
-  }
-  --len;
-  if (len <= kInlineInstSlots) {
-    shrink_overflow_to_inline(*this, delta_overflow);
-  }
+  auto& vec = *overflow;
+  auto it = std::lower_bound(vec.begin(), vec.end(), inst_id);
+  if (it == vec.end() || *it != inst_id) return false;
+  vec.erase(it);
+  if (vec.size() <= kInlineInstSlots) shrink_to_inline(delta_overflow);
   return true;
 }
 
 size_t ChunkRow::prune_dead(const InstanceDirectory::Snapshot& snap,
                             int& delta_overflow) noexcept {
   delta_overflow = 0;
-  if (len == 0) {
-    return 0;
-  }
-
-  if (!is_overflow()) {
-    uint16_t write_idx = 0;
-    for (uint16_t i = 0; i < len; ++i) {
-      const uint32_t cur = slots_.inline_ids[i];
-      if (cur != kEmptyInstId && snap.is_live(cur)) {
-        slots_.inline_ids[write_idx++] = cur;
-      }
-    }
-    const size_t removed = static_cast<size_t>(len - write_idx);
-    for (uint16_t i = write_idx; i < kInlineInstSlots; ++i) {
-      slots_.inline_ids[i] = kEmptyInstId;
-    }
-    len = write_idx;
-    return removed;
-  }
-
-  uint32_t* ptr = slots_.overflow.ptr;
-  uint16_t write_idx = 0;
-  for (uint16_t i = 0; i < len; ++i) {
-    if (snap.is_live(ptr[i])) {
-      ptr[write_idx++] = ptr[i];
-    }
-  }
-  const size_t removed = static_cast<size_t>(len - write_idx);
-  len = write_idx;
-  if (len <= kInlineInstSlots) {
-    shrink_overflow_to_inline(*this, delta_overflow);
-  }
+  size_t removed = 0;
+  compact_live(snap, kEmptyInstId, removed);
+  if (overflow && overflow->size() <= kInlineInstSlots) shrink_to_inline(delta_overflow);
   return removed;
 }
 
@@ -276,36 +202,42 @@ ChunkTable::ChunkTable(LayoutConfig config)
   }
 }
 
+ChunkRow& ChunkTable::find_or_insert_locked(Shard& shard, const Digest32& digest,
+                                            uint32_t now_sec,
+                                            const InstanceDirectory::Snapshot& snap) {
+  auto it = shard.map.find(digest);
+  if (it == shard.map.end()) {
+    if (max_per_shard_ > 0 && shard.map.size() >= max_per_shard_) {
+      evict_clock_locked(shard, now_sec, snap, 1);
+    }
+    it = shard.map.try_emplace(digest).first;
+  }
+  return it->second;
+}
+
+void ChunkTable::clear_row_instances_locked(Shard& shard, ChunkRow& row) noexcept {
+  if (row.is_overflow() && shard.overflow_rows > 0) --shard.overflow_rows;
+  row.clear_instances();
+}
+
 ChunkTable::ProbeBlockResult ChunkTable::probe_block(
-    const Digest32& digest,
-    const InstanceDirectory::Snapshot& snap,
-    uint32_t now_sec,
-    const uint32_t* cand_ids,
-    size_t num_cands,
+    const Digest32& digest, const InstanceDirectory::Snapshot& snap,
+    uint32_t now_sec, const uint32_t* cand_ids, size_t num_cands,
     uint8_t* cand_local_out) const {
   ProbeBlockResult res;
-  for (size_t i = 0; i < num_cands; ++i) {
-    cand_local_out[i] = 0;
-  }
+  for (size_t i = 0; i < num_cands; ++i) cand_local_out[i] = 0;
 
   const Shard& shard = shards_[shard_for(digest)];
   std::shared_lock<std::shared_mutex> lock(shard.mu);
   const auto it = shard.map.find(digest);
-  if (it == shard.map.end()) {
-    return res;
-  }
+  if (it == shard.map.end() || it->second.is_expired(now_sec)) return res;
 
   const ChunkRow& row = it->second;
-  if (row.is_expired(now_sec)) {
-    return res;
-  }
-
   row.referenced.mark();
   res.pool_state = row.get_pool_state();
   res.media = row.media;
-  res.revision = row.revision;
 
-  if (row.len > 0 && res.pool_state == PoolState::kPresent) {
+  if (row.instance_count() > 0 && res.pool_state == PoolState::kPresent) {
     for (size_t i = 0; i < num_cands; ++i) {
       const uint32_t cid = cand_ids[i];
       if (cid != kEmptyInstId && snap.is_live(cid) && row.contains_inst(cid)) {
@@ -316,364 +248,179 @@ ChunkTable::ProbeBlockResult ChunkTable::probe_block(
   return res;
 }
 
-size_t ChunkTable::evict_clock_locked(Shard& shard,
-                                      uint32_t now_sec,
+size_t ChunkTable::evict_clock_locked(Shard& shard, uint32_t now_sec,
                                       const InstanceDirectory::Snapshot& snap,
                                       size_t needed) {
+  if (shard.map.empty() || needed == 0) return 0;
   size_t evicted = 0;
-  if (shard.map.empty() || needed == 0) {
-    return 0;
-  }
-
-  const size_t max_steps = std::max<size_t>(64, shard.map.size() * 2);
-  size_t steps = 0;
-
-  while (evicted < needed && !shard.map.empty() && steps < max_steps) {
-    if (shard.clock_hand >= shard.map.size()) {
-      shard.clock_hand = 0;
-    }
-    const auto& values = shard.map.values();
-    const auto& entry = values[shard.clock_hand];
-    const ChunkRow& row = entry.second;
-
-    const bool dead_or_expired =
-        row.is_expired(now_sec) ||
-        (row.get_pool_state() != PoolState::kPresent &&
-         row.media == kMediaNone &&
-         !row.has_any_live_inst(snap));
-
-    if (dead_or_expired || row.referenced.load() == 0) {
-      const Digest32 key_to_erase = entry.first;
-      if (row.is_overflow() && shard.overflow_rows > 0) {
-        --shard.overflow_rows;
-      }
-      shard.map.erase(key_to_erase);
-      ++evicted;
-      ++shard.clock_evictions;
-      // Do not advance clock_hand because unordered_dense swap-pops the last
-      // element into this slot.
-    } else {
-      const_cast<ChunkRow&>(row).referenced.clear();
-      ++shard.clock_hand;
-    }
-    ++steps;
-  }
-
-  // Fallback hard eviction if all slots were referenced within max_steps.
-  while (evicted < needed && !shard.map.empty()) {
-    if (shard.clock_hand >= shard.map.size()) {
-      shard.clock_hand = 0;
-    }
+  auto erase_at_hand = [&]() {
     const auto& entry = shard.map.values()[shard.clock_hand];
-    const Digest32 key_to_erase = entry.first;
-    if (entry.second.is_overflow() && shard.overflow_rows > 0) {
-      --shard.overflow_rows;
-    }
-    shard.map.erase(key_to_erase);
+    const Digest32 key = entry.first;
+    if (entry.second.is_overflow() && shard.overflow_rows > 0) --shard.overflow_rows;
+    shard.map.erase(key);
     ++evicted;
     ++shard.clock_evictions;
+  };
+
+  const size_t max_steps = std::max<size_t>(64, shard.map.size() * 2);
+  for (size_t steps = 0; evicted < needed && !shard.map.empty() && steps < max_steps; ++steps) {
+    if (shard.clock_hand >= shard.map.size()) shard.clock_hand = 0;
+    const ChunkRow& row = shard.map.values()[shard.clock_hand].second;
+    const bool dead = row.is_expired(now_sec) ||
+                      (row.get_pool_state() != PoolState::kPresent &&
+                       row.media == kMediaNone && !row.has_any_live_inst(snap));
+    if (dead || row.referenced.load() == 0) {
+      erase_at_hand();
+    } else {
+      row.referenced.clear();
+      ++shard.clock_hand;
+    }
+  }
+  while (evicted < needed && !shard.map.empty()) {
+    if (shard.clock_hand >= shard.map.size()) shard.clock_hand = 0;
+    erase_at_hand();
   }
   return evicted;
 }
 
 ChunkTable::BatchReadyResult ChunkTable::batch_mark_ready(
-    const InstanceDirectory& dir,
-    uint32_t inst_id,
-    const std::vector<Digest32>& digests,
-    uint8_t media,
-    uint32_t ttl_sec,
-    uint32_t now_sec) {
+    const InstanceDirectory& dir, uint32_t inst_id,
+    const std::vector<Digest32>& digests, uint8_t media,
+    uint32_t ttl_sec, uint32_t now_sec) {
   BatchReadyResult res;
-  if (digests.empty()) {
-    return res;
-  }
-  if (inst_id == kEmptyInstId) {
-    res.skipped_dead = digests.size();
-    return res;
-  }
-
-  // Fast pre-check outside shard locks, reusing one thread-local snapshot across
-  // the batch and only refreshing inside a shard write lock if dir.epoch() moved.
+  if (digests.empty()) return res;
   uint64_t snap_epoch = 0;
-  const InstanceDirectory::Snapshot* live_snap = &dir.thread_local_snapshot(&snap_epoch);
-  if (!live_snap->is_live(inst_id)) {
+  const auto* live_snap = &dir.thread_local_snapshot(&snap_epoch);
+  if (inst_id == kEmptyInstId || !live_snap->is_live(inst_id)) {
     res.skipped_dead = digests.size();
     return res;
   }
 
-  // Group indices by shard_id so each shard unique_lock is acquired once in
-  // deterministic ascending shard order.
-  std::vector<std::pair<size_t, size_t>> order;
-  order.reserve(digests.size());
-  for (size_t i = 0; i < digests.size(); ++i) {
-    order.emplace_back(shard_for(digests[i]), i);
-  }
-  std::sort(order.begin(), order.end(),
-            [](const auto& a, const auto& b) { return a.first < b.first; });
-
-  size_t pos = 0;
-  while (pos < order.size()) {
-    const size_t sid = order[pos].first;
-    size_t end = pos + 1;
-    while (end < order.size() && order[end].first == sid) {
-      ++end;
-    }
-
-    Shard& shard = shards_[sid];
-    std::unique_lock<std::shared_mutex> lock(shard.mu);
-
-    // Mandatory secondary liveness check inside Table 3 shard write lock:
-    // steady-state cost is a single read-only acquire-load of dir.epoch().
-    if (dir.epoch() != snap_epoch) {
-      live_snap = &dir.thread_local_snapshot(&snap_epoch);
-    }
-    if (!live_snap->is_live(inst_id)) {
-      res.skipped_dead += (end - pos);
-      pos = end;
-      continue;
-    }
-
-    for (size_t k = pos; k < end; ++k) {
-      const Digest32& digest = digests[order[k].second];
-      auto it = shard.map.find(digest);
-      if (it == shard.map.end()) {
-        if (max_per_shard_ > 0 && shard.map.size() >= max_per_shard_) {
-          evict_clock_locked(shard, now_sec, *live_snap, 1);
+  for_each_shard_group(
+      digests.size(), [&](size_t i) { return shard_for(digests[i]); },
+      [&](size_t sid, const auto& order, size_t pos, size_t end) {
+        Shard& shard = shards_[sid];
+        std::unique_lock<std::shared_mutex> lock(shard.mu);
+        if (dir.epoch() != snap_epoch) live_snap = &dir.thread_local_snapshot(&snap_epoch);
+        if (!live_snap->is_live(inst_id)) {
+          res.skipped_dead += (end - pos);
+          return;
         }
-        auto [inserted_it, ok] = shard.map.try_emplace(digest);
-        it = inserted_it;
-      }
-
-      ChunkRow& row = it->second;
-      if (row.is_expired(now_sec)) {
-        if (row.is_overflow() && shard.overflow_rows > 0) {
-          --shard.overflow_rows;
+        for (size_t k = pos; k < end; ++k) {
+          ChunkRow& row =
+              find_or_insert_locked(shard, digests[order[k].second], now_sec, *live_snap);
+          if (row.is_expired(now_sec)) {
+            clear_row_instances_locked(shard, row);
+            row.set_pool_state(PoolState::kUnknown);
+            row.media = kMediaNone;
+          }
+          int delta_overflow = 0;
+          row.add_instance(inst_id, *live_snap, delta_overflow);
+          adjust_overflow_count(shard.overflow_rows, delta_overflow);
+          row.set_pool_state(PoolState::kPresent);
+          row.media = static_cast<uint8_t>(row.media | media);
+          row.deadline_sec = (ttl_sec > 0) ? (now_sec + ttl_sec) : 0;
+          ++row.revision;
+          row.referenced.mark();
+          ++res.applied;
         }
-        row.clear_instances();
-        row.set_pool_state(PoolState::kUnknown);
-        row.media = kMediaNone;
-      }
-
-      int delta_overflow = 0;
-      row.add_instance(inst_id, *live_snap, delta_overflow);
-      if (delta_overflow > 0) {
-        shard.overflow_rows += static_cast<uint64_t>(delta_overflow);
-      } else if (delta_overflow < 0 && shard.overflow_rows > 0) {
-        shard.overflow_rows -= static_cast<uint64_t>(-delta_overflow);
-      }
-
-      row.set_pool_state(PoolState::kPresent);
-      row.media = static_cast<uint8_t>(row.media | media);
-      row.deadline_sec = (ttl_sec > 0) ? (now_sec + ttl_sec) : 0;
-      ++row.revision;
-      row.referenced.mark();
-      ++res.applied;
-    }
-
-    pos = end;
-  }
-
+      });
   return res;
 }
 
 ChunkTable::BatchPoolStatusResult ChunkTable::batch_apply_pool_status(
-    const InstanceDirectory& dir,
-    const std::vector<PoolStatusItem>& items,
+    const InstanceDirectory& dir, const std::vector<PoolStatusItem>& items,
     uint32_t now_sec) {
   BatchPoolStatusResult res;
-  if (items.empty()) {
-    return res;
-  }
-
-  std::vector<std::pair<size_t, size_t>> order;
-  order.reserve(items.size());
-  for (size_t i = 0; i < items.size(); ++i) {
-    order.emplace_back(shard_for(items[i].digest), i);
-  }
-  std::sort(order.begin(), order.end(),
-            [](const auto& a, const auto& b) { return a.first < b.first; });
-
-  // Reuse a single thread-local snapshot across the batch for eviction hints.
+  if (items.empty()) return res;
   const auto& live_snap = dir.thread_local_snapshot();
 
-  size_t pos = 0;
-  while (pos < order.size()) {
-    const size_t sid = order[pos].first;
-    size_t end = pos + 1;
-    while (end < order.size() && order[end].first == sid) {
-      ++end;
-    }
-
-    Shard& shard = shards_[sid];
-    std::unique_lock<std::shared_mutex> lock(shard.mu);
-
-    for (size_t k = pos; k < end; ++k) {
-      const PoolStatusItem& item = items[order[k].second];
-      auto it = shard.map.find(item.digest);
-      if (item.expected_revision.has_value()) {
-        if (it == shard.map.end() || it->second.revision != *item.expected_revision) {
-          ++res.stale;
-          continue;
+  for_each_shard_group(
+      items.size(), [&](size_t i) { return shard_for(items[i].digest); },
+      [&](size_t sid, const auto& order, size_t pos, size_t end) {
+        Shard& shard = shards_[sid];
+        std::unique_lock<std::shared_mutex> lock(shard.mu);
+        for (size_t k = pos; k < end; ++k) {
+          const PoolStatusItem& item = items[order[k].second];
+          ChunkRow& row = find_or_insert_locked(shard, item.digest, now_sec, live_snap);
+          row.set_pool_state(item.pool_state);
+          row.media = item.media;
+          if (item.pool_state == PoolState::kAbsent) clear_row_instances_locked(shard, row);
+          if (item.ttl_sec.has_value()) {
+            row.deadline_sec = (*item.ttl_sec > 0) ? (now_sec + *item.ttl_sec) : 0;
+          }
+          ++row.revision;
+          row.referenced.mark();
+          ++res.applied;
         }
-      } else if (it == shard.map.end()) {
-        if (max_per_shard_ > 0 && shard.map.size() >= max_per_shard_) {
-          evict_clock_locked(shard, now_sec, live_snap, 1);
-        }
-        auto [inserted_it, ok] = shard.map.try_emplace(item.digest);
-        it = inserted_it;
-      }
-
-      ChunkRow& row = it->second;
-      row.set_pool_state(item.pool_state);
-      row.media = item.media;
-      if (item.pool_state == PoolState::kAbsent) {
-        if (row.is_overflow() && shard.overflow_rows > 0) {
-          --shard.overflow_rows;
-        }
-        row.clear_instances();
-      }
-      if (item.ttl_sec.has_value()) {
-        row.deadline_sec = (*item.ttl_sec > 0) ? (now_sec + *item.ttl_sec) : 0;
-      }
-      ++row.revision;
-      row.referenced.mark();
-      ++res.applied;
-    }
-
-    pos = end;
-  }
-
+      });
   return res;
 }
 
 ChunkTable::BatchInvalidateResult ChunkTable::batch_invalidate_instance(
-    uint32_t inst_id,
-    const std::vector<Digest32>& digests) {
+    uint32_t inst_id, const std::vector<Digest32>& digests) {
   BatchInvalidateResult res;
   if (digests.empty() || inst_id == kEmptyInstId) {
     res.not_found = digests.size();
     return res;
   }
-
-  std::vector<std::pair<size_t, size_t>> order;
-  order.reserve(digests.size());
-  for (size_t i = 0; i < digests.size(); ++i) {
-    order.emplace_back(shard_for(digests[i]), i);
-  }
-  std::sort(order.begin(), order.end(),
-            [](const auto& a, const auto& b) { return a.first < b.first; });
-
-  size_t pos = 0;
-  while (pos < order.size()) {
-    const size_t sid = order[pos].first;
-    size_t end = pos + 1;
-    while (end < order.size() && order[end].first == sid) {
-      ++end;
-    }
-
-    Shard& shard = shards_[sid];
-    std::unique_lock<std::shared_mutex> lock(shard.mu);
-
-    for (size_t k = pos; k < end; ++k) {
-      const Digest32& digest = digests[order[k].second];
-      auto it = shard.map.find(digest);
-      if (it == shard.map.end()) {
-        ++res.not_found;
-        continue;
-      }
-      ChunkRow& row = it->second;
-      int delta_overflow = 0;
-      if (row.remove_instance(inst_id, delta_overflow)) {
-        if (delta_overflow < 0 && shard.overflow_rows > 0) {
-          shard.overflow_rows -= static_cast<uint64_t>(-delta_overflow);
+  for_each_shard_group(
+      digests.size(), [&](size_t i) { return shard_for(digests[i]); },
+      [&](size_t sid, const auto& order, size_t pos, size_t end) {
+        Shard& shard = shards_[sid];
+        std::unique_lock<std::shared_mutex> lock(shard.mu);
+        for (size_t k = pos; k < end; ++k) {
+          auto it = shard.map.find(digests[order[k].second]);
+          int delta_overflow = 0;
+          if (it != shard.map.end() && it->second.remove_instance(inst_id, delta_overflow)) {
+            adjust_overflow_count(shard.overflow_rows, delta_overflow);
+            ++it->second.revision;
+            ++res.updated;
+          } else {
+            ++res.not_found;
+          }
         }
-        // Intentionally preserve pool_state: read-miss on one instance does not
-        // invalidate other replicas in the shared pool.
-        ++row.revision;
-        ++res.updated;
-      } else {
-        ++res.not_found;
-      }
-    }
-
-    pos = end;
-  }
-
+      });
   return res;
 }
 
 ChunkTable::BatchRemoveResult ChunkTable::batch_remove_pool(
-    const std::vector<Digest32>& digests,
-    uint32_t ttl_sec,
-    uint32_t now_sec) {
+    const std::vector<Digest32>& digests, uint32_t ttl_sec, uint32_t now_sec) {
   BatchRemoveResult res;
-  if (digests.empty()) {
-    return res;
-  }
-
-  std::vector<std::pair<size_t, size_t>> order;
-  order.reserve(digests.size());
-  for (size_t i = 0; i < digests.size(); ++i) {
-    order.emplace_back(shard_for(digests[i]), i);
-  }
-  std::sort(order.begin(), order.end(),
-            [](const auto& a, const auto& b) { return a.first < b.first; });
-
-  size_t pos = 0;
-  while (pos < order.size()) {
-    const size_t sid = order[pos].first;
-    size_t end = pos + 1;
-    while (end < order.size() && order[end].first == sid) {
-      ++end;
-    }
-
-    Shard& shard = shards_[sid];
-    std::unique_lock<std::shared_mutex> lock(shard.mu);
-
-    for (size_t k = pos; k < end; ++k) {
-      const Digest32& digest = digests[order[k].second];
-      auto it = shard.map.find(digest);
-      if (it == shard.map.end()) {
-        ++res.not_found;
-        continue;
-      }
-      ChunkRow& row = it->second;
-      if (row.is_overflow() && shard.overflow_rows > 0) {
-        --shard.overflow_rows;
-      }
-      row.clear_instances();
-      row.set_pool_state(PoolState::kAbsent);
-      row.media = kMediaNone;
-      row.deadline_sec = (ttl_sec > 0) ? (now_sec + ttl_sec) : 0;
-      ++row.revision;
-      ++res.removed;
-    }
-
-    pos = end;
-  }
-
+  if (digests.empty()) return res;
+  for_each_shard_group(
+      digests.size(), [&](size_t i) { return shard_for(digests[i]); },
+      [&](size_t sid, const auto& order, size_t pos, size_t end) {
+        Shard& shard = shards_[sid];
+        std::unique_lock<std::shared_mutex> lock(shard.mu);
+        for (size_t k = pos; k < end; ++k) {
+          auto it = shard.map.find(digests[order[k].second]);
+          if (it == shard.map.end()) {
+            ++res.not_found;
+            continue;
+          }
+          ChunkRow& row = it->second;
+          clear_row_instances_locked(shard, row);
+          row.set_pool_state(PoolState::kAbsent);
+          row.media = kMediaNone;
+          row.deadline_sec = (ttl_sec > 0) ? (now_sec + ttl_sec) : 0;
+          ++row.revision;
+          ++res.removed;
+        }
+      });
   return res;
 }
 
 ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
-    const InstanceDirectory& dir,
-    size_t batch_size,
-    uint32_t now_sec) {
+    const InstanceDirectory& dir, size_t batch_size, uint32_t now_sec) {
   GcStepResult res;
-  if (batch_size == 0) {
-    return res;
-  }
+  if (batch_size == 0) return res;
 
   const size_t sid = next_gc_shard_.fetch_add(1, std::memory_order_relaxed) & shard_mask_;
   Shard& shard = shards_[sid];
+  std::vector<std::pair<Digest32, uint8_t>> dirty;
 
-  struct DirtyCandidate {
-    Digest32 digest;
-    uint32_t expected_revision;
-  };
-  std::vector<DirtyCandidate> dirty;
-
-  // Phase 1: Inspect under shared_lock so clean shards take zero write-lock contention.
+  // Read-lock scan: clean shards take zero write-lock contention.
   {
     std::shared_lock<std::shared_mutex> lock(shard.mu);
     const size_t total = shard.map.size();
@@ -688,15 +435,9 @@ ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
     dirty.reserve(std::min<size_t>(to_scan, 32));
 
     for (size_t i = 0; i < to_scan; ++i) {
-      const auto& entry = values[cursor];
-      const ChunkRow& row = entry.second;
-      const bool expired = row.is_expired(now_sec);
-      const bool dead_refs = row.has_dead_inst(snap);
-      const bool dead_row = (row.len == 0 &&
-                             row.get_pool_state() != PoolState::kPresent &&
-                             row.media == kMediaNone);
-      if (expired || dead_refs || dead_row) {
-        dirty.push_back(DirtyCandidate{entry.first, row.revision});
+      const auto& [digest, row] = values[cursor];
+      if (row.is_expired(now_sec) || row.has_dead_inst(snap) || is_reclaimable_row(row)) {
+        dirty.emplace_back(digest, row.revision);
       }
       cursor = (cursor + 1 == total) ? 0 : (cursor + 1);
       ++res.scanned;
@@ -704,39 +445,27 @@ ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
     shard.gc_cursor.store(cursor, std::memory_order_relaxed);
   }
 
-  // Phase 2: Acquire unique_lock ONLY when dirty rows exist (zero write contention on clean shards).
   if (!dirty.empty()) {
     std::unique_lock<std::shared_mutex> lock(shard.mu);
     const auto& latest_snap = dir.thread_local_snapshot();
-    for (const auto& cand : dirty) {
-      auto it = shard.map.find(cand.digest);
-      if (it == shard.map.end() || it->second.revision != cand.expected_revision) {
-        // Concurrent write updated this row; abort cleanup for this key (CAS guard).
-        continue;
-      }
+    for (const auto& [digest, expected_rev] : dirty) {
+      auto it = shard.map.find(digest);
+      if (it == shard.map.end() || it->second.revision != expected_rev) continue;
       ChunkRow& row = it->second;
       if (row.is_expired(now_sec)) {
-        if (row.is_overflow() && shard.overflow_rows > 0) {
-          --shard.overflow_rows;
-        }
+        if (row.is_overflow() && shard.overflow_rows > 0) --shard.overflow_rows;
         shard.map.erase(it);
         ++res.evicted_rows;
         continue;
       }
-
       int delta_overflow = 0;
       const size_t pruned = row.prune_dead(latest_snap, delta_overflow);
       res.pruned_inst_refs += pruned;
       if (delta_overflow < 0) {
-        if (shard.overflow_rows > 0) {
-          --shard.overflow_rows;
-        }
+        adjust_overflow_count(shard.overflow_rows, delta_overflow);
         ++res.shrunk_overflows;
       }
-
-      if (row.len == 0 &&
-          row.get_pool_state() != PoolState::kPresent &&
-          row.media == kMediaNone) {
+      if (is_reclaimable_row(row)) {
         shard.map.erase(it);
         ++res.evicted_rows;
       } else if (pruned > 0) {
@@ -750,16 +479,6 @@ ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
   gc_shrunk_overflows_.fetch_add(res.shrunk_overflows, std::memory_order_relaxed);
   gc_evicted_rows_.fetch_add(res.evicted_rows, std::memory_order_relaxed);
   return res;
-}
-
-std::optional<uint32_t> ChunkTable::get_revision(const Digest32& digest) const {
-  const Shard& shard = shards_[shard_for(digest)];
-  std::shared_lock<std::shared_mutex> lock(shard.mu);
-  const auto it = shard.map.find(digest);
-  if (it == shard.map.end()) {
-    return std::nullopt;
-  }
-  return it->second.revision;
 }
 
 TableStats ChunkTable::stats() const {

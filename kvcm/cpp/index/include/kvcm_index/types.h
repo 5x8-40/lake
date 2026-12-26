@@ -28,17 +28,12 @@ enum MediaMask : uint8_t {
   kMediaNof = 1 << 2,        // NoF
 };
 
-enum RowFlags : uint8_t {
-  kRowFlagNone = 0,
-  kRowFlagOverflow = 1 << 0,  // 0 = inline[4], 1 = heap sorted array
-};
-
 enum class BlockRangeState : uint8_t {
-  kLocal = 0,      // omitted from response ranges
-  kRemote = 1,     // "remote"
-  kMediaOnly = 2,  // "media_only"
-  kMissing = 3,    // "missing"
-  kUnknown = 4,    // "unknown"
+  kLocal = 0,
+  kRemote = 1,
+  kMediaOnly = 2,
+  kMissing = 3,
+  kUnknown = 4,
 };
 
 enum class CandidateStatus : uint8_t {
@@ -49,64 +44,38 @@ enum class CandidateStatus : uint8_t {
 
 inline const char* to_string(BlockRangeState s) noexcept {
   switch (s) {
-    case BlockRangeState::kRemote:
-      return "remote";
-    case BlockRangeState::kMediaOnly:
-      return "media_only";
-    case BlockRangeState::kMissing:
-      return "missing";
-    case BlockRangeState::kUnknown:
-      return "unknown";
-    case BlockRangeState::kLocal:
-      return "local";
+    case BlockRangeState::kRemote: return "remote";
+    case BlockRangeState::kMediaOnly: return "media_only";
+    case BlockRangeState::kMissing: return "missing";
+    case BlockRangeState::kUnknown: return "unknown";
+    case BlockRangeState::kLocal: return "local";
   }
   return "unknown";
 }
 
 inline const char* to_string(CandidateStatus s) noexcept {
   switch (s) {
-    case CandidateStatus::kOk:
-      return "ok";
-    case CandidateStatus::kNotFound:
-      return "not_found";
-    case CandidateStatus::kIncarnationMismatch:
-      return "incarnation_mismatch";
+    case CandidateStatus::kOk: return "ok";
+    case CandidateStatus::kNotFound: return "not_found";
+    case CandidateStatus::kIncarnationMismatch: return "incarnation_mismatch";
   }
   return "not_found";
-}
-
-inline const char* to_string(PoolState s) noexcept {
-  switch (s) {
-    case PoolState::kUnknown:
-      return "unknown";
-    case PoolState::kAbsent:
-      return "absent";
-    case PoolState::kPresent:
-      return "present";
-  }
-  return "unknown";
 }
 
 struct alignas(8) Digest32 {
   std::array<uint8_t, 32> bytes{};
 
-  bool operator==(const Digest32& other) const noexcept {
-    return bytes == other.bytes;
-  }
-  bool operator!=(const Digest32& other) const noexcept {
-    return bytes != other.bytes;
-  }
+  bool operator==(const Digest32& other) const noexcept { return bytes == other.bytes; }
+  bool operator!=(const Digest32& other) const noexcept { return bytes != other.bytes; }
 
-  // First 8 bytes: used directly for intra-shard flat hash table indexing
-  // (zero secondary hashing since SHA-256 is already cryptographic quality).
+  // First 8 bytes: direct intra-shard hash (SHA-256 already has full avalanche).
   uint64_t prefix_u64() const noexcept {
     uint64_t v = 0;
     std::memcpy(&v, bytes.data(), sizeof(v));
     return v;
   }
 
-  // Second 8 bytes: statistically independent word for shard routing so shard
-  // selection shares no bits with intra-shard bucket probing.
+  // Second 8 bytes: independent word for shard routing.
   uint64_t shard_u64() const noexcept {
     uint64_t v = 0;
     std::memcpy(&v, bytes.data() + 8, sizeof(v));
@@ -121,43 +90,34 @@ static_assert(sizeof(Digest32) == 32, "Digest32 must be exactly 32 bytes");
 
 struct Digest32Hash {
   using is_avalanching = void;
-
-  uint64_t operator()(const Digest32& d) const noexcept {
-    return d.prefix_u64();
-  }
+  uint64_t operator()(const Digest32& d) const noexcept { return d.prefix_u64(); }
 };
 
-// 1-byte movable atomic flag for lock-free Clock reference marking under
-// shard shared_lock (moves only occur under exclusive unique_lock).
+// 1-byte movable atomic Clock reference bit (mutable so read-path mark() and
+// eviction clear() need no const_cast).
 struct ClockRef {
-  std::atomic<uint8_t> value{1};
+  mutable std::atomic<uint8_t> value{1};
 
   ClockRef() noexcept = default;
   explicit ClockRef(uint8_t v) noexcept : value(v) {}
-  ClockRef(const ClockRef& other) noexcept
-      : value(other.value.load(std::memory_order_relaxed)) {}
-  ClockRef& operator=(const ClockRef& other) noexcept {
-    value.store(other.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  ClockRef(const ClockRef& o) noexcept : value(o.value.load(std::memory_order_relaxed)) {}
+  ClockRef& operator=(const ClockRef& o) noexcept {
+    value.store(o.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
     return *this;
   }
-  ClockRef(ClockRef&& other) noexcept
-      : value(other.value.load(std::memory_order_relaxed)) {}
-  ClockRef& operator=(ClockRef&& other) noexcept {
-    value.store(other.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  ClockRef(ClockRef&& o) noexcept : value(o.value.load(std::memory_order_relaxed)) {}
+  ClockRef& operator=(ClockRef&& o) noexcept {
+    value.store(o.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
     return *this;
   }
 
-  uint8_t load() const noexcept {
-    return value.load(std::memory_order_relaxed);
-  }
+  uint8_t load() const noexcept { return value.load(std::memory_order_relaxed); }
   void mark() const noexcept {
     if (value.load(std::memory_order_relaxed) == 0) {
-      const_cast<std::atomic<uint8_t>&>(value).store(1, std::memory_order_relaxed);
+      value.store(1, std::memory_order_relaxed);
     }
   }
-  void clear() noexcept {
-    value.store(0, std::memory_order_relaxed);
-  }
+  void clear() const noexcept { value.store(0, std::memory_order_relaxed); }
 };
 
 static_assert(sizeof(ClockRef) == 1, "ClockRef must be 1 byte");
@@ -203,7 +163,6 @@ struct QueryResult {
 
 struct PoolStatusItem {
   Digest32 digest;
-  std::optional<uint32_t> expected_revision;
   PoolState pool_state = PoolState::kUnknown;
   uint8_t media = kMediaNone;
   std::optional<uint32_t> ttl_sec;
@@ -240,7 +199,7 @@ struct EngineStats {
   std::vector<TableStats> per_layout;
 };
 
-// Monotonic seconds since process-level epoch (starts at 1 so 0 means "no expiry").
+// Monotonic seconds since process start (starts at 1 so 0 means "no expiry").
 uint32_t monotonic_now_sec() noexcept;
 
 // Current process RSS and virtual memory size in bytes (Linux /proc/self/statm).

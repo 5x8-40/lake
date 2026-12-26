@@ -27,7 +27,7 @@
 
 ## 2. 索引结构总览
 
-索引服务在内存中维护三张查找表：**实例目录**（`InstanceDirectory`）、**布局映射**（`LayoutRegistry`）和**块状态表**（`ChunkTable`），不构建前缀树，也不维护「实例 → 块」反向索引。整体交互与内部结构如下：
+索引服务在内存中维护三组数据结构：**实例目录**（`InstanceDirectory`）、**布局映射**（`IndexEngine::layouts_`）和**块状态表**（`ChunkTable`），不构建前缀树，也不维护「实例 → 块」反向索引。整体交互与内部结构如下：
 
 ```mermaid
 flowchart TB
@@ -39,15 +39,15 @@ flowchart TB
         direction TB
         subgraph Meta["两张辅助表 (共几 KB)"]
             T1["表1: 实例目录 InstanceDirectory<br/>实例名映射单调 u32 inst_id<br/>live_set + tombstone + 持久化高水位"]
-            T2["表2: 布局映射 LayoutRegistry<br/>按 layout_id 隔离模型/块大小/哈希种子/精度<br/>路由至对应块状态表（PD 异构 TP 共用）"]
+            T2["表2: 布局映射 IndexEngine::layouts_<br/>按 layout_id 隔离模型/块大小/哈希种子/精度<br/>路由至对应块状态表（PD 异构 TP 共用）"]
         end
 
         subgraph Main["表3: 块状态表 ChunkTable (按 layout_id 独立建表，占 99.9% 内存)"]
             Shards["256 / 1024 个分段锁分桶<br/>shared_mutex + flat_hash_map + Clock 淘汰"]
             Key["Key (32 B)<br/>chunk_hash 链式块摘要"]
-            RowHead["Value 行头 (16 B)<br/>pool_state(未知/无/有) · media(3FS)<br/>flags · len · referenced · deadline · revision"]
-            Inline["内联存储 (16 B，覆盖 95%+ 普通块)<br/>行内直存 4 个 u32 inst_id<br/>无堆分配，Key + Value = 64 B"]
-            Overflow["溢出存储 (少数热点公共前缀)<br/>16 B 存放 ptr + cap<br/>指向堆上有序 vector(u32)，缩回 4 以内释放"]
+            RowHead["Value 元数据 (8 B)<br/>deadline(4B) · revision(1B)<br/>state_len(1B: pool_state+len) · media(1B) · referenced(1B)"]
+            Inline["内联存储 (16 B，覆盖 95%+ 普通块)<br/>inline_ids[4] 直存 4 个 u32 inst_id<br/>overflow=nullptr，Key + Value = 64 B"]
+            Overflow["溢出存储 (8 B unique_ptr，少数热点公共前缀)<br/>RAII 托管堆上有序 vector(u32)<br/>活副本缩回 4 以内自动 reset() 释放"]
         end
     end
 
@@ -69,9 +69,9 @@ flowchart TB
 ```text
 Router 请求 (layout_id, 候选实例列表, 逻辑块哈希序列)
      │
-     ├──① 查实例目录 InstanceDirectory：把候选实例名翻译成短整数 inst_id，并确认在线状态
-     ├──② 查布局映射 LayoutRegistry：   按 layout_id 找到该模型对应的块状态表
-     └──③ 查块状态表 ChunkTable：       按逻辑块哈希顺序点查全池状态与各 inst_id 命中情况
+     ├──① 查实例目录 InstanceDirectory：  把候选实例名翻译成短整数 inst_id，并确认在线状态
+     ├──② 查布局映射 IndexEngine::layouts_：按 layout_id 找到该模型对应的块状态表
+     └──③ 查块状态表 ChunkTable：         按逻辑块哈希顺序点查全池状态与各 inst_id 命中情况
 ```
 
 下面用一组样例数据展示三张表的字段与关联方式。
@@ -88,7 +88,7 @@ Router 请求 (layout_id, 候选实例列表, 逻辑块哈希序列)
 
 块状态表每行只存 4 字节短整数 `[1, 2]`，大幅压缩内存；实例下线或原地重启只需修改实例目录（O(1)），无需扫描块状态表。
 
-### 表 2：布局映射（`LayoutRegistry`）
+### 表 2：布局映射（`IndexEngine::layouts_`）
 
 按 `(model_id, revision, block_size, hash_seed, kv_dtype)` 划分命名空间并路由到各自的块状态表，与 TP 配比无关：
 
@@ -177,25 +177,22 @@ Router 请求 (layout_id, 候选实例列表, 逻辑块哈希序列)
 
 - **分桶平铺哈希**：默认 `256` 桶（支持任意 2 的幂），每桶配备 64 B 缓存行对齐的 `std::shared_mutex` 与 `ankerl::unordered_dense::map<Digest32, ChunkRow, Digest32Hash>`。
 - **免二次散列**：`Digest32` 为 SHA-256 摘要，前 8 B 通过 `using is_avalanching = void;` 直接作为 `unordered_dense` 桶内哈希，次 8 B（偏移 `8..15`）用于分桶路由，两个 64 位字统计独立。
-- **32 B `ChunkRow`（`Key 32 B + Value 32 B = 64 B`，占 1 条缓存行）**：
+- **32 B RAII `ChunkRow`（`Key 32 B + Value 32 B = 64 B`，占 1 条缓存行，零裸指针分配）**：
 
 ```text
 Offset  Size  Field           Semantics
-0       4 B   revision        单调修订号（写/失效/移除递增，用于 CAS 与后台清理校验）
-4       4 B   deadline_sec    单调秒级 TTL（0 = 永不过期，>=1 = 到期单调秒）
-8       2 B   len             当前槽内 inst_id 数量（Inline: 0..4, Overflow: >4）
-10      1 B   pool_state      0=Unknown, 1=Absent(确认无), 2=Present(确认有)
-11      1 B   media           位掩码：bit0=disk/3FS, bit1=local_disk, bit2=nof
-12      1 B   flags           bit0=kRowFlagOverflow (0=Inline, 1=Overflow)
-13      1 B   referenced      1 B 原子 Clock 访问标记（读路径无竞争置位）
-14      2 B   reserved        预留（后续混合注意力 / SWA checkpoint 标记）
-16     16 B   slots_ union    Inline:   uint32_t inline_ids[4]  (无堆分配)
-                              Overflow: { uint32_t* ptr; uint32_t cap; uint32_t pad; }
+0      16 B   inline_ids[4]   内联槽位：行内直存最多 4 个 uint32_t inst_id（无堆分配）
+16      8 B   overflow        std::unique_ptr<std::vector<uint32_t>>（活副本 > 4 时托管堆上有序集合；<= 4 时为空）
+24      4 B   deadline_sec    单调秒级 TTL（0 = 永不过期，>=1 = 到期单调秒）
+28      1 B   revision        内部修订号（写/失效/移除递增，用于后台清理版本校验）
+29      1 B   state_len       低 4 位 inline_len (0..4)，高 4 位 pool_state (0=Unknown, 1=Absent, 2=Present)
+30      1 B   media           位掩码：bit0=disk/3FS, bit1=local_disk, bit2=nof
+31      1 B   referenced      1 B mutable 原子 Clock 访问标记（读路径无竞争置位，无 const_cast）
 ```
 
 - **内联与溢出自动回缩**：
-  - **内联态（`len <= 4`）**：写操作单趟扫描 4 槽，顺路剔除已下线 `inst_id` 并就地覆写空槽；仅当 4 个已有槽全在线且写入第 5 个在线实例时升级为堆上有序 `uint32_t[]`（初容量 8，倍增）。
-  - **溢出回缩**：写时顺路压实、`batch_invalidate_instance`、`batch_remove_pool` 或后台清理后，存活 `inst_id` 数量 `<= 4` 时将元素搬回 `inline_ids[4]` 并 `delete[]` 释放堆内存。
+  - **内联态（`overflow == nullptr`，`inline_len <= 4`）**：写操作单趟扫描 4 槽，顺路剔除已下线 `inst_id` 并就地覆写空槽；仅当 4 个已有槽全在线且写入第 5 个在线实例时分配 `std::unique_ptr<std::vector<uint32_t>>`（初预留 8 槽，按升序维护）。
+  - **溢出回缩**：写时顺路压实、`batch_invalidate_instance`、`batch_remove_pool` 或后台清理后，存活 `inst_id` 数量 `<= 4` 时将元素搬回 `inline_ids[4]` 并通过 `overflow.reset()` 由 RAII 释放堆容器；`ChunkRow` 采用默认析构与默认移动语义，不手写裸指针内存管理。
 - **分桶 Clock 淘汰**：基于 `ankerl::unordered_dense::map::values()` 连续数组实现，无额外链表指针开销；分桶达到 `max_per_shard` 时沿 `clock_hand` 优先回收过期或无活副本的行，再按二次机会（清 `referenced`）淘汰冷块。
 - **后台分桶轮转清理**：
   - 读锁扫描阶段：后台线程每次按 `shared_lock` 扫描小批数据（默认 `64` 行），记录含死编号或过期的脏行 `(digest, expected_revision)`；干净分桶全程不加写锁。
@@ -217,9 +214,8 @@ Offset  Size  Field           Semantics
 |---|---|---|---|
 | **查询** | `POST /query` | `decision_id?, layout_id, candidates[{instance_name, incarnation?}], include_ranges?, token_ids[]` | `decision_id, layout_id, directory_epoch, block_size, pool_prefix_tokens, candidates[{instance_name, incarnation, status, local_prefix_tokens, fillable_prefix_tokens, ranges[{start, end, state, media}]}]` |
 | **查询** | `POST /query_by_hash` | 同上，将 `token_ids` 换为 64-hex `seq_hashes[]` | 同上 |
-| **批量查询** | `POST /batch_query` | `queries: [Query \| QueryByHash, ...]` | `directory_epoch, results: [...]`（整批复用同一份实例目录快照） |
 | **写入** | `POST /batch_mark_ready` | `layout_id, instance_name/inst_id, incarnation?, digests[], media?, ttl_sec?` | `applied, skipped_dead, inst_id, directory_epoch` |
-| **对账** | `POST /batch_apply_pool_status` | `layout_id, items[{digest, expected_revision?, pool_state, media?, ttl_sec?}]` | `applied, stale`（带 `expected_revision` 时执行 CAS） |
+| **对账** | `POST /batch_apply_pool_status` | `layout_id, items[{digest, pool_state, media?, ttl_sec?}]` | `applied` |
 | **单实例失效** | `POST /batch_invalidate_instance` | `layout_id, instance_name/inst_id, incarnation?, digests[]` | `updated, not_found`（只清该 `inst_id`，保留 `pool_state`） |
 | **全池移除** | `POST /batch_remove_pool` | `layout_id, digests[], ttl_sec?` | `removed, not_found`（置 `pool_state=absent`、清全实例槽、递增 `revision`） |
 | **实例注册** | `POST /instances/register` | `instance_name, incarnation` | `instance_name, incarnation, inst_id, replaced_inst_id, directory_epoch, reused_existing` |

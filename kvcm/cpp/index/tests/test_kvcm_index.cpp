@@ -171,6 +171,44 @@ void test_row_size_and_inline_overflow_lifecycle() {
     EXPECT_EQ(qr2.candidates[static_cast<size_t>(i)].local_prefix_tokens, 128U);
     EXPECT_TRUE(qr2.candidates[static_cast<size_t>(i)].ranges.empty());
   }
+
+  // Direct RAII ChunkRow move-construct, move-assign, and overflow->inline shrinkback.
+  const auto& snap = eng.directory().thread_local_snapshot();
+  ChunkRow r_src;
+  r_src.set_pool_state(PoolState::kPresent);
+  r_src.media = kMediaDisk;
+  int delta = 0;
+  for (int i = 0; i < 7; ++i) {
+    r_src.add_instance(ids[static_cast<size_t>(i)], snap, delta);
+  }
+  EXPECT_TRUE(r_src.is_overflow());
+  EXPECT_EQ(r_src.instance_count(), 7U);
+
+  ChunkRow r_moved(std::move(r_src));
+  EXPECT_TRUE(r_moved.is_overflow());
+  EXPECT_TRUE(!r_src.is_overflow());
+  EXPECT_EQ(r_moved.instance_count(), 7U);
+  EXPECT_TRUE(r_moved.get_pool_state() == PoolState::kPresent);
+  EXPECT_EQ(r_moved.media, static_cast<uint8_t>(kMediaDisk));
+
+  ChunkRow r_target;
+  for (int i = 0; i < 6; ++i) {
+    r_target.add_instance(ids[static_cast<size_t>(i)], snap, delta);
+  }
+  EXPECT_TRUE(r_target.is_overflow());
+  r_target = std::move(r_moved);
+  EXPECT_TRUE(r_target.is_overflow());
+  EXPECT_TRUE(!r_moved.is_overflow());
+  EXPECT_EQ(r_target.instance_count(), 7U);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_TRUE(r_target.remove_instance(ids[static_cast<size_t>(i)], delta));
+  }
+  EXPECT_EQ(delta, -1);
+  EXPECT_TRUE(!r_target.is_overflow());
+  EXPECT_EQ(r_target.instance_count(), 4U);
+  for (int i = 3; i < 7; ++i) {
+    EXPECT_TRUE(r_target.contains_inst(ids[static_cast<size_t>(i)]));
+  }
 }
 
 void test_inline_dead_slot_overwrite() {
@@ -292,9 +330,9 @@ void test_layout_isolation_and_query_semantics() {
   eng.batch_mark_ready("qwen3-b128", "A", "g1", 0, {d[0], d[2]});
   eng.batch_mark_ready("qwen3-b128", "B", "g1", 0, {d[0], d[1]});
   eng.batch_apply_pool_status("qwen3-b128", {
-      PoolStatusItem{d[3], std::nullopt, PoolState::kAbsent,
+      PoolStatusItem{d[3], PoolState::kAbsent,
                      static_cast<uint8_t>(kMediaDisk | kMediaNof), std::nullopt},
-      PoolStatusItem{d[4], std::nullopt, PoolState::kAbsent, kMediaNone, std::nullopt},
+      PoolStatusItem{d[4], PoolState::kAbsent, kMediaNone, std::nullopt},
   });
 
   // Full range query on qwen3-b128
@@ -353,7 +391,7 @@ void test_layout_isolation_and_query_semantics() {
   EXPECT_EQ(qr_iso.pool_prefix_tokens, 0U);
 }
 
-void test_pool_remove_and_admin_cas() {
+void test_pool_remove_and_pool_status() {
   IndexEngine::Config cfg;
   cfg.enable_background_gc = false;
   IndexEngine eng(cfg);
@@ -367,30 +405,26 @@ void test_pool_remove_and_admin_cas() {
   }
   EXPECT_EQ(eng.stats().overflow_chunks, 1U);
 
-  auto table = eng.layouts().find("lay");
-  auto rev_before = table->get_revision(d);
-  EXPECT_TRUE(rev_before.has_value());
-
-  // Global pool remove clears pool_state=Absent, frees overflow, bumps revision.
+  // Global pool remove clears pool_state=Absent and releases overflow storage.
   auto rm = eng.batch_remove_pool("lay", {d});
   EXPECT_EQ(rm.removed, 1U);
   EXPECT_EQ(eng.stats().overflow_chunks, 0U);
 
-  // Admin CAS with stale expected_revision MUST be rejected!
-  auto cas_stale = eng.batch_apply_pool_status("lay", {
-      PoolStatusItem{d, *rev_before, PoolState::kPresent, kMediaNone, std::nullopt}
+  // Admin pool status update marks secondary media availability.
+  auto aps = eng.batch_apply_pool_status("lay", {
+      PoolStatusItem{d, PoolState::kAbsent, kMediaDisk, std::nullopt}
   });
-  EXPECT_EQ(cas_stale.applied, 0U);
-  EXPECT_EQ(cas_stale.stale, 1U);
+  EXPECT_EQ(aps.applied, 1U);
 
-  // Admin CAS with current revision succeeds!
-  auto rev_after = table->get_revision(d);
-  EXPECT_TRUE(rev_after.has_value() && *rev_after > *rev_before);
-  auto cas_ok = eng.batch_apply_pool_status("lay", {
-      PoolStatusItem{d, *rev_after, PoolState::kAbsent, kMediaDisk, std::nullopt}
-  });
-  EXPECT_EQ(cas_ok.applied, 1U);
-  EXPECT_EQ(cas_ok.stale, 0U);
+  QueryByHashRequest q;
+  q.layout_id = "lay";
+  q.seq_hashes = {d};
+  q.candidates = {{"w-0", "g1"}};
+  auto qr = eng.query_by_hash(q);
+  EXPECT_EQ(qr.pool_prefix_tokens, 0U);
+  EXPECT_EQ(qr.candidates[0].ranges.size(), 1U);
+  EXPECT_EQ(qr.candidates[0].ranges[0].state, BlockRangeState::kMediaOnly);
+  EXPECT_EQ(qr.candidates[0].ranges[0].media, static_cast<uint8_t>(kMediaDisk));
 }
 
 void test_ttl_clock_eviction_and_gc() {
@@ -420,14 +454,14 @@ void test_ttl_clock_eviction_and_gc() {
                          kMediaNone, 0, nullptr, 100);
   }
   eng.batch_mark_ready("gc-lay", "c-0", "g1", 0, {d_exp}, kMediaNone, 10, nullptr, 100);
-  EXPECT_EQ(eng.layouts().find("gc-lay")->stats().overflow_chunks, 1U);
+  EXPECT_EQ(eng.find_layout("gc-lay")->stats().overflow_chunks, 1U);
 
   // Query at t=115: d_exp expired -> treated as unknown!
   QueryByHashRequest q_exp;
   q_exp.layout_id = "gc-lay";
   q_exp.seq_hashes = {d_exp};
   q_exp.candidates = {{"c-0", "g1"}};
-  EXPECT_EQ(eng.query_by_hash(q_exp, nullptr, 115).pool_prefix_tokens, 0U);
+  EXPECT_EQ(eng.query_by_hash(q_exp, 115).pool_prefix_tokens, 0U);
 
   // Unregister 4 of 6 instances -> d_hot has 2 live instances left (should shrink <=4 in GC).
   for (int i = 0; i < 4; ++i) {
@@ -438,7 +472,7 @@ void test_ttl_clock_eviction_and_gc() {
   for (int step = 0; step < 16; ++step) {
     eng.run_gc_step(64, 115);
   }
-  auto gc_st = eng.layouts().find("gc-lay")->stats();
+  auto gc_st = eng.find_layout("gc-lay")->stats();
   EXPECT_EQ(gc_st.total_chunks, 1U);       // d_exp evicted, d_hot kept
   EXPECT_EQ(gc_st.inline_chunks, 1U);      // d_hot shrunk back to inline!
   EXPECT_EQ(gc_st.overflow_chunks, 0U);
@@ -551,14 +585,6 @@ void test_http_api_end_to_end() {
   EXPECT_EQ(qhj["pool_prefix_tokens"].get<uint64_t>(), 256U);
   EXPECT_TRUE(qhj["candidates"][0]["ranges"].empty());
 
-  // POST /batch_query
-  json bq = {{"queries", {q_tok, q_hash}}};
-  auto bq_res = cli.Post("/batch_query", bq.dump(), "application/json");
-  EXPECT_TRUE(bq_res && bq_res->status == 200);
-  const auto bqj = json::parse(bq_res->body);
-  EXPECT_EQ(bqj["results"].size(), 2U);
-  EXPECT_EQ(bqj["results"][0]["directory_epoch"], bqj["results"][1]["directory_epoch"]);
-
   // POST /batch_invalidate_instance
   json inv = {
       {"layout_id", "qwen-128"},
@@ -646,10 +672,6 @@ void test_http_api_end_to_end() {
         bad_val + R"(}],"token_ids":[0,1,2]})";
     auto r6 = cli.Post("/query", qt_bad, "application/json");
     EXPECT_TRUE(r6 && r6->status == 400);
-
-    const std::string bq_bad = std::string(R"({"queries":[)") + qh_bad + "]}";
-    auto r7 = cli.Post("/batch_query", bq_bad, "application/json");
-    EXPECT_TRUE(r7 && r7->status == 400);
   }
 
   // Non-string `generation` alias also returns 400; explicit `null` is treated as omitted
@@ -889,7 +911,7 @@ int main() {
       {"inline_dead_slot_overwrite", test_inline_dead_slot_overwrite},
       {"instance_directory_cow_aba_and_persistence", test_instance_directory_cow_aba_and_persistence},
       {"layout_isolation_and_query_semantics", test_layout_isolation_and_query_semantics},
-      {"pool_remove_and_admin_cas", test_pool_remove_and_admin_cas},
+      {"pool_remove_and_pool_status", test_pool_remove_and_pool_status},
       {"ttl_clock_eviction_and_gc", test_ttl_clock_eviction_and_gc},
       {"http_api_end_to_end", test_http_api_end_to_end},
       {"tls_snapshot_isolation_and_refresh", test_tls_snapshot_isolation_and_refresh},

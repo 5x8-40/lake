@@ -16,6 +16,17 @@ uint64_t allocate_dir_id() noexcept {
   return next_id.fetch_add(1, std::memory_order_relaxed);
 }
 
+void prune_expired_tombstones_in(InstanceDirectory::Snapshot& snap,
+                                 uint32_t now_sec) noexcept {
+  for (auto it = snap.tombstones.begin(); it != snap.tombstones.end();) {
+    if (it->second.expire_sec != 0 && now_sec >= it->second.expire_sec) {
+      it = snap.tombstones.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 }  // namespace
 
 InstanceDirectory::InstanceDirectory() : InstanceDirectory(Config{}) {}
@@ -26,16 +37,11 @@ InstanceDirectory::InstanceDirectory(Config cfg)
   initial->directory_epoch = 1;
   initial->next_inst_id = 1;
   publish_snapshot_locked(std::move(initial));
-  if (!cfg_.high_water_path.empty()) {
-    load_high_water();
-  }
+  if (!cfg_.high_water_path.empty()) load_high_water();
 }
 
 void InstanceDirectory::publish_snapshot_locked(
     std::shared_ptr<const Snapshot> next) noexcept {
-  // Store snapshot_ first with release, then bump epoch_ with release.
-  // Readers acquire-load epoch_ before loading snapshot_, guaranteeing a reader
-  // that observes the new epoch never sees an older snapshot.
   std::atomic_store_explicit(&snapshot_, std::move(next), std::memory_order_release);
   epoch_.fetch_add(1, std::memory_order_release);
 }
@@ -55,17 +61,13 @@ InstanceDirectory::thread_local_snapshot_ptr(uint64_t* out_epoch) const noexcept
     cache.dir_id = dir_id_;
     cache.epoch = cur_epoch;
   }
-  if (out_epoch) {
-    *out_epoch = cur_epoch;
-  }
+  if (out_epoch) *out_epoch = cur_epoch;
   return cache.snap;
 }
 
 void InstanceDirectory::load_high_water() {
   std::ifstream in(cfg_.high_water_path);
-  if (!in.is_open()) {
-    return;
-  }
+  if (!in.is_open()) return;
   uint32_t persisted_next = 1;
   uint64_t persisted_epoch = 0;
   std::string line;
@@ -84,7 +86,6 @@ void InstanceDirectory::load_high_water() {
         persisted_epoch = std::stoull(val);
       }
     } catch (...) {
-      // Ignore malformed lines; fall back to safe defaults.
     }
   }
   manager_epoch_ = persisted_epoch + 1;
@@ -95,14 +96,10 @@ void InstanceDirectory::load_high_water() {
 }
 
 void InstanceDirectory::persist_high_water_locked(uint32_t next_id) {
-  if (cfg_.high_water_path.empty()) {
-    return;
-  }
+  if (cfg_.high_water_path.empty()) return;
   const std::string tmp_path = cfg_.high_water_path + ".tmp";
   FILE* fp = std::fopen(tmp_path.c_str(), "wb");
-  if (!fp) {
-    throw std::runtime_error("failed to open high-water temp file: " + tmp_path);
-  }
+  if (!fp) throw std::runtime_error("failed to open high-water temp file: " + tmp_path);
   const int written =
       std::fprintf(fp, "next_inst_id=%u\nmanager_epoch=%llu\n",
                    next_id, static_cast<unsigned long long>(manager_epoch_));
@@ -138,8 +135,7 @@ void InstanceDirectory::rebuild_live_index(Snapshot& snap) {
   constexpr uint32_t kMaxBitsetSpan = 1048576;  // <= 128 KiB
   const uint32_t span = mx - mn;
   if (span <= kMaxBitsetSpan) {
-    const size_t words = (static_cast<size_t>(span) + 64U) / 64U;
-    snap.live_bits.assign(words, 0ULL);
+    snap.live_bits.assign((static_cast<size_t>(span) + 64U) / 64U, 0ULL);
     for (uint32_t id : snap.live_set) {
       const uint32_t off = id - mn;
       snap.live_bits[off >> 6] |= (1ULL << (off & 63U));
@@ -164,19 +160,10 @@ InstanceDirectory::RegisterResult InstanceDirectory::register_instance(
 
   auto next = std::make_shared<Snapshot>(*cur);
   const uint32_t now_sec = monotonic_now_sec();
-
-  // Opportunistically prune expired tombstones while copying.
-  for (auto it = next->tombstones.begin(); it != next->tombstones.end();) {
-    if (it->second.expire_sec != 0 && now_sec >= it->second.expire_sec) {
-      it = next->tombstones.erase(it);
-    } else {
-      ++it;
-    }
-  }
+  prune_expired_tombstones_in(*next, now_sec);
 
   uint32_t replaced_id = kEmptyInstId;
   if (existing != cur->by_name.end()) {
-    // In-place restart with new incarnation: retire old inst_id into tombstone.
     replaced_id = existing->second.inst_id;
     next->live_set.erase(replaced_id);
     const uint32_t expire =
@@ -209,7 +196,6 @@ InstanceDirectory::UnregisterResult InstanceDirectory::unregister_instance(
   if (existing == cur->by_name.end()) {
     return UnregisterResult{false, kEmptyInstId, cur->directory_epoch};
   }
-  // Ignore stale unregister from an older incarnation after in-place restart.
   if (!incarnation.empty() && existing->second.incarnation != incarnation) {
     return UnregisterResult{false, kEmptyInstId, cur->directory_epoch};
   }
@@ -223,14 +209,7 @@ InstanceDirectory::UnregisterResult InstanceDirectory::unregister_instance(
   const uint32_t expire =
       (cfg_.tombstone_ttl_sec > 0) ? (now_sec + cfg_.tombstone_ttl_sec) : 0;
   next->tombstones[old_id] = TombstoneEntry{old_id, expire};
-
-  for (auto it = next->tombstones.begin(); it != next->tombstones.end();) {
-    if (it->second.expire_sec != 0 && now_sec >= it->second.expire_sec) {
-      it = next->tombstones.erase(it);
-    } else {
-      ++it;
-    }
-  }
+  prune_expired_tombstones_in(*next, now_sec);
 
   next->directory_epoch = cur->directory_epoch + 1;
   rebuild_live_index(*next);
@@ -238,31 +217,6 @@ InstanceDirectory::UnregisterResult InstanceDirectory::unregister_instance(
   const uint64_t new_dir_epoch = next->directory_epoch;
   publish_snapshot_locked(std::move(next));
   return UnregisterResult{true, old_id, new_dir_epoch};
-}
-
-size_t InstanceDirectory::prune_expired_tombstones() {
-  std::lock_guard<std::mutex> lock(write_mu_);
-  auto cur = std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
-  const uint32_t now_sec = monotonic_now_sec();
-  size_t expired = 0;
-  for (const auto& kv : cur->tombstones) {
-    if (kv.second.expire_sec != 0 && now_sec >= kv.second.expire_sec) {
-      ++expired;
-    }
-  }
-  if (expired == 0) {
-    return 0;
-  }
-  auto next = std::make_shared<Snapshot>(*cur);
-  for (auto it = next->tombstones.begin(); it != next->tombstones.end();) {
-    if (it->second.expire_sec != 0 && now_sec >= it->second.expire_sec) {
-      it = next->tombstones.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  publish_snapshot_locked(std::move(next));
-  return expired;
 }
 
 }  // namespace kvcm::index
