@@ -1,0 +1,161 @@
+#include <chrono>
+#include <condition_variable>
+#include <csignal>
+#include <iostream>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+#include "kvcm_index/http_server.h"
+#include "kvcm_index/index_engine.h"
+
+namespace {
+
+volatile std::sig_atomic_t g_stop_requested = 0;
+
+void handle_signal(int) noexcept { g_stop_requested = 1; }
+
+bool is_power_of_two(size_t n) noexcept { return n != 0 && (n & (n - 1)) == 0; }
+
+uint64_t parse_u64_arg(const std::string& flag, const std::string& val, uint64_t min_v,
+                       uint64_t max_v) {
+  if (val.empty()) throw std::invalid_argument("empty value for " + flag);
+  for (char c : val) {
+    if (c < '0' || c > '9') throw std::invalid_argument("invalid integer for " + flag + ": " + val);
+  }
+  size_t pos = 0;
+  const unsigned long long parsed = std::stoull(val, &pos, 10);
+  if (pos != val.size() || parsed < min_v || parsed > max_v) {
+    throw std::invalid_argument("value out of range for " + flag + ": " + val);
+  }
+  return static_cast<uint64_t>(parsed);
+}
+
+void print_usage(const char* prog) {
+  std::cout
+      << "Usage: " << prog << " [options]\n"
+      << "  --host <addr>            Bind host (default: 0.0.0.0)\n"
+      << "  --port <port>            Bind port 0..65535 (default: 8080)\n"
+      << "  --threads <n>            HTTP worker threads >= 1 (default: 16)\n"
+      << "  --shards <pow2>          Default shards per ChunkTable, pow2 in [1,65536] (default: 256)\n"
+      << "  --block-size <n>         Default block_size >= 1 (default: 128)\n"
+      << "  --hash-seed <str>        Default hash_seed (default: vllm-none-hash)\n"
+      << "  --max-chunks <n>         Default max chunks per layout, 0=unbounded (default: 0)\n"
+      << "  --high-water-path <path> High-water persistence file path for next_inst_id\n"
+      << "  --tombstone-ttl <sec>    Tombstone TTL seconds, 0=disabled (default: 300)\n"
+      << "  --gc-interval-ms <ms>    Background GC tick interval ms, 0=disabled (default: 50)\n"
+      << "  --gc-batch <n>           Background GC rows per tick >= 1 (default: 64)\n"
+      << "  -h, --help               Show this help\n";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  kvcm::index::IndexEngine::Config eng_cfg;
+  kvcm::index::HttpServerConfig http_cfg;
+
+  try {
+    for (int i = 1; i < argc; ++i) {
+      const std::string arg = argv[i];
+      auto need_val = [&](const std::string& flag) -> std::string {
+        if (i + 1 >= argc) throw std::invalid_argument("missing value for " + flag);
+        return argv[++i];
+      };
+      if (arg == "-h" || arg == "--help") {
+        print_usage(argv[0]);
+        return 0;
+      } else if (arg == "--host") {
+        http_cfg.host = need_val(arg);
+      } else if (arg == "--port") {
+        http_cfg.port = static_cast<int>(parse_u64_arg(arg, need_val(arg), 0, 65535));
+      } else if (arg == "--threads") {
+        http_cfg.threads = static_cast<size_t>(parse_u64_arg(arg, need_val(arg), 1, 4096));
+      } else if (arg == "--shards") {
+        const size_t s = static_cast<size_t>(
+            parse_u64_arg(arg, need_val(arg), 1, kvcm::index::kMaxShards));
+        if (!is_power_of_two(s)) {
+          throw std::invalid_argument("--shards must be a power of 2");
+        }
+        eng_cfg.layout_defaults.num_shards = s;
+      } else if (arg == "--block-size") {
+        eng_cfg.layout_defaults.block_size = static_cast<uint32_t>(
+            parse_u64_arg(arg, need_val(arg), 1, std::numeric_limits<uint32_t>::max()));
+      } else if (arg == "--hash-seed") {
+        eng_cfg.layout_defaults.hash_seed = need_val(arg);
+      } else if (arg == "--max-chunks") {
+        eng_cfg.layout_defaults.max_chunks = static_cast<size_t>(
+            parse_u64_arg(arg, need_val(arg), 0, std::numeric_limits<size_t>::max()));
+      } else if (arg == "--high-water-path") {
+        eng_cfg.directory.high_water_path = need_val(arg);
+      } else if (arg == "--tombstone-ttl") {
+        eng_cfg.directory.tombstone_ttl_sec = static_cast<uint32_t>(
+            parse_u64_arg(arg, need_val(arg), 0, std::numeric_limits<uint32_t>::max()));
+      } else if (arg == "--gc-interval-ms") {
+        eng_cfg.gc_interval_ms = static_cast<uint32_t>(
+            parse_u64_arg(arg, need_val(arg), 0, std::numeric_limits<uint32_t>::max()));
+        eng_cfg.enable_background_gc = eng_cfg.gc_interval_ms > 0;
+      } else if (arg == "--gc-batch") {
+        eng_cfg.gc_batch_size = static_cast<size_t>(
+            parse_u64_arg(arg, need_val(arg), 1, std::numeric_limits<size_t>::max()));
+      } else {
+        throw std::invalid_argument("unknown argument: " + arg);
+      }
+    }
+  } catch (const std::exception& e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    print_usage(argv[0]);
+    return 2;
+  }
+
+  try {
+    kvcm::index::IndexEngine engine(eng_cfg);
+    kvcm::index::IndexHttpServer server(engine, http_cfg);
+
+    struct sigaction sa{};
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+
+    const int port = server.bind();
+    if (port < 0) {
+      std::cerr << "Failed to bind " << http_cfg.host << ":" << http_cfg.port << "\n";
+      return 1;
+    }
+
+    std::mutex watch_mu;
+    std::condition_variable watch_cv;
+    bool server_exited = false;
+    std::thread signal_watcher([&]() {
+      std::unique_lock<std::mutex> lock(watch_mu);
+      while (!server_exited) {
+        if (g_stop_requested != 0) {
+          lock.unlock();
+          server.stop();
+          return;
+        }
+        watch_cv.wait_for(lock, std::chrono::milliseconds(20),
+                          [&]() { return server_exited || g_stop_requested != 0; });
+      }
+    });
+
+    std::cout << "kvcm_index_server listening on " << http_cfg.host << ":" << port
+              << " (threads=" << http_cfg.threads
+              << ", shards=" << eng_cfg.layout_defaults.num_shards << ")\n"
+              << std::flush;
+    server.listen_after_bind();
+
+    {
+      std::lock_guard<std::mutex> lock(watch_mu);
+      server_exited = true;
+    }
+    watch_cv.notify_all();
+    signal_watcher.join();
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << "Fatal: " << e.what() << "\n";
+    return 1;
+  }
+}

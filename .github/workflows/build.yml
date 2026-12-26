@@ -17,6 +17,7 @@ jobs:
       cmx: ${{ steps.filter.outputs.cmx }}
       kvcm_pkg: ${{ steps.filter.outputs.kvcm_pkg }}
       kvcm_demo: ${{ steps.filter.outputs.kvcm_demo }}
+      kvcm_cpp_index: ${{ steps.filter.outputs.kvcm_cpp_index }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,6 +36,7 @@ jobs:
               echo "cmx=true" >> "$GITHUB_OUTPUT"
               echo "kvcm_pkg=true" >> "$GITHUB_OUTPUT"
               echo "kvcm_demo=true" >> "$GITHUB_OUTPUT"
+              echo "kvcm_cpp_index=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             RANGE="${BEFORE}...HEAD"
@@ -45,6 +47,7 @@ jobs:
           cmx=false
           kvcm_pkg=false
           kvcm_demo=false
+          kvcm_cpp_index=false
           # build.yml 自身改动不触发任何语言 job：CI 文件改动 ≠ 代码改动，
           # 其正确性由 workflow 可运行性验证；需要全量验证时在 PR 手动确认。
           if echo "$files" | grep -qE '^(rust|go|python|proto|scripts|deploy|bench)/'; then
@@ -54,17 +57,21 @@ jobs:
             cmx=true
           fi
           # kvcm 隔离：产品代码/测试/proto/脚本/依赖改动才跑单测；demo 改动才跑
-          # demo 冒烟；kvcm/design、README、summary 等纯文档改动两个 job 都不触发。
+          # demo 冒烟；kvcm/cpp/index 改动才跑 C++ 索引门禁；kvcm/design、README 等纯文档改动不触发。
           if echo "$files" | grep -qE '^kvcm/(kvcm|tests|proto|scripts)/|^kvcm/requirements'; then
             kvcm_pkg=true
           fi
           if echo "$files" | grep -qE '^kvcm/demo/'; then
             kvcm_demo=true
           fi
+          if echo "$files" | grep -vE '^kvcm/cpp/index/README\.md$' | grep -qE '^kvcm/cpp/index/|^\.gitmodules$'; then
+            kvcm_cpp_index=true
+          fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "cmx=$cmx" >> "$GITHUB_OUTPUT"
           echo "kvcm_pkg=$kvcm_pkg" >> "$GITHUB_OUTPUT"
           echo "kvcm_demo=$kvcm_demo" >> "$GITHUB_OUTPUT"
+          echo "kvcm_cpp_index=$kvcm_cpp_index" >> "$GITHUB_OUTPUT"
 
   # 文档门禁:每条流水线都跑——纯文档 PR 的唯一必跑任务。
   docs-check:
@@ -128,6 +135,39 @@ jobs:
       - run: |
           grep -q '^diff --git' patch_tp_mismatch_worker.patch
           test "$(grep -c '^@@ ' patch_tp_mismatch_worker.patch)" -eq 3
+
+  # kvcm C++ 共享池管理面索引门禁：Release + ASan/UBSan + TSan 全量编译与单测
+  # （含 vLLM 0.30.0 双种子 range(256) B=128 哈希对拍、内联/溢出自动回缩、ABA 与并发 GC）。
+  kvcm-cpp-index:
+    needs: filter
+    if: needs.filter.outputs.kvcm_cpp_index == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Init C++ third-party submodules
+        run: |
+          git submodule update --init --depth 1 \
+            kvcm/cpp/index/third_party/unordered_dense \
+            kvcm/cpp/index/third_party/cpp-httplib \
+            kvcm/cpp/index/third_party/json
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake g++
+      - name: Build & test (Release)
+        run: |
+          cmake -S kvcm/cpp/index -B /tmp/kvcm-index-release -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/kvcm-index-release -j"$(nproc)"
+          ctest --test-dir /tmp/kvcm-index-release --output-on-failure
+      - name: Build & test (ASan + UBSan)
+        run: |
+          cmake -S kvcm/cpp/index -B /tmp/kvcm-index-asan -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=RelWithDebInfo -DENABLE_ASAN=ON
+          cmake --build /tmp/kvcm-index-asan -j"$(nproc)"
+          ctest --test-dir /tmp/kvcm-index-asan --output-on-failure
+      - name: Build & test (TSan)
+        run: |
+          cmake -S kvcm/cpp/index -B /tmp/kvcm-index-tsan -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=RelWithDebInfo -DENABLE_TSAN=ON
+          cmake --build /tmp/kvcm-index-tsan -j"$(nproc)"
+          ctest --test-dir /tmp/kvcm-index-tsan --output-on-failure
 
   cmx-sim-check:
     needs: filter

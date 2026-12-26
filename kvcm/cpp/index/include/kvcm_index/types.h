@@ -1,0 +1,228 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "ankerl/unordered_dense.h"
+
+namespace kvcm::index {
+
+constexpr uint32_t kEmptyInstId = 0;
+constexpr size_t kInlineInstSlots = 4;
+constexpr size_t kMaxShards = 65536;
+
+struct StringViewHash {
+  using is_transparent = void;
+  using is_avalanching = void;
+
+  uint64_t operator()(std::string_view sv) const noexcept {
+    return ankerl::unordered_dense::hash<std::string_view>{}(sv);
+  }
+};
+
+inline uint32_t saturating_add_u32(uint32_t base, uint32_t delta) noexcept {
+  const uint64_t sum = static_cast<uint64_t>(base) + static_cast<uint64_t>(delta);
+  return (sum > std::numeric_limits<uint32_t>::max())
+             ? std::numeric_limits<uint32_t>::max()
+             : static_cast<uint32_t>(sum);
+}
+
+enum class PoolState : uint8_t {
+  kUnknown = 0,
+  kAbsent = 1,
+  kPresent = 2,
+};
+
+enum MediaMask : uint8_t {
+  kMediaNone = 0,
+  kMediaDisk = 1 << 0,       // disk / 3FS
+  kMediaLocalDisk = 1 << 1,  // local_disk
+  kMediaNof = 1 << 2,        // NoF
+};
+
+enum class BlockRangeState : uint8_t {
+  kLocal = 0,
+  kRemote = 1,
+  kMediaOnly = 2,
+  kMissing = 3,
+  kUnknown = 4,
+};
+
+enum class CandidateStatus : uint8_t {
+  kOk = 0,
+  kNotFound = 1,
+  kIncarnationMismatch = 2,
+};
+
+inline const char* to_string(BlockRangeState s) noexcept {
+  switch (s) {
+    case BlockRangeState::kRemote: return "remote";
+    case BlockRangeState::kMediaOnly: return "media_only";
+    case BlockRangeState::kMissing: return "missing";
+    case BlockRangeState::kUnknown: return "unknown";
+    case BlockRangeState::kLocal: return "local";
+  }
+  return "unknown";
+}
+
+inline const char* to_string(CandidateStatus s) noexcept {
+  switch (s) {
+    case CandidateStatus::kOk: return "ok";
+    case CandidateStatus::kNotFound: return "not_found";
+    case CandidateStatus::kIncarnationMismatch: return "incarnation_mismatch";
+  }
+  return "not_found";
+}
+
+struct alignas(8) Digest32 {
+  std::array<uint8_t, 32> bytes{};
+
+  bool operator==(const Digest32& other) const noexcept { return bytes == other.bytes; }
+  bool operator!=(const Digest32& other) const noexcept { return bytes != other.bytes; }
+
+  // First 8 bytes: direct intra-shard hash (SHA-256 already has full avalanche).
+  uint64_t prefix_u64() const noexcept {
+    uint64_t v = 0;
+    std::memcpy(&v, bytes.data(), sizeof(v));
+    return v;
+  }
+
+  // Second 8 bytes: independent word for shard routing.
+  uint64_t shard_u64() const noexcept {
+    uint64_t v = 0;
+    std::memcpy(&v, bytes.data() + 8, sizeof(v));
+    return v;
+  }
+
+  std::string to_hex() const;
+  static std::optional<Digest32> from_hex(std::string_view hex) noexcept;
+};
+
+static_assert(sizeof(Digest32) == 32, "Digest32 must be exactly 32 bytes");
+
+struct Digest32Hash {
+  using is_avalanching = void;
+  uint64_t operator()(const Digest32& d) const noexcept { return d.prefix_u64(); }
+};
+
+// 1-byte movable atomic Clock reference bit (mutable for lock-free read mark()).
+struct ClockRef {
+  mutable std::atomic<uint8_t> value{1};
+
+  ClockRef() noexcept = default;
+  explicit ClockRef(uint8_t v) noexcept : value(v) {}
+  ClockRef(const ClockRef& o) noexcept : value(o.value.load(std::memory_order_relaxed)) {}
+  ClockRef& operator=(const ClockRef& o) noexcept {
+    value.store(o.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    return *this;
+  }
+  ClockRef(ClockRef&& o) noexcept : value(o.value.load(std::memory_order_relaxed)) {}
+  ClockRef& operator=(ClockRef&& o) noexcept {
+    value.store(o.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    return *this;
+  }
+
+  uint8_t load() const noexcept { return value.load(std::memory_order_relaxed); }
+  void mark() const noexcept {
+    if (value.load(std::memory_order_relaxed) == 0) {
+      value.store(1, std::memory_order_relaxed);
+    }
+  }
+  void clear() const noexcept { value.store(0, std::memory_order_relaxed); }
+};
+
+static_assert(sizeof(ClockRef) == 1, "ClockRef must be 1 byte");
+
+struct LayoutConfig {
+  std::string layout_id;
+  std::string model_id;
+  uint32_t block_size = 128;
+  std::string hash_seed = "vllm-none-hash";
+  size_t num_shards = 256;
+  size_t max_chunks = 0;  // 0 = unbounded
+};
+
+struct CandidateInput {
+  std::string instance_name;
+  std::string incarnation;  // optional; if non-empty must match live incarnation
+};
+
+struct BlockRange {
+  uint32_t start = 0;
+  uint32_t end = 0;
+  BlockRangeState state = BlockRangeState::kUnknown;
+  uint8_t media = kMediaNone;
+};
+
+struct CandidateQueryResult {
+  std::string instance_name;
+  std::string incarnation;
+  CandidateStatus status = CandidateStatus::kOk;
+  uint64_t local_prefix_tokens = 0;
+  uint64_t fillable_prefix_tokens = 0;
+  std::vector<BlockRange> ranges;
+};
+
+struct QueryResult {
+  std::string decision_id;
+  std::string layout_id;
+  uint64_t directory_epoch = 0;
+  uint32_t block_size = 128;
+  uint64_t pool_prefix_tokens = 0;
+  std::vector<CandidateQueryResult> candidates;
+};
+
+struct PoolStatusItem {
+  Digest32 digest;
+  PoolState pool_state = PoolState::kUnknown;
+  uint8_t media = kMediaNone;
+  std::optional<uint32_t> ttl_sec;
+};
+
+struct TableStats {
+  std::string layout_id;
+  uint64_t total_chunks = 0;
+  uint64_t inline_chunks = 0;
+  uint64_t overflow_chunks = 0;
+  uint64_t clock_evictions = 0;
+  uint64_t gc_sweeps = 0;
+  uint64_t gc_pruned_inst_refs = 0;
+  uint64_t gc_shrunk_overflows = 0;
+  uint64_t gc_evicted_rows = 0;
+};
+
+struct EngineStats {
+  uint64_t total_chunks = 0;
+  uint64_t inline_chunks = 0;
+  uint64_t overflow_chunks = 0;
+  uint64_t live_instances = 0;
+  uint64_t tombstones = 0;
+  uint32_t next_inst_id = 1;
+  uint64_t directory_epoch = 0;
+  uint64_t layout_count = 0;
+  uint64_t clock_evictions = 0;
+  uint64_t gc_sweeps = 0;
+  uint64_t gc_pruned_inst_refs = 0;
+  uint64_t gc_shrunk_overflows = 0;
+  uint64_t gc_evicted_rows = 0;
+  uint64_t rss_bytes = 0;
+  uint64_t vm_size_bytes = 0;
+  std::vector<TableStats> per_layout;
+};
+
+// Monotonic seconds since process start (starts at 1 so 0 means "no expiry").
+uint32_t monotonic_now_sec() noexcept;
+
+// Current process RSS and virtual memory size in bytes (Linux /proc/self/statm).
+void read_process_memory_bytes(uint64_t& rss_bytes, uint64_t& vm_size_bytes) noexcept;
+
+}  // namespace kvcm::index
