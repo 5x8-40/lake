@@ -5,15 +5,36 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "ankerl/unordered_dense.h"
+
 namespace kvcm::index {
 
 constexpr uint32_t kEmptyInstId = 0;
 constexpr size_t kInlineInstSlots = 4;
+constexpr size_t kMaxShards = 65536;
+
+struct StringViewHash {
+  using is_transparent = void;
+  using is_avalanching = void;
+
+  uint64_t operator()(std::string_view sv) const noexcept {
+    return ankerl::unordered_dense::hash<std::string_view>{}(sv);
+  }
+};
+
+inline uint32_t saturating_add_u32(uint32_t base, uint32_t delta) noexcept {
+  const uint64_t sum = static_cast<uint64_t>(base) + static_cast<uint64_t>(delta);
+  return (sum > std::numeric_limits<uint32_t>::max())
+             ? std::numeric_limits<uint32_t>::max()
+             : static_cast<uint32_t>(sum);
+}
 
 enum class PoolState : uint8_t {
   kUnknown = 0,
@@ -93,8 +114,7 @@ struct Digest32Hash {
   uint64_t operator()(const Digest32& d) const noexcept { return d.prefix_u64(); }
 };
 
-// 1-byte movable atomic Clock reference bit (mutable so read-path mark() and
-// eviction clear() need no const_cast).
+// 1-byte movable atomic Clock reference bit (mutable for lock-free read mark()).
 struct ClockRef {
   mutable std::atomic<uint8_t> value{1};
 

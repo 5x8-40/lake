@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
+#include <ctime>
 #include <memory>
 #include <string>
 
@@ -15,10 +15,12 @@ struct HttpServerConfig {
   size_t threads = 16;
   int keep_alive_max_count = 10000;
   time_t keep_alive_timeout_sec = 30;
+  size_t max_payload_bytes = 16 * 1024 * 1024;  // 16 MiB body cap
+  size_t max_queued_requests = 4096;
 };
 
-// Native multi-threaded C++ HTTP/1.1 JSON server exposing the complete CRUD,
-// batch-first, instance lifecycle, and observability endpoints.
+// Native multi-threaded C++ HTTP/1.1 JSON server exposing query, batch
+// write/delete, instance lifecycle, layout registration, and stats endpoints.
 class IndexHttpServer {
  public:
   IndexHttpServer(IndexEngine& engine, HttpServerConfig cfg);

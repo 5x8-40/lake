@@ -10,6 +10,7 @@ option(ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(KVCM_BUILD_TESTS "Build unit and integration tests" ON)
 option(KVCM_BUILD_BENCH "Build standalone benchmark binary" ON)
 option(KVCM_USE_SYSTEM_DEPS "Prefer system nlohmann/json over submodule header" OFF)
+option(KVCM_WERROR "Treat compiler warnings as errors" ON)
 
 if(ENABLE_ASAN AND ENABLE_TSAN)
   message(FATAL_ERROR "ENABLE_ASAN and ENABLE_TSAN are mutually exclusive")
@@ -19,9 +20,17 @@ set(KVCM_TP_UNORDERED_DENSE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/unordered_d
 set(KVCM_TP_HTTPLIB "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib")
 set(KVCM_TP_JSON "${CMAKE_CURRENT_SOURCE_DIR}/third_party/json/single_include")
 
+set(KVCM_USING_SYSTEM_JSON OFF)
+if(KVCM_USE_SYSTEM_DEPS)
+  find_package(nlohmann_json QUIET)
+  if(nlohmann_json_FOUND)
+    set(KVCM_USING_SYSTEM_JSON ON)
+  endif()
+endif()
+
 if(NOT EXISTS "${KVCM_TP_UNORDERED_DENSE}/ankerl/unordered_dense.h" OR
    NOT EXISTS "${KVCM_TP_HTTPLIB}/httplib.h" OR
-   NOT EXISTS "${KVCM_TP_JSON}/nlohmann/json.hpp")
+   (NOT KVCM_USING_SYSTEM_JSON AND NOT EXISTS "${KVCM_TP_JSON}/nlohmann/json.hpp"))
   message(FATAL_ERROR
     "Missing C++ third-party submodules under kvcm/cpp/index/third_party/. Run:\n"
     "  git submodule update --init --depth 1 "
@@ -46,21 +55,22 @@ target_include_directories(kvcm_index_core
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
 
-if(KVCM_USE_SYSTEM_DEPS)
-  find_package(nlohmann_json QUIET)
-  if(nlohmann_json_FOUND)
-    target_link_libraries(kvcm_index_core PUBLIC nlohmann_json::nlohmann_json)
-  endif()
-endif()
-
-# Mark submodule header directories as SYSTEM so strict compiler warnings
+# Mark third-party header directories as SYSTEM so strict compiler warnings
 # apply only to kvcm_index sources.
 target_include_directories(kvcm_index_core SYSTEM
   PUBLIC
     $<BUILD_INTERFACE:${KVCM_TP_UNORDERED_DENSE}>
     $<BUILD_INTERFACE:${KVCM_TP_HTTPLIB}>
-    $<BUILD_INTERFACE:${KVCM_TP_JSON}>
 )
+
+if(KVCM_USING_SYSTEM_JSON)
+  target_link_libraries(kvcm_index_core PUBLIC nlohmann_json::nlohmann_json)
+else()
+  target_include_directories(kvcm_index_core SYSTEM
+    PUBLIC
+      $<BUILD_INTERFACE:${KVCM_TP_JSON}>
+  )
+endif()
 
 target_link_libraries(kvcm_index_core
   PUBLIC
@@ -80,6 +90,9 @@ function(kvcm_apply_flags target_name)
     -Wpedantic
     -Wno-unused-parameter
   )
+  if(KVCM_WERROR)
+    target_compile_options(${target_name} PRIVATE -Werror)
+  endif()
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_compile_options(${target_name} PRIVATE -Wno-maybe-uninitialized)
   endif()

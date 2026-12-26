@@ -1,9 +1,11 @@
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <atomic>
-#include <cassert>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -89,14 +91,56 @@ void test_vllm_0300_dual_seed_parity() {
   EXPECT_TRUE(!Digest32::from_hex("short").has_value());
   EXPECT_TRUE(!Digest32::from_hex(std::string(64, 'z')).has_value());
 
-  // Edge-case integer encodings (BININT1, BININT2, BININT, LONG1, negative)
+  // Edge-case integer encodings (BININT1, BININT2, BININT, LONG1, negative) exact SHA-256 parity
   std::vector<int64_t> edge_toks = {
       0, 255, 256, 65535, 65536, -1, -129, 1000000000,
       2147483648LL, -2147483649LL, 1, 2
   };
   auto h_edge = VllmChainHasher::hash_chain(edge_toks, 12, "vllm-none-hash");
   EXPECT_EQ(h_edge.size(), 1U);
-  // Also check small tuple sizes 1, 2, 3 produce valid distinct hashes
+  EXPECT_EQ(h_edge[0].to_hex(),
+            std::string("641395b2351c8cfd7bc66bccd93f7c74b1d2799a1ea7d81995a59884b21c6315"));
+
+  // Long hash_seed parity across SHORT_BINUNICODE (<256), framed BINUNICODE (256..65535),
+  // and unframed BINUNICODE (>=65536) against CPython pickle protocol 5
+  EXPECT_EQ(VllmChainHasher::seed_digest(std::string(255, 'a')).to_hex(),
+            std::string("79c1f081bafd3b74bad912b2c6afa69495c0ea7c240d27c40d2aaabcc21b94ca"));
+  EXPECT_EQ(VllmChainHasher::seed_digest(std::string(256, 'a')).to_hex(),
+            std::string("3d99ab23c6d580f380235a132b985ea40af29ca50b40cae672302be27975840a"));
+  EXPECT_EQ(VllmChainHasher::seed_digest(std::string(65535, 'b')).to_hex(),
+            std::string("25571f79563f1df699c6e625d5782bd210c2cd89e9d19d639b11d0575d07a3b1"));
+  EXPECT_EQ(VllmChainHasher::seed_digest(std::string(65536, 'b')).to_hex(),
+            std::string("c8651606aeddc1d55d114862f2331519bcd81ef4f2832e6d146880c0e2c36a55"));
+  EXPECT_EQ(VllmChainHasher::seed_digest(std::string(70000, 'c')).to_hex(),
+            std::string("9054ac1fa4b3d98dc028f822de9ba76a270521b57b42dc31a2e2f7d2c3af6c75"));
+
+  // >64 KiB block payload exercising Pickle5Framer::maybe_flush_frame() exact parity
+  std::vector<int64_t> big_toks(16000);
+  for (size_t i = 0; i < big_toks.size(); ++i) big_toks[i] = 100000 + static_cast<int64_t>(i);
+  auto h_big = VllmChainHasher::hash_chain(big_toks, 16000, "vllm-none-hash");
+  EXPECT_EQ(h_big.size(), 1U);
+  EXPECT_EQ(h_big[0].to_hex(),
+            std::string("4c6b71e649920b98227c0baf5c08b18b71bd9580e0962e8bb3cd3c205dc840db"));
+
+  std::vector<int64_t> big_toks_misaligned;
+  big_toks_misaligned.reserve(16001);
+  big_toks_misaligned.push_back(1);
+  big_toks_misaligned.insert(big_toks_misaligned.end(), big_toks.begin(), big_toks.end());
+  auto h_big2 = VllmChainHasher::hash_chain(big_toks_misaligned, 16001, "vllm-none-hash");
+  EXPECT_EQ(h_big2.size(), 1U);
+  EXPECT_EQ(h_big2[0].to_hex(),
+            std::string("ab41eff989cdc658f5581d8df9c46bededad3d84574dcb69cf1d8ca9cb3c70a0"));
+
+  // Cross-thread move safety of VllmChainHasher (uses current thread's TLS EVP_MD_CTX)
+  VllmChainHasher movable_hasher("vllm-none-hash");
+  Digest32 moved_b0;
+  std::thread move_th([h = std::move(movable_hasher), &tokens, &moved_b0]() mutable {
+    moved_b0 = h.next_block(tokens.data(), 128);
+  });
+  move_th.join();
+  EXPECT_EQ(moved_b0.to_hex(), h_default[0].to_hex());
+
+  // Small tuple sizes 1, 2, 3 produce valid hashes
   EXPECT_EQ(VllmChainHasher::hash_chain({42}, 1).size(), 1U);
   EXPECT_EQ(VllmChainHasher::hash_chain({1, 2}, 2).size(), 1U);
   EXPECT_EQ(VllmChainHasher::hash_chain({1, 2, 3}, 3).size(), 1U);
@@ -173,7 +217,8 @@ void test_row_size_and_inline_overflow_lifecycle() {
   }
 
   // Direct RAII ChunkRow move-construct, move-assign, and overflow->inline shrinkback.
-  const auto& snap = eng.directory().thread_local_snapshot();
+  const auto snap_ptr = eng.directory().snapshot();
+  const auto& snap = *snap_ptr;
   ChunkRow r_src;
   r_src.set_pool_state(PoolState::kPresent);
   r_src.media = kMediaDisk;
@@ -209,6 +254,33 @@ void test_row_size_and_inline_overflow_lifecycle() {
   for (int i = 3; i < 7; ++i) {
     EXPECT_TRUE(r_target.contains_inst(ids[static_cast<size_t>(i)]));
   }
+
+  // Overflow add_instance shrinkback on both found=true and found=false branches.
+  ChunkRow r_shrink_found;
+  ChunkRow r_shrink_new;
+  for (int i = 0; i < 6; ++i) {
+    r_shrink_found.add_instance(ids[static_cast<size_t>(i)], snap, delta);
+    r_shrink_new.add_instance(ids[static_cast<size_t>(i)], snap, delta);
+  }
+  EXPECT_TRUE(r_shrink_found.is_overflow());
+  EXPECT_TRUE(r_shrink_new.is_overflow());
+  // Unregister 3 of 6 -> 3 live left in overflow
+  for (int i = 0; i < 3; ++i) eng.unregister_instance("inst-" + std::to_string(i), "inc-1");
+  const auto snap2 = eng.directory().snapshot();
+  // Branch 1: re-add already-present live inst-3 -> shrinks from 3 to inline
+  r_shrink_found.add_instance(ids[3], *snap2, delta);
+  EXPECT_EQ(delta, -1);
+  EXPECT_TRUE(!r_shrink_found.is_overflow());
+  EXPECT_EQ(r_shrink_found.instance_count(), 3U);
+  // Branch 2: add new live inst-9 (3 + 1 == 4) -> shrinks to inline
+  r_shrink_new.add_instance(ids[9], *snap2, delta);
+  EXPECT_EQ(delta, -1);
+  EXPECT_TRUE(!r_shrink_new.is_overflow());
+  EXPECT_EQ(r_shrink_new.instance_count(), 4U);
+  EXPECT_TRUE(r_shrink_new.contains_inst(ids[9]));
+  // Dead inst_id passed to add_instance is ignored cleanly
+  r_shrink_new.add_instance(ids[0], *snap2, delta);
+  EXPECT_TRUE(!r_shrink_new.contains_inst(ids[0]));
 }
 
 void test_inline_dead_slot_overwrite() {
@@ -234,8 +306,11 @@ void test_inline_dead_slot_overwrite() {
 }
 
 void test_instance_directory_cow_aba_and_persistence() {
-  const std::string hw_path =
-      (std::filesystem::temp_directory_path() / "kvcm_test_hw_mark.txt").string();
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("kvcm_test_hw_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(tmp_dir);
+  const std::string hw_path = (tmp_dir / "hw_mark.txt").string();
   std::remove(hw_path.c_str());
 
   uint32_t last_id = 0;
@@ -268,6 +343,16 @@ void test_instance_directory_cow_aba_and_persistence() {
     auto u_stale = eng.unregister_instance("pod-a", "inc-1");
     EXPECT_TRUE(!u_stale.unregistered);
     EXPECT_EQ(eng.stats().live_instances, 1U);
+
+    // Late stale re-register with tombstoned (pod-a, inc-1) MUST be rejected!
+    bool stale_reg_rejected = false;
+    try {
+      eng.register_instance("pod-a", "inc-1");
+    } catch (const std::invalid_argument&) {
+      stale_reg_rejected = true;
+    }
+    EXPECT_TRUE(stale_reg_rejected);
+    EXPECT_EQ(eng.directory().snapshot()->by_name.at("pod-a").incarnation, std::string("inc-2"));
     EXPECT_EQ(eng.stats().tombstones, 1U);
 
     // Lagging READY using old inst_id=1 or old incarnation MUST be rejected!
@@ -303,7 +388,61 @@ void test_instance_directory_cow_aba_and_persistence() {
     EXPECT_TRUE(r3.inst_id > last_id);
     EXPECT_EQ(r3.inst_id, 3U);
   }
-  std::remove(hw_path.c_str());
+
+  // Corrupt or unreadable high-water file MUST throw rather than silently resetting to 1.
+  const char* bad_contents[] = {
+      "next_inst_id=corrupt\n",
+      "next_inst_id=123abc\n",
+      "manager_epoch=2\n",
+      "garbage_line_without_eq\n",
+  };
+  for (const char* bad : bad_contents) {
+    {
+      std::ofstream out(hw_path, std::ios::binary | std::ios::trunc);
+      out << bad;
+    }
+    bool threw = false;
+    try {
+      InstanceDirectory::Config dcfg;
+      dcfg.high_water_path = hw_path;
+      InstanceDirectory bad_dir(dcfg);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    EXPECT_TRUE(threw);
+  }
+
+  // Permission-denied high-water file (when running non-root) must also throw.
+  if (::geteuid() != 0) {
+    {
+      std::ofstream out(hw_path, std::ios::binary | std::ios::trunc);
+      out << "next_inst_id=5\nmanager_epoch=1\n";
+    }
+    ::chmod(hw_path.c_str(), 0);
+    bool threw = false;
+    try {
+      InstanceDirectory::Config dcfg;
+      dcfg.high_water_path = hw_path;
+      InstanceDirectory bad_dir(dcfg);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    ::chmod(hw_path.c_str(), 0600);
+    EXPECT_TRUE(threw);
+  }
+
+  // tombstone_ttl_sec == 0 disables tombstone retention (zero memory growth).
+  {
+    InstanceDirectory::Config dcfg;
+    dcfg.tombstone_ttl_sec = 0;
+    InstanceDirectory no_tomb_dir(dcfg);
+    no_tomb_dir.register_instance("ephem", "v1");
+    no_tomb_dir.register_instance("ephem", "v2");
+    no_tomb_dir.unregister_instance("ephem", "v2");
+    EXPECT_EQ(no_tomb_dir.snapshot()->tombstones.size(), 0U);
+  }
+
+  std::filesystem::remove_all(tmp_dir);
 }
 
 void test_layout_isolation_and_query_semantics() {
@@ -445,7 +584,7 @@ void test_ttl_clock_eviction_and_gc() {
   EXPECT_TRUE(st_cap.total_chunks <= 16U);
   EXPECT_TRUE(st_cap.clock_evictions >= 64U);
 
-  // Test TTL + overflow shrinkback via two-phase CAS GC on a clean layout.
+  // Test TTL + overflow shrinkback via background shard GC on a clean layout.
   eng.register_layout(LayoutConfig{"gc-lay", "m", 128, "vllm-none-hash", 4, 0});
   const Digest32 d_hot = make_digest(7001);
   const Digest32 d_exp = make_digest(7002);
@@ -562,7 +701,7 @@ void test_http_api_end_to_end() {
   auto q_res = cli.Post("/query", q_tok.dump(), "application/json");
   EXPECT_TRUE(q_res && q_res->status == 200);
   const auto qj = json::parse(q_res->body);
-  EXPECT_TRUE(!qj.contains("slice_count"));  // De-sharded contract!
+  EXPECT_TRUE(!qj.contains("slice_count"));
   EXPECT_EQ(qj["pool_prefix_tokens"].get<uint64_t>(), 256U);
   EXPECT_EQ(qj["candidates"][0]["local_prefix_tokens"].get<uint64_t>(), 128U);
   EXPECT_EQ(qj["candidates"][0]["fillable_prefix_tokens"].get<uint64_t>(), 256U);
@@ -674,7 +813,7 @@ void test_http_api_end_to_end() {
     EXPECT_TRUE(r6 && r6->status == 400);
   }
 
-  // Non-string `generation` alias also returns 400; explicit `null` is treated as omitted
+  // Non-string `generation` alias and empty/null `incarnation` on /instances/register return 400
   auto bad_gen = cli.Post("/instances/register",
                           R"({"instance_name":"inst-gen","generation":42})",
                           "application/json");
@@ -683,7 +822,72 @@ void test_http_api_end_to_end() {
   auto null_inc = cli.Post("/instances/register",
                            R"({"instance_name":"inst-null","incarnation":null})",
                            "application/json");
-  EXPECT_TRUE(null_inc && null_inc->status == 200);
+  EXPECT_TRUE(null_inc && null_inc->status == 400);
+
+  auto empty_inc = cli.Post("/instances/register",
+                            R"({"instance_name":"inst-empty"})",
+                            "application/json");
+  EXPECT_TRUE(empty_inc && empty_inc->status == 400);
+
+  // Strict unsigned/range validation rejects negative ttl_sec, out-of-range media,
+  // negative max_chunks, oversized/non-pow2 num_shards, and malformed JSON with 400.
+  auto neg_ttl = cli.Post(
+      "/batch_mark_ready",
+      R"({"layout_id":"qwen-128","instance_name":"inst-b","incarnation":"inc-1","digests":[")" +
+          chain[0].to_hex() + R"("],"ttl_sec":-1})",
+      "application/json");
+  EXPECT_TRUE(neg_ttl && neg_ttl->status == 400);
+
+  auto bad_media = cli.Post(
+      "/batch_mark_ready",
+      R"({"layout_id":"qwen-128","instance_name":"inst-b","incarnation":"inc-1","digests":[")" +
+          chain[0].to_hex() + R"("],"media":256})",
+      "application/json");
+  EXPECT_TRUE(bad_media && bad_media->status == 400);
+
+  auto neg_max_chunks = cli.Post(
+      "/layouts/register",
+      R"({"layout_id":"bad-mc","max_chunks":-1})",
+      "application/json");
+  EXPECT_TRUE(neg_max_chunks && neg_max_chunks->status == 400);
+
+  auto huge_shards = cli.Post(
+      "/layouts/register",
+      R"({"layout_id":"bad-sh","num_shards":1073741824})",
+      "application/json");
+  EXPECT_TRUE(huge_shards && huge_shards->status == 400);
+
+  auto non_pow2_shards = cli.Post(
+      "/layouts/register",
+      R"({"layout_id":"bad-sh3","num_shards":3})",
+      "application/json");
+  EXPECT_TRUE(non_pow2_shards && non_pow2_shards->status == 400);
+
+  auto bad_json = cli.Post("/query_by_hash", "{not json", "application/json");
+  EXPECT_TRUE(bad_json && bad_json->status == 400);
+
+  // Server-side I/O failure during high-water persistence returns HTTP 500 (not 400).
+  {
+    IndexEngine::Config io_cfg;
+    io_cfg.enable_background_gc = false;
+    io_cfg.directory.high_water_path = "/nonexistent_kvcm_dir_12345/hw.txt";
+    IndexEngine io_eng(io_cfg);
+    HttpServerConfig io_http;
+    io_http.host = "127.0.0.1";
+    io_http.port = 0;
+    io_http.threads = 2;
+    IndexHttpServer io_srv(io_eng, io_http);
+    const int io_port = io_srv.bind();
+    EXPECT_TRUE(io_port > 0);
+    std::thread io_th([&]() { io_srv.listen_after_bind(); });
+    httplib::Client io_cli("127.0.0.1", io_port);
+    auto r500 = io_cli.Post("/instances/register",
+                            R"({"instance_name":"w0","incarnation":"inc-1"})",
+                            "application/json");
+    EXPECT_TRUE(r500 && r500->status == 500);
+    io_srv.stop();
+    io_th.join();
+  }
 
   srv.stop();
   srv_thread.join();
@@ -702,28 +906,29 @@ void test_tls_snapshot_isolation_and_refresh() {
 
   uint64_t ep1 = 0;
   uint64_t ep2 = 0;
-  {
-    const auto& s1 = dir1.thread_local_snapshot(&ep1);
-    EXPECT_TRUE(s1.is_live(1U));
-    EXPECT_TRUE(s1.by_name.contains("alpha"));
-    EXPECT_TRUE(!s1.by_name.contains("beta"));
-  }
-  {
-    const auto& s2 = dir2.thread_local_snapshot(&ep2);
-    EXPECT_TRUE(s2.is_live(1U));
-    EXPECT_TRUE(s2.by_name.contains("beta"));
-    EXPECT_TRUE(!s2.by_name.contains("alpha"));
-  }
+  dir1.with_snapshot(
+      [&](const InstanceDirectory::Snapshot& s1) {
+        EXPECT_TRUE(s1.is_live(1U));
+        EXPECT_TRUE(s1.by_name.contains("alpha"));
+        EXPECT_TRUE(!s1.by_name.contains("beta"));
+      },
+      &ep1);
+  dir2.with_snapshot(
+      [&](const InstanceDirectory::Snapshot& s2) {
+        EXPECT_TRUE(s2.is_live(1U));
+        EXPECT_TRUE(s2.by_name.contains("beta"));
+        EXPECT_TRUE(!s2.by_name.contains("alpha"));
+      },
+      &ep2);
 
-  // 2) Mutations immediately bump epoch_ and refresh thread_local_snapshot().
+  // 2) Mutations immediately bump epoch_ and refresh TLS snapshot cache.
   dir1.unregister_instance("alpha", "inc-a");
   EXPECT_TRUE(dir1.epoch() > ep1);
-  {
-    const auto& s1_after = dir1.thread_local_snapshot();
+  dir1.with_snapshot([&](const InstanceDirectory::Snapshot& s1_after) {
     EXPECT_TRUE(!s1_after.is_live(1U));
     EXPECT_TRUE(!s1_after.by_name.contains("alpha"));
     EXPECT_EQ(s1_after.tombstones.size(), 1U);
-  }
+  });
 
   // 3) Address-reuse ABA guard: destroying a directory and constructing a new one
   //    at the exact same memory address must never serve the old TLS cached snapshot.
@@ -731,17 +936,16 @@ void test_tls_snapshot_isolation_and_refresh() {
   auto* dir_a = new (storage) InstanceDirectory();
   auto ra = dir_a->register_instance("ephemeral", "v1");
   EXPECT_EQ(ra.inst_id, 1U);
-  EXPECT_TRUE(dir_a->thread_local_snapshot().is_live(1U));
+  EXPECT_TRUE(dir_a->with_snapshot([](const auto& s) { return s.is_live(1U); }));
   const uint64_t old_dir_id = dir_a->dir_id();
   dir_a->~InstanceDirectory();
 
   auto* dir_b = new (storage) InstanceDirectory();
   EXPECT_TRUE(dir_b->dir_id() != old_dir_id);
-  {
-    const auto& sb = dir_b->thread_local_snapshot();
+  dir_b->with_snapshot([&](const InstanceDirectory::Snapshot& sb) {
     EXPECT_TRUE(!sb.is_live(1U));
     EXPECT_TRUE(sb.by_name.empty());
-  }
+  });
   dir_b->~InstanceDirectory();
 
   // 4) Multi-threaded concurrent registration/unregistration & thread exit (TSan + LSan).
@@ -753,8 +957,7 @@ void test_tls_snapshot_isolation_and_refresh() {
   for (int t = 0; t < 4; ++t) {
     readers.emplace_back([&]() {
       while (!stop.load(std::memory_order_relaxed)) {
-        const auto& s = shared_dir.thread_local_snapshot();
-        (void)s.is_live(1U);
+        shared_dir.with_snapshot([&](const auto& s) { (void)s.is_live(1U); });
         reads.fetch_add(1, std::memory_order_relaxed);
       }
     });
@@ -766,8 +969,7 @@ void test_tls_snapshot_isolation_and_refresh() {
   stop.store(true, std::memory_order_release);
   for (auto& th : readers) th.join();
   EXPECT_TRUE(reads.load() > 0U);
-  EXPECT_EQ(shared_dir.thread_local_snapshot().by_name.at("node-0").incarnation,
-            std::string("g50"));
+  EXPECT_EQ(shared_dir.snapshot()->by_name.at("node-0").incarnation, std::string("g50"));
 }
 
 void test_openssl_sha256_multithread_parity() {
@@ -898,6 +1100,122 @@ void test_concurrent_stress_tsan() {
   EXPECT_TRUE(reads_ok.load() > 100U);
 }
 
+void test_p0_p1_regressions() {
+  IndexEngine::Config cfg;
+  cfg.enable_background_gc = false;
+  IndexEngine eng(cfg);
+
+  // P1-6: register_layout with empty hash_seed is idempotent; conflicting config throws.
+  auto t1 = eng.register_layout(LayoutConfig{"norm-lay", "m", 128, "", 4, 0});
+  auto t2 = eng.register_layout(LayoutConfig{"norm-lay", "m", 128, "", 4, 0});
+  EXPECT_TRUE(t1.get() == t2.get());
+  EXPECT_EQ(t1->config().hash_seed, std::string("vllm-none-hash"));
+  bool conflict_threw = false;
+  try {
+    eng.register_layout(LayoutConfig{"norm-lay", "m", 64, "", 4, 0});
+  } catch (const std::invalid_argument&) {
+    conflict_threw = true;
+  }
+  EXPECT_TRUE(conflict_threw);
+
+  for (int i = 0; i < 6; ++i) eng.register_instance("w-" + std::to_string(i), "g1");
+
+  // P0-2: Unexpired negative-cache row (batch_remove_pool with ttl_sec > 0) must survive GC
+  // and return `missing` before expiry, then get evicted to `unknown` after expiry.
+  const Digest32 d_neg = make_digest(9001);
+  eng.batch_mark_ready("norm-lay", "w-0", "g1", 0, {d_neg}, kMediaNone, 0, nullptr, 100);
+  eng.batch_remove_pool("norm-lay", {d_neg}, 60, 100);  // deadline_sec = 160
+  for (int step = 0; step < 8; ++step) eng.run_gc_step(64, 120);
+  QueryByHashRequest q_neg;
+  q_neg.layout_id = "norm-lay";
+  q_neg.seq_hashes = {d_neg};
+  q_neg.candidates = {{"w-0", "g1"}};
+  auto qr_before_exp = eng.query_by_hash(q_neg, 120);
+  EXPECT_EQ(qr_before_exp.candidates[0].ranges.size(), 1U);
+  EXPECT_EQ(qr_before_exp.candidates[0].ranges[0].state, BlockRangeState::kMissing);
+
+  for (int step = 0; step < 8; ++step) eng.run_gc_step(64, 165);
+  auto qr_after_exp = eng.query_by_hash(q_neg, 165);
+  EXPECT_EQ(qr_after_exp.candidates[0].ranges.size(), 1U);
+  EXPECT_EQ(qr_after_exp.candidates[0].ranges[0].state, BlockRangeState::kUnknown);
+
+  // P0-3: batch_apply_pool_status on an expired row resets deadline_sec and clears stale instances.
+  const Digest32 d_exp1 = make_digest(9002);
+  const Digest32 d_exp2 = make_digest(9003);
+  eng.batch_mark_ready("norm-lay", "w-0", "g1", 0, {d_exp1, d_exp2}, kMediaNone, 10, nullptr, 100);
+  // At t=120 both rows are expired (deadline=110) and not yet swept by GC.
+  eng.batch_apply_pool_status(
+      "norm-lay",
+      {
+          PoolStatusItem{d_exp1, PoolState::kAbsent, kMediaDisk, std::nullopt},
+          PoolStatusItem{d_exp2, PoolState::kPresent, kMediaNone, 50U},
+      },
+      120);
+  QueryByHashRequest q_p03;
+  q_p03.layout_id = "norm-lay";
+  q_p03.seq_hashes = {d_exp1, d_exp2};
+  q_p03.candidates = {{"w-0", "g1"}};
+  auto qr_p03 = eng.query_by_hash(q_p03, 120);
+  EXPECT_EQ(qr_p03.candidates[0].ranges.size(), 2U);
+  // d_exp1 must be media_only (not silently expired/unknown)
+  EXPECT_EQ(qr_p03.candidates[0].ranges[0].state, BlockRangeState::kMediaOnly);
+  EXPECT_EQ(qr_p03.candidates[0].ranges[0].media, static_cast<uint8_t>(kMediaDisk));
+  // d_exp2 must be remote (stale w-0 local instance from expired row must NOT resurrect!)
+  EXPECT_EQ(qr_p03.candidates[0].ranges[1].state, BlockRangeState::kRemote);
+
+  // Clock eviction of overflow rows keeps overflow_chunks accounting exact.
+  eng.register_layout(LayoutConfig{"ovf-cap", "m", 128, "vllm-none-hash", 1, 2});
+  std::vector<Digest32> ovf_keys = {make_digest(9100), make_digest(9101),
+                                    make_digest(9102), make_digest(9103)};
+  for (const auto& k : ovf_keys) {
+    for (int i = 0; i < 6; ++i) {
+      eng.batch_mark_ready("ovf-cap", "w-" + std::to_string(i), "g1", 0, {k}, kMediaNone, 0,
+                           nullptr, 200);
+    }
+  }
+  auto ovf_st = eng.find_layout("ovf-cap")->stats();
+  EXPECT_EQ(ovf_st.total_chunks, 2U);
+  EXPECT_EQ(ovf_st.overflow_chunks, 2U);
+  EXPECT_EQ(ovf_st.inline_chunks, 0U);
+  // Now insert 4 inline-only rows to evict the 2 overflow rows via Clock.
+  for (int i = 0; i < 4; ++i) {
+    eng.batch_mark_ready("ovf-cap", "w-0", "g1", 0, {make_digest(9200 + i)}, kMediaNone, 0,
+                         nullptr, 200);
+  }
+  auto ovf_st2 = eng.find_layout("ovf-cap")->stats();
+  EXPECT_EQ(ovf_st2.total_chunks, 2U);
+  EXPECT_EQ(ovf_st2.overflow_chunks, 0U);
+  EXPECT_EQ(ovf_st2.inline_chunks, 2U);
+
+  // Wide inst_id span (> 1,048,576) falls back cleanly from bitset to live_set.
+  const std::filesystem::path wide_dir_path =
+      std::filesystem::temp_directory_path() /
+      ("kvcm_test_wide_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(wide_dir_path);
+  const std::string wide_hw = (wide_dir_path / "hw.txt").string();
+  {
+    std::ofstream out(wide_hw, std::ios::binary | std::ios::trunc);
+    out << "next_inst_id=2000000\nmanager_epoch=1\n";
+  }
+  InstanceDirectory::Config dcfg;
+  dcfg.high_water_path = wide_hw;
+  InstanceDirectory wide_dir(dcfg);
+  auto r_high = wide_dir.register_instance("high-node", "h1");
+  EXPECT_EQ(r_high.inst_id, 2000000U);
+  EXPECT_TRUE(wide_dir.snapshot()->is_live(2000000U));
+  EXPECT_TRUE(!wide_dir.snapshot()->is_live(1U));
+  InstanceDirectory::Snapshot sparse_snap;
+  sparse_snap.min_live_id = 1;
+  sparse_snap.max_live_id = 2000000;
+  sparse_snap.use_bitset = false;
+  sparse_snap.live_set = {1U, 2000000U};
+  EXPECT_TRUE(sparse_snap.is_live(1U));
+  EXPECT_TRUE(sparse_snap.is_live(2000000U));
+  EXPECT_TRUE(!sparse_snap.is_live(100U));
+  EXPECT_TRUE(!sparse_snap.is_live(0U));
+  std::filesystem::remove_all(wide_dir_path);
+}
+
 }  // namespace
 
 int main() {
@@ -917,6 +1235,7 @@ int main() {
       {"tls_snapshot_isolation_and_refresh", test_tls_snapshot_isolation_and_refresh},
       {"openssl_sha256_multithread_parity", test_openssl_sha256_multithread_parity},
       {"concurrent_stress_tsan", test_concurrent_stress_tsan},
+      {"p0_p1_regressions", test_p0_p1_regressions},
   };
 
   for (const auto& c : cases) {

@@ -37,7 +37,13 @@ void adjust_overflow_count(uint64_t& counter, int delta) noexcept {
   }
 }
 
-bool is_reclaimable_row(const ChunkRow& row) noexcept {
+bool has_unexpired_negative_cache(const ChunkRow& row, uint32_t now_sec) noexcept {
+  return row.get_pool_state() == PoolState::kAbsent &&
+         row.deadline_sec != 0 && !row.is_expired(now_sec);
+}
+
+bool is_reclaimable_row(const ChunkRow& row, uint32_t now_sec) noexcept {
+  if (has_unexpired_negative_cache(row, now_sec)) return false;
   return row.instance_count() == 0 &&
          row.get_pool_state() != PoolState::kPresent &&
          row.media == kMediaNone;
@@ -121,7 +127,7 @@ bool ChunkRow::compact_live(const InstanceDirectory::Snapshot& snap,
 void ChunkRow::add_instance(uint32_t inst_id, const InstanceDirectory::Snapshot& snap,
                             int& delta_overflow) {
   delta_overflow = 0;
-  if (inst_id == kEmptyInstId) return;
+  if (inst_id == kEmptyInstId || !snap.is_live(inst_id)) return;
 
   size_t ignored = 0;
   const bool found = compact_live(snap, inst_id, ignored);
@@ -190,15 +196,16 @@ size_t ChunkRow::prune_dead(const InstanceDirectory::Snapshot& snap,
   return removed;
 }
 
-ChunkTable::ChunkTable(LayoutConfig config)
-    : config_(std::move(config)),
-      shards_(config_.num_shards == 0 ? 256 : config_.num_shards) {
-  if (!is_power_of_two(shards_.size())) {
-    throw std::invalid_argument("ChunkTable num_shards must be a power of 2");
+ChunkTable::ChunkTable(LayoutConfig config) : config_(std::move(config)) {
+  const size_t n_shards = (config_.num_shards == 0) ? 256 : config_.num_shards;
+  if (!is_power_of_two(n_shards) || n_shards > kMaxShards) {
+    throw std::invalid_argument(
+        "ChunkTable num_shards must be a power of 2 in [1, 65536]");
   }
+  shards_ = std::vector<Shard>(n_shards);
   shard_mask_ = shards_.size() - 1;
   if (config_.max_chunks > 0) {
-    max_per_shard_ = (config_.max_chunks + shards_.size() - 1) / shards_.size();
+    max_per_shard_ = 1 + (config_.max_chunks - 1) / shards_.size();
   }
 }
 
@@ -267,7 +274,8 @@ size_t ChunkTable::evict_clock_locked(Shard& shard, uint32_t now_sec,
     if (shard.clock_hand >= shard.map.size()) shard.clock_hand = 0;
     const ChunkRow& row = shard.map.values()[shard.clock_hand].second;
     const bool dead = row.is_expired(now_sec) ||
-                      (row.get_pool_state() != PoolState::kPresent &&
+                      (!has_unexpired_negative_cache(row, now_sec) &&
+                       row.get_pool_state() != PoolState::kPresent &&
                        row.media == kMediaNone && !row.has_any_live_inst(snap));
     if (dead || row.referenced.load() == 0) {
       erase_at_hand();
@@ -290,7 +298,7 @@ ChunkTable::BatchReadyResult ChunkTable::batch_mark_ready(
   BatchReadyResult res;
   if (digests.empty()) return res;
   uint64_t snap_epoch = 0;
-  const auto* live_snap = &dir.thread_local_snapshot(&snap_epoch);
+  const auto* live_snap = &dir.borrow_tls_snapshot(&snap_epoch);
   if (inst_id == kEmptyInstId || !live_snap->is_live(inst_id)) {
     res.skipped_dead = digests.size();
     return res;
@@ -301,7 +309,7 @@ ChunkTable::BatchReadyResult ChunkTable::batch_mark_ready(
       [&](size_t sid, const auto& order, size_t pos, size_t end) {
         Shard& shard = shards_[sid];
         std::unique_lock<std::shared_mutex> lock(shard.mu);
-        if (dir.epoch() != snap_epoch) live_snap = &dir.thread_local_snapshot(&snap_epoch);
+        if (dir.epoch() != snap_epoch) live_snap = &dir.borrow_tls_snapshot(&snap_epoch);
         if (!live_snap->is_live(inst_id)) {
           res.skipped_dead += (end - pos);
           return;
@@ -313,13 +321,14 @@ ChunkTable::BatchReadyResult ChunkTable::batch_mark_ready(
             clear_row_instances_locked(shard, row);
             row.set_pool_state(PoolState::kUnknown);
             row.media = kMediaNone;
+            row.deadline_sec = 0;
           }
           int delta_overflow = 0;
           row.add_instance(inst_id, *live_snap, delta_overflow);
           adjust_overflow_count(shard.overflow_rows, delta_overflow);
           row.set_pool_state(PoolState::kPresent);
           row.media = static_cast<uint8_t>(row.media | media);
-          row.deadline_sec = (ttl_sec > 0) ? (now_sec + ttl_sec) : 0;
+          row.deadline_sec = (ttl_sec > 0) ? saturating_add_u32(now_sec, ttl_sec) : 0;
           ++row.revision;
           row.referenced.mark();
           ++res.applied;
@@ -333,7 +342,7 @@ ChunkTable::BatchPoolStatusResult ChunkTable::batch_apply_pool_status(
     uint32_t now_sec) {
   BatchPoolStatusResult res;
   if (items.empty()) return res;
-  const auto& live_snap = dir.thread_local_snapshot();
+  const auto& live_snap = dir.borrow_tls_snapshot();
 
   for_each_shard_group(
       items.size(), [&](size_t i) { return shard_for(items[i].digest); },
@@ -343,11 +352,18 @@ ChunkTable::BatchPoolStatusResult ChunkTable::batch_apply_pool_status(
         for (size_t k = pos; k < end; ++k) {
           const PoolStatusItem& item = items[order[k].second];
           ChunkRow& row = find_or_insert_locked(shard, item.digest, now_sec, live_snap);
+          if (row.is_expired(now_sec)) {
+            clear_row_instances_locked(shard, row);
+            row.set_pool_state(PoolState::kUnknown);
+            row.media = kMediaNone;
+            row.deadline_sec = 0;
+          }
           row.set_pool_state(item.pool_state);
           row.media = item.media;
-          if (item.pool_state == PoolState::kAbsent) clear_row_instances_locked(shard, row);
+          if (item.pool_state != PoolState::kPresent) clear_row_instances_locked(shard, row);
           if (item.ttl_sec.has_value()) {
-            row.deadline_sec = (*item.ttl_sec > 0) ? (now_sec + *item.ttl_sec) : 0;
+            row.deadline_sec =
+                (*item.ttl_sec > 0) ? saturating_add_u32(now_sec, *item.ttl_sec) : 0;
           }
           ++row.revision;
           row.referenced.mark();
@@ -403,8 +419,9 @@ ChunkTable::BatchRemoveResult ChunkTable::batch_remove_pool(
           clear_row_instances_locked(shard, row);
           row.set_pool_state(PoolState::kAbsent);
           row.media = kMediaNone;
-          row.deadline_sec = (ttl_sec > 0) ? (now_sec + ttl_sec) : 0;
+          row.deadline_sec = (ttl_sec > 0) ? saturating_add_u32(now_sec, ttl_sec) : 0;
           ++row.revision;
+          row.referenced.mark();
           ++res.removed;
         }
       });
@@ -428,7 +445,7 @@ ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
       gc_sweeps_.fetch_add(1, std::memory_order_relaxed);
       return res;
     }
-    const auto& snap = dir.thread_local_snapshot();
+    const auto& snap = dir.borrow_tls_snapshot();
     const auto& values = shard.map.values();
     size_t cursor = shard.gc_cursor.load(std::memory_order_relaxed) % total;
     const size_t to_scan = std::min(batch_size, total);
@@ -436,7 +453,8 @@ ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
 
     for (size_t i = 0; i < to_scan; ++i) {
       const auto& [digest, row] = values[cursor];
-      if (row.is_expired(now_sec) || row.has_dead_inst(snap) || is_reclaimable_row(row)) {
+      if (row.is_expired(now_sec) || row.has_dead_inst(snap) ||
+          is_reclaimable_row(row, now_sec)) {
         dirty.emplace_back(digest, row.revision);
       }
       cursor = (cursor + 1 == total) ? 0 : (cursor + 1);
@@ -447,7 +465,7 @@ ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
 
   if (!dirty.empty()) {
     std::unique_lock<std::shared_mutex> lock(shard.mu);
-    const auto& latest_snap = dir.thread_local_snapshot();
+    const auto& latest_snap = dir.borrow_tls_snapshot();
     for (const auto& [digest, expected_rev] : dirty) {
       auto it = shard.map.find(digest);
       if (it == shard.map.end() || it->second.revision != expected_rev) continue;
@@ -465,7 +483,7 @@ ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
         adjust_overflow_count(shard.overflow_rows, delta_overflow);
         ++res.shrunk_overflows;
       }
-      if (is_reclaimable_row(row)) {
+      if (is_reclaimable_row(row, now_sec)) {
         shard.map.erase(it);
         ++res.evicted_rows;
       } else if (pruned > 0) {

@@ -15,6 +15,7 @@ namespace kvcm::index {
 namespace {
 
 constexpr char kHexChars[] = "0123456789abcdef";
+constexpr size_t kPickle5FrameMinSize = 64 * 1024;
 
 inline int hex_val(char c) noexcept {
   if (c >= '0' && c <= '9') return c - '0';
@@ -25,6 +26,12 @@ inline int hex_val(char c) noexcept {
 
 inline void append_u32_le(std::vector<uint8_t>& buf, uint32_t v) {
   for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFU));
+}
+
+// Portable arithmetic right-shift by 8 bits for signed int64_t under C++17.
+inline int64_t asr8(int64_t v) noexcept {
+  const uint64_t u = static_cast<uint64_t>(v) >> 8;
+  return static_cast<int64_t>(v < 0 ? (u | (~uint64_t{0} << 56)) : u);
 }
 
 // Exact CPython pickle protocol 5 integer encoding (Modules/_pickle.c::save_long).
@@ -48,9 +55,9 @@ inline void encode_pickle_int(std::vector<uint8_t>& buf, int64_t v) {
   uint8_t tmp[9];
   size_t n = 0;
   for (int64_t cur = v;;) {
-    const uint8_t b = static_cast<uint8_t>(cur & 0xFF);
+    const uint8_t b = static_cast<uint8_t>(static_cast<uint64_t>(cur) & 0xFFU);
     tmp[n++] = b;
-    cur >>= 8;
+    cur = asr8(cur);
     const bool sign = (b & 0x80U) != 0;
     if ((cur == 0 && !sign) || (cur == -1 && sign)) break;
   }
@@ -75,7 +82,7 @@ class Pickle5Framer {
     frame_start_pos_ = out_.size();
   }
   void maybe_flush_frame() {
-    if (out_.size() - frame_start_pos_ >= 64 * 1024) {
+    if (out_.size() - frame_start_pos_ >= kPickle5FrameMinSize) {
       commit_frame();
       begin_frame();
     }
@@ -128,15 +135,29 @@ Digest32 sha256_with_ctx(EVP_MD_CTX* ctx, const uint8_t* data, size_t len) {
 }
 
 Digest32 compute_seed_digest_uncached(std::string_view hash_seed) {
+  if (hash_seed.size() > std::numeric_limits<uint32_t>::max()) {
+    throw std::invalid_argument("hash_seed length exceeds uint32_t limit");
+  }
   std::vector<uint8_t> buf;
   buf.reserve(hash_seed.size() + 32);
+  // CPython pickle protocol 5 omits FRAME when a standalone unicode string is >= 64 KiB.
+  if (hash_seed.size() >= kPickle5FrameMinSize) {
+    buf.push_back(0x80);  // PROTO
+    buf.push_back(0x05);  // protocol 5
+    buf.push_back(0x58);  // BINUNICODE (4-byte little-endian length)
+    append_u32_le(buf, static_cast<uint32_t>(hash_seed.size()));
+    buf.insert(buf.end(), hash_seed.begin(), hash_seed.end());
+    buf.push_back(0x94);  // MEMOIZE
+    buf.push_back(0x2E);  // STOP
+    return sha256_with_ctx(tls_sha256_ctx(), buf.data(), buf.size());
+  }
   Pickle5Framer framer(buf);
   auto& b = framer.buf();
   if (hash_seed.size() < 256) {
     b.push_back(0x8C);  // SHORT_BINUNICODE
     b.push_back(static_cast<uint8_t>(hash_seed.size()));
   } else {
-    b.push_back(0x8D);  // BINUNICODE
+    b.push_back(0x58);  // BINUNICODE (4-byte little-endian length)
     append_u32_le(b, static_cast<uint32_t>(hash_seed.size()));
   }
   b.insert(b.end(), hash_seed.begin(), hash_seed.end());
@@ -193,7 +214,6 @@ void read_process_memory_bytes(uint64_t& rss_bytes, uint64_t& vm_size_bytes) noe
 }
 
 VllmChainHasher::VllmChainHasher(std::string_view hash_seed) {
-  md_ctx_ = tls_sha256_ctx();
   scratch_.reserve(1024);
   parent_ = seed_digest(hash_seed);
 }
@@ -242,8 +262,7 @@ Digest32 VllmChainHasher::next_block(const int64_t* tokens, size_t block_size) {
   b.push_back(0x94);  // MEMOIZE
   framer.finish();
 
-  parent_ = sha256_with_ctx(static_cast<EVP_MD_CTX*>(md_ctx_),
-                            scratch_.data(), scratch_.size());
+  parent_ = sha256_with_ctx(tls_sha256_ctx(), scratch_.data(), scratch_.size());
   return parent_;
 }
 

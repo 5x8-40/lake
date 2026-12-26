@@ -86,7 +86,7 @@ Router 请求 (layout_id, 候选实例列表, 逻辑块哈希序列)
 | `decode-0` | `pod-b1` | `2` | **在线（`live_set`）** | Decode 实例（如 TP=8） |
 | `decode-1` | `pod-c1` | `3` | **已下线（`tombstone`）** | 短期保留墓碑，拦截迟到的旧事件 |
 
-块状态表每行只存 4 字节短整数 `[1, 2]`，大幅压缩内存；实例下线或原地重启只需修改实例目录（O(1)），无需扫描块状态表。
+块状态表每行以 4 字节短整数 `[1, 2]` 表示副本位置（替代变长实例名字符串）；实例下线或原地重启只需修改实例目录（O(1)），无需扫描块状态表。
 
 ### 表 2：布局映射（`IndexEngine::layouts_`）
 
@@ -142,7 +142,7 @@ Router 请求 (layout_id, 候选实例列表, 逻辑块哈希序列)
 假设 `decode-0` 故障后原地以同名重启（新 `incarnation="pod-b2"`）：
 1. **实例目录 O(1) 切换**：给新 `decode-0` 分配全新 `inst_id=4`，将旧 `inst_id=2` 移出 `live_set` 并放入 `tombstone`（默认保留 300 s）。
 2. **读隔离（防止 ABA）**：后续查询 `decode-0` 拿到新编号 `4`。即使块 0 行内仍暂留 `[1, 2]`，`4 != 2` 且 `2` 已不在 `live_set`，新 `decode-0` 立即看到 `local=0, remote=块0`，不会把重启前已丢失的本地缓存误判为命中。
-3. **拦截迟到写**：旧进程重启前发出的在途 `READY(inst_id=2)` 或 `unregister(incarnation="pod-b1")` 到达时，因 `is_live(2)==false` 或 `incarnation` 不匹配而直接忽略。
+3. **拦截迟到写与重注册**：旧进程重启前发出的在途 `READY(inst_id=2)` 或 `unregister(incarnation="pod-b1")` 因 `is_live(2)==false` 或 `incarnation` 不匹配被直接忽略；在墓碑保留期内到达的迟到 `register(decode-0, "pod-b1")` 由 `tombstones` 记录的已退役 `(instance_name, incarnation)` 拒绝，防止旧代次覆盖新代次。
 4. **异步回收死编号**：
    - **写时顺路覆盖**：下次有新实例向块 0 写 `READY` 时，顺手覆盖已下线的 `2`；
    - **后台轮转清理**：无新写的冷块由后台线程按分桶低速轮转清扫，剔除死编号、触发溢出回缩并删除过期空行。
@@ -169,33 +169,34 @@ Router 请求 (layout_id, 候选实例列表, 逻辑块哈希序列)
 
 ### 5.1 实例目录（`include/kvcm_index/instance_directory.h`）
 
-- **不可变快照与线程本地缓存**：注册、注销或清理墓碑时，在写互斥锁内浅拷贝构造新 `Snapshot`，通过 `std::atomic_store_explicit(..., release)` 发布，并递增独立 64 B 缓存行对齐的 `epoch_`。读写热路径通过 `thread_local_snapshot()` 以 `(dir_id_, epoch_)` 缓存 `std::shared_ptr<const Snapshot>`，稳态查询只需一次 `epoch_.load(acquire)`，无跨核锁竞争与引用计数争抢。单调递增的 `dir_id_` 隔离不同 `InstanceDirectory` 实例生命周期；线程退出时自动释放 `shared_ptr`。
+- **不可变快照与线程本地缓存**：注册、注销或清理墓碑时，在写互斥锁内深拷贝构造新 `Snapshot`，通过 `std::atomic_store_explicit(..., release)` 发布，并递增独立 64 B 缓存行对齐的 `epoch_`。内部热路径通过 `(dir_id_, epoch_)` 线程本地缓存复用 `std::shared_ptr<const Snapshot>`，外部通过 `with_snapshot` 作用域回调或 `snapshot()` 持有安全副本；稳态查询只需一次 `epoch_.load(acquire)`，无跨核锁竞争与引用计数争抢。`by_name` 支持透明 `std::string_view` 查找，热路径不分配 `std::string`。
+- **墓碑保留与退役拦截**：实例注销或同名称换代时记录退役 `(inst_id, instance_name, incarnation, expire_sec)`；在 `tombstone_ttl_sec` 窗口内拒绝同 `(instance_name, incarnation)` 的迟到重注册；配置 `--tombstone-ttl 0` 时不写入墓碑。
 - **滑窗位图 `is_live(inst_id)`**：构建 `Snapshot` 时计算在线编号区间 `[min_live_id, max_live_id]`，跨度 `<= 1,048,576`（`<= 128 KiB`）时物化为 `std::vector<uint64_t>` 位图，热路径判活只需两次整数比较与一次位测试；超大跨度自动回退 `live_set` 哈希表。
-- **高水位持久化**：配置 `--high-water-path` 后，每次分配新 `inst_id` 通过 `.tmp` + `fsync` + `rename` 原子落盘 `next_inst_id` 与 `manager_epoch`，索引进程重启后续增编号。
+- **高水位持久化**：配置 `--high-water-path` 后，每次分配新 `inst_id` 通过 `.tmp` + `fsync` + `fclose` 检查 + `rename` + 父目录 `fsync` 原子落盘 `next_inst_id` 与 `manager_epoch`；启动加载时仅在文件不存在（`ENOENT`）时从 `1` 初始化，遇到权限/I/O 错误或格式损坏直接拒绝启动。
 
 ### 5.2 块状态表与 32 B `ChunkRow`（`include/kvcm_index/chunk_table.h`）
 
-- **分桶平铺哈希**：默认 `256` 桶（支持任意 2 的幂），每桶配备 64 B 缓存行对齐的 `std::shared_mutex` 与 `ankerl::unordered_dense::map<Digest32, ChunkRow, Digest32Hash>`。
+- **分桶平铺哈希**：默认 `256` 桶（支持 `[1, 65536]` 内任意 2 的幂），每桶配备 64 B 缓存行对齐的 `std::shared_mutex` 与 `ankerl::unordered_dense::map<Digest32, ChunkRow, Digest32Hash>`。
 - **免二次散列**：`Digest32` 为 SHA-256 摘要，前 8 B 通过 `using is_avalanching = void;` 直接作为 `unordered_dense` 桶内哈希，次 8 B（偏移 `8..15`）用于分桶路由，两个 64 位字统计独立。
-- **32 B RAII `ChunkRow`（`Key 32 B + Value 32 B = 64 B`，占 1 条缓存行，零裸指针分配）**：
+- **32 B `ChunkRow`（`Key 32 B + Value 32 B = 64 B`，占 1 条缓存行）**：
 
 ```text
 Offset  Size  Field           Semantics
 0      16 B   inline_ids[4]   内联槽位：行内直存最多 4 个 uint32_t inst_id（无堆分配）
 16      8 B   overflow        std::unique_ptr<std::vector<uint32_t>>（活副本 > 4 时托管堆上有序集合；<= 4 时为空）
-24      4 B   deadline_sec    单调秒级 TTL（0 = 永不过期，>=1 = 到期单调秒）
+24      4 B   deadline_sec    单调秒级 TTL（0 = 永不过期，>=1 = 到期单调秒，64 位饱和加法防回绕）
 28      1 B   revision        内部修订号（写/失效/移除递增，用于后台清理版本校验）
 29      1 B   state_len       低 4 位 inline_len (0..4)，高 4 位 pool_state (0=Unknown, 1=Absent, 2=Present)
 30      1 B   media           位掩码：bit0=disk/3FS, bit1=local_disk, bit2=nof
-31      1 B   referenced      1 B mutable 原子 Clock 访问标记（读路径无竞争置位，无 const_cast）
+31      1 B   referenced      1 B mutable 原子 Clock 访问标记（读路径无竞争置位）
 ```
 
 - **内联与溢出自动回缩**：
   - **内联态（`overflow == nullptr`，`inline_len <= 4`）**：写操作单趟扫描 4 槽，顺路剔除已下线 `inst_id` 并就地覆写空槽；仅当 4 个已有槽全在线且写入第 5 个在线实例时分配 `std::unique_ptr<std::vector<uint32_t>>`（初预留 8 槽，按升序维护）。
-  - **溢出回缩**：写时顺路压实、`batch_invalidate_instance`、`batch_remove_pool` 或后台清理后，存活 `inst_id` 数量 `<= 4` 时将元素搬回 `inline_ids[4]` 并通过 `overflow.reset()` 由 RAII 释放堆容器；`ChunkRow` 采用默认析构与默认移动语义，不手写裸指针内存管理。
-- **分桶 Clock 淘汰**：基于 `ankerl::unordered_dense::map::values()` 连续数组实现，无额外链表指针开销；分桶达到 `max_per_shard` 时沿 `clock_hand` 优先回收过期或无活副本的行，再按二次机会（清 `referenced`）淘汰冷块。
+  - **溢出回缩**：写时顺路压实、`batch_invalidate_instance`、`batch_remove_pool` 或后台清理后，存活 `inst_id` 数量 `<= 4` 时将元素搬回 `inline_ids[4]` 并调用 `overflow.reset()` 释放堆容器。
+- **分桶 Clock 淘汰与负缓存保护**：基于 `ankerl::unordered_dense::map::values()` 连续数组实现，无额外链表指针开销；分桶达到 `max_per_shard` 时沿 `clock_hand` 优先回收过期或无活副本且无有效负缓存的行，再按二次机会（清 `referenced`）淘汰冷块。未过期的 `kAbsent` 负缓存行（`deadline_sec > now_sec`）受保护，到期后再由淘汰或后台清理回收。
 - **后台分桶轮转清理**：
-  - 读锁扫描阶段：后台线程每次按 `shared_lock` 扫描小批数据（默认 `64` 行），记录含死编号或过期的脏行 `(digest, expected_revision)`；干净分桶全程不加写锁。
+  - 读锁扫描阶段：后台线程每次按 `shared_lock` 扫描小批数据（默认 `64` 行），记录含死编号、已过期或可回收空行的脏行 `(digest, expected_revision)`；干净分桶全程不加写锁。
   - 写锁清理阶段：仅对存在脏行的分桶加 `unique_lock`，核对 `row.revision == expected_revision` 后执行死号剔除、溢出回缩或空行删除；并发新写导致 `revision` 变化时自动跳过，避免误删。
 
 ### 5.3 并发控制要点
@@ -208,7 +209,7 @@ Offset  Size  Field           Semantics
 
 ## 6. HTTP/1.1 JSON 接口
 
-服务基于 `cpp-httplib` 与 `nlohmann/json` 实现多线程 HTTP/1.1 接口，启用 `TCP_NODELAY` 与 Keep-Alive。所有接收 `incarnation`（含兼容别名 `generation`）、`instance_name`、`instance_id` 字段的端点均严格校验 JSON 字符串类型，遇到非字符串且非 `null` 的值返回 HTTP `400` 及错误信息。
+服务基于 `cpp-httplib` 与 `nlohmann/json` 实现多线程 HTTP/1.1 接口，启用 `TCP_NODELAY`、Keep-Alive、请求体上限（默认 `16 MiB`）与线程池队列上限（默认 `4096`）。所有接口严格校验 JSON 字段类型与无符号范围（包括 `incarnation`/`generation`、`instance_name`/`instance_id`、`ttl_sec`、`media <= 7`、`num_shards ∈ [1, 65536]` 且为 2 的幂、`max_chunks >= 0`）；`/instances/register` 要求 `incarnation` 为非空字符串。参数与 JSON 格式错误返回 HTTP `400`，服务端 I/O 或内部异常返回 HTTP `500`。
 
 | 分类 | 端点 | 核心入参 | 核心响应 |
 |---|---|---|---|
@@ -233,7 +234,7 @@ Offset  Size  Field           Semantics
 ## 7. 协议兼容基线
 
 1. **vLLM 0.30.0 链式 SHA-256 哈希**：
-   - `VllmChainHasher` 精确复刻 CPython `pickle protocol 5`（含 `PROTO 5`、`FRAME`、`SHORT_BINUNICODE`/`BINUNICODE`、`SHORT_BINBYTES`、`BININT1/BININT2/BININT/LONG1`、`EMPTY_TUPLE`/`TUPLE1..3`/`MARK..TUPLE`、`MEMOIZE`），结合 OpenSSL `EVP_MD_CTX` SHA-256（支持 x86_64 SHA-NI 与 aarch64 ARMv8 Crypto 硬件指令）。
+   - `VllmChainHasher` 复刻 CPython `pickle protocol 5`（含 `PROTO 5`、`FRAME`、`SHORT_BINUNICODE`/`BINUNICODE(0x58)` 及 `>= 64 KiB` 独立字符串省略 `FRAME` 规则、`SHORT_BINBYTES`、`BININT1/BININT2/BININT/LONG1`、`EMPTY_TUPLE`/`TUPLE1..3`/`MARK..TUPLE`、`MEMOIZE`），结合 OpenSSL `EVP_MD_CTX` SHA-256（支持 x86_64 SHA-NI 与 aarch64 ARMv8 Crypto 硬件指令）；当前支持纯文本块（三元组 `(parent, tuple(chunk), extra_keys)` 中 `extra_keys` 固定为 `None`，不含多模态或 LoRA 附加键）。
    - 在 OpenSSL 3.0+ 环境下通过进程级 RAII 单例缓存 `EVP_MD_fetch(nullptr, "SHA256", nullptr)`（退出时 `EVP_MD_free` 释放；OpenSSL 1.1.x 回退 `EVP_sha256()`），避免高频哈希路径重复查询 provider。
    - 默认 `hash_seed="vllm-none-hash"`（对应未设 `PYTHONHASHSEED`），同时支持 `"0"`（对应 `PYTHONHASHSEED=0`）。
    - 对 `range(256)`、`block_size=128` 的两块摘要与 vLLM 0.30.0 / vllm-ascend 0.30.0 逐字节一致（已纳入单元测试门禁）：
@@ -265,7 +266,7 @@ Offset  Size  Field           Semantics
 | **HTTP `POST /batch_mark_ready (32)`** | 8 并发 / 32 并发 | `61,717 req/s`（P99 `0.160 ms`）/ `242,526 req/s`（776 万块/秒，P99 `0.166 ms`） |
 | **动态扩缩 + 重启 ABA + 后台清理压测** | 4 读 + 1 写并发 | `641,707` 次查询，`45,600` 次过期写拦截，`0` ABA 违规，`4,096` 溢出块 100% 自动回缩内联 |
 
-x86_64 CI 环境（4 vCPU）同步验证 Release、ASan+UBSan、TSan 三套构建与 `ctest` 11/11 全通（零泄漏、零数据竞争），100 万块净增 RSS 为 `84.35 MiB`（`88.45 B/块`）。
+x86_64 CI 环境（4 vCPU）同步验证 Release、ASan+UBSan、TSan 三套 `-Werror` 构建与 `ctest` 12/12 全通（零泄漏、零数据竞争），100 万块净增 RSS 为 `84.35 MiB`（`88.45 B/块`）。
 
 ### 8.2 构建与压测
 

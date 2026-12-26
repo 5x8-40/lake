@@ -64,7 +64,7 @@ jobs:
           if echo "$files" | grep -qE '^kvcm/demo/'; then
             kvcm_demo=true
           fi
-          if echo "$files" | grep -qE '^kvcm/cpp/index/'; then
+          if echo "$files" | grep -vE '^kvcm/cpp/index/README\.md$' | grep -qE '^kvcm/cpp/index/|^\.gitmodules$'; then
             kvcm_cpp_index=true
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"

@@ -34,7 +34,6 @@ class VllmChainHasher {
 
  private:
   Digest32 parent_;
-  void* md_ctx_ = nullptr;  // borrowed thread-local EVP_MD_CTX*
   std::vector<uint8_t> scratch_;
 };
 

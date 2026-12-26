@@ -8,7 +8,7 @@
 |---|---|
 | `include/kvcm_index/types.h` | `Digest32`、状态枚举、`ClockRef`（`mutable std::atomic<uint8_t>`）、请求/统计结构体 |
 | `include/kvcm_index/instance_directory.h`、`src/instance_directory.cpp` | `InstanceDirectory`（不可变快照、线程本地 `(dir_id, epoch)` 缓存、滑窗位图、墓碑与高水位持久化） |
-| `include/kvcm_index/chunk_table.h`、`src/chunk_table.cpp` | 32 B RAII `ChunkRow`（4 槽内联 + `unique_ptr<vector<uint32_t>>` 溢出回缩）、256 分桶哈希表、Clock 淘汰与后台轮转清理 |
+| `include/kvcm_index/chunk_table.h`、`src/chunk_table.cpp` | 32 B `ChunkRow`（4 槽内联 + `unique_ptr<vector<uint32_t>>` 溢出回缩）、256 分桶哈希表、Clock 淘汰、负缓存保护与后台轮转清理 |
 | `include/kvcm_index/hasher.h`、`src/hasher.cpp` | `VllmChainHasher`（vLLM 0.30.0 `pickle protocol 5` + OpenSSL EVP SHA-256） |
 | `include/kvcm_index/index_engine.h`、`src/index_engine.cpp` | `IndexEngine`（内置 `layout_id -> ChunkTable` 映射、前缀查询引擎、4 个批量写删入口与后台 GC 调度） |
 | `include/kvcm_index/http_server.h`、`src/http_server.cpp`、`src/main.cpp` | 多线程 HTTP/1.1 JSON 接口与服务入口 |

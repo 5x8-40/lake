@@ -118,7 +118,9 @@ class IndexEngine {
   Config cfg_;
   InstanceDirectory directory_;
   mutable std::shared_mutex layouts_mu_;
-  ankerl::unordered_dense::map<std::string, std::shared_ptr<ChunkTable>> layouts_;
+  ankerl::unordered_dense::map<std::string, std::shared_ptr<ChunkTable>, StringViewHash,
+                               std::equal_to<>>
+      layouts_;
 
   std::atomic<bool> stop_gc_{false};
   std::mutex gc_mu_;

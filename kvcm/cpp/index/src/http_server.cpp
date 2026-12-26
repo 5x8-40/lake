@@ -1,5 +1,6 @@
 #include "kvcm_index/http_server.h"
 
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -13,9 +14,12 @@ namespace {
 
 using json = nlohmann::json;
 
+constexpr uint32_t kMaxMediaMask = kMediaDisk | kMediaLocalDisk | kMediaNof;
+
 void send_json(httplib::Response& res, int status, const json& body) {
   res.status = status;
-  res.set_content(body.dump(), "application/json");
+  res.set_content(body.dump(-1, ' ', false, json::error_handler_t::replace),
+                  "application/json");
 }
 
 template <typename Fn>
@@ -23,9 +27,17 @@ void post_json(httplib::Server& srv, const char* path, Fn&& handler) {
   srv.Post(path, [fn = std::forward<Fn>(handler)](const httplib::Request& req,
                                                   httplib::Response& res) {
     try {
-      send_json(res, 200, fn(json::parse(req.body)));
-    } catch (const std::exception& e) {
+      const auto parsed = json::parse(req.body);
+      if (!parsed.is_object()) {
+        throw std::invalid_argument("request body must be a JSON object");
+      }
+      send_json(res, 200, fn(parsed));
+    } catch (const json::exception& e) {
       send_json(res, 400, json{{"error", e.what()}});
+    } catch (const std::invalid_argument& e) {
+      send_json(res, 400, json{{"error", e.what()}});
+    } catch (const std::exception& e) {
+      send_json(res, 500, json{{"error", e.what()}});
     }
   });
 }
@@ -40,6 +52,47 @@ std::string get_optional_string(const json& obj, const char* key, const char* al
   return {};
 }
 
+bool get_optional_bool(const json& obj, const char* key, bool default_val) {
+  if (!obj.contains(key) || obj[key].is_null()) return default_val;
+  if (!obj[key].is_boolean()) {
+    throw std::invalid_argument(std::string(key) + " must be a boolean");
+  }
+  return obj[key].get<bool>();
+}
+
+uint64_t parse_strict_unsigned(const json& v, const char* key, uint64_t min_val,
+                               uint64_t max_val) {
+  if (v.is_boolean() || !v.is_number_integer()) {
+    throw std::invalid_argument(std::string(key) + " must be an integer");
+  }
+  uint64_t val = 0;
+  if (v.is_number_unsigned()) {
+    val = v.get<uint64_t>();
+  } else {
+    const int64_t s = v.get<int64_t>();
+    if (s < 0) throw std::invalid_argument(std::string(key) + " must be non-negative");
+    val = static_cast<uint64_t>(s);
+  }
+  if (val < min_val || val > max_val) {
+    throw std::invalid_argument(std::string(key) + " out of allowed range");
+  }
+  return val;
+}
+
+uint32_t get_optional_u32(const json& obj, const char* key, uint32_t default_val,
+                          uint32_t min_val = 0,
+                          uint32_t max_val = std::numeric_limits<uint32_t>::max()) {
+  if (!obj.contains(key) || obj[key].is_null()) return default_val;
+  return static_cast<uint32_t>(parse_strict_unsigned(obj[key], key, min_val, max_val));
+}
+
+size_t get_optional_size(const json& obj, const char* key, size_t default_val,
+                         size_t min_val = 0,
+                         size_t max_val = std::numeric_limits<size_t>::max()) {
+  if (!obj.contains(key) || obj[key].is_null()) return default_val;
+  return static_cast<size_t>(parse_strict_unsigned(obj[key], key, min_val, max_val));
+}
+
 std::string get_instance_name(const json& obj) {
   return get_optional_string(obj, "instance_name", "instance_id");
 }
@@ -49,16 +102,14 @@ std::string get_incarnation(const json& obj) {
 }
 
 std::string require_layout_id(const json& body) {
-  if (!body.contains("layout_id") || !body["layout_id"].is_string() ||
-      body["layout_id"].get_ref<const std::string&>().empty()) {
-    throw std::invalid_argument("layout_id is required");
-  }
-  return body["layout_id"].get<std::string>();
+  const std::string lid = get_optional_string(body, "layout_id");
+  if (lid.empty()) throw std::invalid_argument("layout_id is required");
+  return lid;
 }
 
 std::vector<CandidateInput> parse_candidates(const json& j) {
   std::vector<CandidateInput> out;
-  if (!j.contains("candidates")) return out;
+  if (!j.contains("candidates") || j["candidates"].is_null()) return out;
   if (!j["candidates"].is_array()) throw std::invalid_argument("candidates must be an array");
   out.reserve(j["candidates"].size());
   for (const auto& c : j["candidates"]) {
@@ -75,13 +126,11 @@ std::vector<CandidateInput> parse_candidates(const json& j) {
 template <typename ReqT>
 void parse_query_common(const json& body, ReqT& q) {
   q.layout_id = require_layout_id(body);
-  if (body.contains("decision_id") && body["decision_id"].is_string()) {
-    q.decision_id = body["decision_id"].get<std::string>();
-  }
-  q.include_ranges = body.value("include_ranges", true);
+  q.decision_id = get_optional_string(body, "decision_id");
+  q.include_ranges = get_optional_bool(body, "include_ranges", true);
   q.candidates = parse_candidates(body);
-  q.block_size_override = body.value("block_size", 0U);
-  q.hash_seed_override = body.value("hash_seed", std::string());
+  q.block_size_override = get_optional_u32(body, "block_size", 0U);
+  q.hash_seed_override = get_optional_string(body, "hash_seed");
 }
 
 std::vector<Digest32> parse_digests(const json& arr, const char* field_name) {
@@ -102,8 +151,8 @@ std::vector<Digest32> parse_digests(const json& arr, const char* field_name) {
 }
 
 PoolState parse_pool_state(const json& v) {
-  if (v.is_number_integer()) {
-    const int n = v.get<int>();
+  if (!v.is_boolean() && v.is_number_integer()) {
+    const int64_t n = v.get<int64_t>();
     if (n == 0) return PoolState::kUnknown;
     if (n == 1) return PoolState::kAbsent;
     if (n == 2) return PoolState::kPresent;
@@ -146,10 +195,16 @@ struct IndexHttpServer::Impl {
 IndexHttpServer::IndexHttpServer(IndexEngine& engine, HttpServerConfig cfg)
     : engine_(engine), cfg_(std::move(cfg)), impl_(std::make_unique<Impl>()) {
   const size_t n_threads = std::max<size_t>(1, cfg_.threads);
-  impl_->server.new_task_queue = [n_threads]() { return new httplib::ThreadPool(n_threads); };
+  const size_t max_queue = cfg_.max_queued_requests;
+  impl_->server.new_task_queue = [n_threads, max_queue]() {
+    return new httplib::ThreadPool(n_threads, max_queue);
+  };
   impl_->server.set_tcp_nodelay(true);
   impl_->server.set_keep_alive_max_count(cfg_.keep_alive_max_count);
   impl_->server.set_keep_alive_timeout(cfg_.keep_alive_timeout_sec);
+  if (cfg_.max_payload_bytes > 0) {
+    impl_->server.set_payload_max_length(cfg_.max_payload_bytes);
+  }
   register_routes();
 }
 
@@ -192,6 +247,7 @@ void IndexHttpServer::register_routes() {
     const std::string name = get_instance_name(body);
     const std::string inc = get_incarnation(body);
     if (name.empty()) throw std::invalid_argument("instance_name is required");
+    if (inc.empty()) throw std::invalid_argument("incarnation is required");
     const auto r = engine_.register_instance(name, inc);
     return json{{"instance_name", name}, {"incarnation", inc}, {"inst_id", r.inst_id},
                 {"replaced_inst_id", r.replaced_inst_id}, {"directory_epoch", r.directory_epoch},
@@ -207,10 +263,12 @@ void IndexHttpServer::register_routes() {
   });
 
   post_json(srv, "/layouts/register", [this](const json& body) {
-    LayoutConfig cfg{require_layout_id(body), body.value("model_id", std::string()),
-                     body.value("block_size", 128U),
-                     body.value("hash_seed", std::string("vllm-none-hash")),
-                     body.value("num_shards", size_t{256}), body.value("max_chunks", size_t{0})};
+    const std::string seed = get_optional_string(body, "hash_seed");
+    LayoutConfig cfg{require_layout_id(body), get_optional_string(body, "model_id"),
+                     get_optional_u32(body, "block_size", 128U, 1U),
+                     seed.empty() ? std::string("vllm-none-hash") : seed,
+                     get_optional_size(body, "num_shards", size_t{256}, 1U, kMaxShards),
+                     get_optional_size(body, "max_chunks", size_t{0})};
     const auto& c = engine_.register_layout(cfg)->config();
     return json{{"layout_id", c.layout_id}, {"model_id", c.model_id},
                 {"block_size", c.block_size}, {"hash_seed", c.hash_seed},
@@ -225,7 +283,9 @@ void IndexHttpServer::register_routes() {
     parse_query_common(body, q);
     q.token_ids.reserve(body["token_ids"].size());
     for (const auto& t : body["token_ids"]) {
-      if (!t.is_number_integer()) throw std::invalid_argument("token_ids must contain integers");
+      if (t.is_boolean() || !t.is_number_integer()) {
+        throw std::invalid_argument("token_ids must contain integers");
+      }
       q.token_ids.push_back(t.get<int64_t>());
     }
     return serialize_query_result(engine_.query_by_tokens(q));
@@ -243,11 +303,13 @@ void IndexHttpServer::register_routes() {
     uint32_t resolved_id = kEmptyInstId;
     const auto r = engine_.batch_mark_ready(
         require_layout_id(body), get_instance_name(body), get_incarnation(body),
-        body.value("inst_id", kEmptyInstId), parse_digests(body.at("digests"), "digests"),
-        static_cast<uint8_t>(body.value("media", 0U)), body.value("ttl_sec", 0U), &resolved_id);
+        get_optional_u32(body, "inst_id", kEmptyInstId),
+        parse_digests(body.at("digests"), "digests"),
+        static_cast<uint8_t>(get_optional_u32(body, "media", 0U, 0U, kMaxMediaMask)),
+        get_optional_u32(body, "ttl_sec", 0U), &resolved_id);
     return json{{"applied", r.applied}, {"skipped_dead", r.skipped_dead},
                 {"inst_id", resolved_id},
-                {"directory_epoch", engine_.directory().thread_local_snapshot().directory_epoch}};
+                {"directory_epoch", engine_.directory().directory_epoch()}};
   });
 
   post_json(srv, "/batch_apply_pool_status", [this](const json& body) {
@@ -256,12 +318,19 @@ void IndexHttpServer::register_routes() {
     std::vector<PoolStatusItem> items;
     items.reserve(items_json.size());
     for (const auto& it : items_json) {
-      auto d = Digest32::from_hex(it.at("digest").get_ref<const std::string&>());
+      if (!it.is_object()) throw std::invalid_argument("each item must be an object");
+      if (!it.contains("digest") || !it["digest"].is_string()) {
+        throw std::invalid_argument("item digest must be a 64-hex string");
+      }
+      auto d = Digest32::from_hex(it["digest"].get_ref<const std::string&>());
       if (!d.has_value()) throw std::invalid_argument("invalid digest in items");
-      PoolStatusItem psi{*d, parse_pool_state(it.at("pool_state")),
-                         static_cast<uint8_t>(it.value("media", 0U)), std::nullopt};
+      PoolStatusItem psi{
+          *d, parse_pool_state(it.at("pool_state")),
+          static_cast<uint8_t>(get_optional_u32(it, "media", 0U, 0U, kMaxMediaMask)),
+          std::nullopt};
       if (it.contains("ttl_sec") && !it["ttl_sec"].is_null()) {
-        psi.ttl_sec = it["ttl_sec"].get<uint32_t>();
+        psi.ttl_sec = static_cast<uint32_t>(parse_strict_unsigned(
+            it["ttl_sec"], "ttl_sec", 0U, std::numeric_limits<uint32_t>::max()));
       }
       items.push_back(psi);
     }
@@ -272,14 +341,15 @@ void IndexHttpServer::register_routes() {
   post_json(srv, "/batch_invalidate_instance", [this](const json& body) {
     const auto r = engine_.batch_invalidate_instance(
         require_layout_id(body), get_instance_name(body), get_incarnation(body),
-        body.value("inst_id", kEmptyInstId), parse_digests(body.at("digests"), "digests"));
+        get_optional_u32(body, "inst_id", kEmptyInstId),
+        parse_digests(body.at("digests"), "digests"));
     return json{{"updated", r.updated}, {"not_found", r.not_found}};
   });
 
   post_json(srv, "/batch_remove_pool", [this](const json& body) {
     const auto r = engine_.batch_remove_pool(
         require_layout_id(body), parse_digests(body.at("digests"), "digests"),
-        body.value("ttl_sec", 0U));
+        get_optional_u32(body, "ttl_sec", 0U));
     return json{{"removed", r.removed}, {"not_found", r.not_found}};
   });
 }

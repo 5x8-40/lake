@@ -2,11 +2,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,7 +27,7 @@ struct BenchConfig {
   size_t num_chunks = 1000000;
   size_t num_shards = 256;
   size_t num_instances = 8;
-  size_t blocks_per_req = 32;  // 32 * 128 = 4096 tokens (matches D8c §8.2)
+  size_t blocks_per_req = 32;  // 32 * 128 = 4096 tokens (matches D8c §8.1)
   uint32_t block_size = 128;
   size_t http_threads = 16;
   int duration_sec = 3;
@@ -263,39 +264,71 @@ void print_usage(const char* prog) {
 
 int main(int argc, char** argv) {
   BenchConfig cfg;
-  for (int i = 1; i < argc; ++i) {
-    const std::string arg = argv[i];
-    auto need_val = [&](const std::string& flag) -> std::string {
-      if (i + 1 >= argc) {
-        std::cerr << "Missing value for " << flag << "\n";
-        return {};
+  auto parse_u64 = [](const std::string& flag, const std::string& val, uint64_t min_v,
+                      uint64_t max_v) -> uint64_t {
+    if (val.empty()) throw std::invalid_argument("empty value for " + flag);
+    for (char c : val) {
+      if (c < '0' || c > '9') {
+        throw std::invalid_argument("invalid integer for " + flag + ": " + val);
       }
-      return argv[++i];
-    };
-    if (arg == "-h" || arg == "--help") {
-      print_usage(argv[0]);
-      return 0;
-    } else if (arg == "--chunks") {
-      cfg.num_chunks = static_cast<size_t>(std::stoull(need_val(arg)));
-    } else if (arg == "--shards") {
-      cfg.num_shards = static_cast<size_t>(std::stoull(need_val(arg)));
-    } else if (arg == "--instances") {
-      cfg.num_instances = static_cast<size_t>(std::stoull(need_val(arg)));
-    } else if (arg == "--blocks-per-req") {
-      cfg.blocks_per_req = static_cast<size_t>(std::stoull(need_val(arg)));
-    } else if (arg == "--http-threads") {
-      cfg.http_threads = static_cast<size_t>(std::stoull(need_val(arg)));
-    } else if (arg == "--duration-sec") {
-      cfg.duration_sec = std::stoi(need_val(arg));
-    } else if (arg == "--concurrencies") {
-      cfg.concurrencies = parse_csv_ints(need_val(arg));
-    } else if (arg == "--mode") {
-      cfg.mode = need_val(arg);
-    } else {
-      std::cerr << "Unknown arg: " << arg << "\n";
-      print_usage(argv[0]);
-      return 2;
     }
+    size_t pos = 0;
+    const unsigned long long parsed = std::stoull(val, &pos, 10);
+    if (pos != val.size() || parsed < min_v || parsed > max_v) {
+      throw std::invalid_argument("value out of range for " + flag + ": " + val);
+    }
+    return static_cast<uint64_t>(parsed);
+  };
+  try {
+    for (int i = 1; i < argc; ++i) {
+      const std::string arg = argv[i];
+      auto need_val = [&](const std::string& flag) -> std::string {
+        if (i + 1 >= argc) throw std::invalid_argument("missing value for " + flag);
+        return argv[++i];
+      };
+      if (arg == "-h" || arg == "--help") {
+        print_usage(argv[0]);
+        return 0;
+      } else if (arg == "--chunks") {
+        cfg.num_chunks = static_cast<size_t>(
+            parse_u64(arg, need_val(arg), 1, std::numeric_limits<size_t>::max()));
+      } else if (arg == "--shards") {
+        cfg.num_shards = static_cast<size_t>(parse_u64(arg, need_val(arg), 1, kMaxShards));
+        if ((cfg.num_shards & (cfg.num_shards - 1)) != 0) {
+          throw std::invalid_argument("--shards must be a power of 2");
+        }
+      } else if (arg == "--instances") {
+        cfg.num_instances = static_cast<size_t>(parse_u64(arg, need_val(arg), 1, 1000000));
+      } else if (arg == "--blocks-per-req") {
+        cfg.blocks_per_req = static_cast<size_t>(parse_u64(arg, need_val(arg), 1, 1000000));
+      } else if (arg == "--http-threads") {
+        cfg.http_threads = static_cast<size_t>(parse_u64(arg, need_val(arg), 1, 4096));
+      } else if (arg == "--duration-sec") {
+        cfg.duration_sec = static_cast<int>(parse_u64(arg, need_val(arg), 1, 86400));
+      } else if (arg == "--concurrencies") {
+        cfg.concurrencies = parse_csv_ints(need_val(arg));
+        if (cfg.concurrencies.empty()) {
+          throw std::invalid_argument("--concurrencies must not be empty");
+        }
+        for (int c : cfg.concurrencies) {
+          if (c < 1 || c > 4096) {
+            throw std::invalid_argument("concurrency must be in [1, 4096]");
+          }
+        }
+      } else if (arg == "--mode") {
+        cfg.mode = need_val(arg);
+        if (cfg.mode != "all" && cfg.mode != "rss" && cfg.mode != "engine" &&
+            cfg.mode != "http" && cfg.mode != "churn") {
+          throw std::invalid_argument("invalid --mode: " + cfg.mode);
+        }
+      } else {
+        throw std::invalid_argument("unknown arg: " + arg);
+      }
+    }
+  } catch (const std::exception& e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    print_usage(argv[0]);
+    return 2;
   }
 
   std::cout << "=== KVCM C++ Shared-Pool Index Benchmark ===\n"

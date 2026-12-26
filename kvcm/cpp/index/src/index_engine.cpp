@@ -186,7 +186,10 @@ IndexEngine::IndexEngine(Config cfg)
 }
 
 IndexEngine::~IndexEngine() {
-  stop_gc_.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(gc_mu_);
+    stop_gc_.store(true, std::memory_order_release);
+  }
   gc_cv_.notify_all();
   if (gc_thread_.joinable()) gc_thread_.join();
 }
@@ -216,19 +219,21 @@ InstanceDirectory::UnregisterResult IndexEngine::unregister_instance(
 std::shared_ptr<ChunkTable> IndexEngine::register_layout(const LayoutConfig& cfg) {
   if (cfg.layout_id.empty()) throw std::invalid_argument("layout_id must not be empty");
   if (cfg.block_size == 0) throw std::invalid_argument("block_size must be > 0");
-  std::unique_lock<std::shared_mutex> lock(layouts_mu_);
-  auto it = layouts_.find(cfg.layout_id);
-  if (it != layouts_.end()) {
-    const auto& existing = it->second->config();
-    if (existing.block_size != cfg.block_size || existing.hash_seed != cfg.hash_seed) {
-      throw std::invalid_argument("layout_id already registered with conflicting config: " +
-                                  cfg.layout_id);
-    }
-    return it->second;
-  }
   LayoutConfig normalized = cfg;
   if (normalized.num_shards == 0) normalized.num_shards = cfg_.layout_defaults.num_shards;
   if (normalized.hash_seed.empty()) normalized.hash_seed = cfg_.layout_defaults.hash_seed;
+
+  std::unique_lock<std::shared_mutex> lock(layouts_mu_);
+  auto it = layouts_.find(normalized.layout_id);
+  if (it != layouts_.end()) {
+    const auto& existing = it->second->config();
+    if (existing.block_size != normalized.block_size ||
+        existing.hash_seed != normalized.hash_seed) {
+      throw std::invalid_argument("layout_id already registered with conflicting config: " +
+                                  normalized.layout_id);
+    }
+    return it->second;
+  }
   auto table = std::make_shared<ChunkTable>(std::move(normalized));
   layouts_.emplace(cfg.layout_id, table);
   return table;
@@ -236,7 +241,7 @@ std::shared_ptr<ChunkTable> IndexEngine::register_layout(const LayoutConfig& cfg
 
 std::shared_ptr<ChunkTable> IndexEngine::find_layout(std::string_view layout_id) const {
   std::shared_lock<std::shared_mutex> lock(layouts_mu_);
-  auto it = layouts_.find(std::string(layout_id));
+  auto it = layouts_.find(layout_id);
   return (it == layouts_.end()) ? nullptr : it->second;
 }
 
@@ -246,9 +251,9 @@ std::shared_ptr<ChunkTable> IndexEngine::get_or_create_layout(std::string_view l
   if (!cfg_.layout_defaults.auto_create) return nullptr;
 
   std::unique_lock<std::shared_mutex> lock(layouts_mu_);
-  const std::string key(layout_id);
-  auto it = layouts_.find(key);
+  auto it = layouts_.find(layout_id);
   if (it != layouts_.end()) return it->second;
+  const std::string key(layout_id);
   LayoutConfig cfg{key, {}, cfg_.layout_defaults.block_size, cfg_.layout_defaults.hash_seed,
                    cfg_.layout_defaults.num_shards, cfg_.layout_defaults.max_chunks};
   auto table = std::make_shared<ChunkTable>(std::move(cfg));
@@ -266,7 +271,7 @@ std::vector<std::shared_ptr<ChunkTable>> IndexEngine::list_tables() const {
 
 QueryResult IndexEngine::query_by_hash(const QueryByHashRequest& req,
                                        uint32_t now_sec) const {
-  const auto& snap = directory_.thread_local_snapshot();
+  const auto& snap = directory_.borrow_tls_snapshot();
   auto table = find_layout(req.layout_id);
   const uint32_t block_size =
       table ? table->config().block_size
@@ -282,7 +287,7 @@ QueryResult IndexEngine::query_by_hash(const QueryByHashRequest& req,
 
 QueryResult IndexEngine::query_by_tokens(const QueryByTokensRequest& req,
                                          uint32_t now_sec) const {
-  const auto& snap = directory_.thread_local_snapshot();
+  const auto& snap = directory_.borrow_tls_snapshot();
   auto table = find_layout(req.layout_id);
   const uint32_t block_size =
       table ? table->config().block_size
@@ -333,7 +338,7 @@ ChunkTable::BatchReadyResult IndexEngine::batch_mark_ready(
     const std::vector<Digest32>& digests, uint8_t media, uint32_t ttl_sec,
     uint32_t* out_resolved_inst_id, uint32_t now_sec) {
   const uint32_t resolved = resolve_write_inst_id(
-      directory_.thread_local_snapshot(), instance_name, incarnation, inst_id);
+      directory_.borrow_tls_snapshot(), instance_name, incarnation, inst_id);
   if (out_resolved_inst_id) *out_resolved_inst_id = resolved;
   if (resolved == kEmptyInstId) return {0, digests.size()};
 
@@ -358,9 +363,18 @@ ChunkTable::BatchInvalidateResult IndexEngine::batch_invalidate_instance(
     const std::vector<Digest32>& digests) {
   auto table = find_layout(layout_id);
   if (!table) return {0, digests.size()};
+  const auto& snap = directory_.borrow_tls_snapshot();
   uint32_t resolved = inst_id;
-  if (resolved == kEmptyInstId && !instance_name.empty()) {
-    directory_.thread_local_snapshot().resolve_candidate(instance_name, incarnation, resolved);
+  if (!instance_name.empty()) {
+    uint32_t by_name_id = kEmptyInstId;
+    if (snap.resolve_candidate(instance_name, incarnation, by_name_id) !=
+        CandidateStatus::kOk) {
+      return {0, digests.size()};
+    }
+    if (resolved != kEmptyInstId && resolved != by_name_id) {
+      return {0, digests.size()};
+    }
+    resolved = by_name_id;
   }
   if (resolved == kEmptyInstId) return {0, digests.size()};
   return table->batch_invalidate_instance(resolved, digests);
@@ -386,7 +400,7 @@ ChunkTable::GcStepResult IndexEngine::run_gc_step(size_t batch_size, uint32_t no
 EngineStats IndexEngine::stats() const {
   EngineStats out;
   {
-    const auto& snap = directory_.thread_local_snapshot();
+    const auto& snap = directory_.borrow_tls_snapshot();
     out.live_instances = snap.live_set.size();
     out.tombstones = snap.tombstones.size();
     out.next_inst_id = snap.next_inst_id;
