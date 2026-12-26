@@ -1,17 +1,25 @@
-# KVCM C++ Shared-Pool Index (`kvcm/cpp/index`)
+# KVCM 共享池管理面 C++ 前缀索引（`kvcm/cpp/index`）
 
-Commercial-grade, de-sharded, three-table management-plane KV prefix index written in C++17 (aligned with Alibaba Tair KVCM's flat sharded table + inline/overflow compaction + zero-reverse-index background CAS GC design).
+面向 Router 选路的内存前缀命中索引服务（C++17 实现），负责回答候选实例在共享池中的逻辑块本地命中长度、池内可拼齐长度及缺失块区间。详细设计见 [`../../design/D8c-shared-pool-index.md`](../../design/D8c-shared-pool-index.md)。
 
-## Dependencies
+## 依赖说明
 
-- C++17 compiler (`g++ >= 9` or `clang++ >= 12`), CMake `>= 3.16`
-- OpenSSL crypto (`libssl-dev` on Debian/Ubuntu or `openssl-devel` on openEuler/RHEL) — automatically uses SHA-NI (`x86_64`) or ARMv8 Crypto Extensions (`aarch64` / Kunpeng 920)
-- Three MIT header-only `git submodule`s pinned under `kvcm/cpp/index/third_party/`:
-  - `unordered_dense` (`v4.5.0`)
-  - `cpp-httplib` (`v0.18.3`)
-  - `json` (`v3.11.3`)
+### 编译环境
 
-Initialize only these three lightweight submodules before building (no need to pull large reference repos under root `3rdparty/`):
+- C++17 编译器（`g++ >= 9` 或 `clang++ >= 12`）、CMake `>= 3.16`
+- OpenSSL 加密库（Debian/Ubuntu 安装 `libssl-dev`，openEuler/RHEL 安装 `openssl-devel`），自动启用 x86_64 SHA-NI 或 aarch64 ARMv8 Crypto 硬件指令
+
+### 第三方依赖（Git Submodule）
+
+`kvcm/cpp/index/third_party/` 下以 `git submodule` 锁定 3 个 MIT 许可单头文件库（与仓根 `3rdparty/` 独立）：
+
+| 库 | Submodule 路径 | 头文件目录 | 锁定版本 | 许可 | 上游仓库 |
+|---|---|---|---|---|---|
+| `ankerl::unordered_dense` | `kvcm/cpp/index/third_party/unordered_dense` | `unordered_dense/include` | `v4.5.0` | MIT | https://github.com/martinus/unordered_dense |
+| `cpp-httplib` | `kvcm/cpp/index/third_party/cpp-httplib` | `cpp-httplib` | `v0.18.3` | MIT | https://github.com/yhirose/cpp-httplib |
+| `nlohmann/json` | `kvcm/cpp/index/third_party/json` | `json/single_include` | `v3.11.3` | MIT | https://github.com/nlohmann/json |
+
+编译前按路径浅初始化这 3 个 submodule 即可（无需拉取仓根 `3rdparty/` 下的大型参考仓库）：
 
 ```bash
 git submodule update --init --depth 1 \
@@ -20,12 +28,14 @@ git submodule update --init --depth 1 \
   kvcm/cpp/index/third_party/json
 ```
 
-Pass `-DKVCM_USE_SYSTEM_DEPS=ON` to prefer system `nlohmann_json`.
+如需优先使用系统安装的 `nlohmann_json`，可在 CMake 配置时附加 `-DKVCM_USE_SYSTEM_DEPS=ON`。
 
-## Build & Test (x86_64 and Kunpeng 920 aarch64)
+## 编译与测试
+
+支持 `x86_64` 与昇腾 Kunpeng 920 `aarch64`：
 
 ```bash
-# Release build + unit/integration/vLLM-0.30.0 parity tests
+# Release 构建 + 单元/集成/vLLM 0.30.0 哈希对拍测试
 cmake -S kvcm/cpp/index -B /tmp/kvcm-index-release -DCMAKE_BUILD_TYPE=Release
 cmake --build /tmp/kvcm-index-release -j"$(nproc)"
 ctest --test-dir /tmp/kvcm-index-release --output-on-failure
@@ -41,7 +51,7 @@ cmake --build /tmp/kvcm-index-tsan -j"$(nproc)"
 ctest --test-dir /tmp/kvcm-index-tsan --output-on-failure
 ```
 
-## Run Server
+## 启动服务
 
 ```bash
 /tmp/kvcm-index-release/kvcm_index_server \
@@ -49,7 +59,9 @@ ctest --test-dir /tmp/kvcm-index-tsan --output-on-failure
   --high-water-path /var/lib/kvcm/inst_id_hw.txt
 ```
 
-## Run 1M-Chunk Benchmark (RSS + 1c..32c Read/Write QPS/P99 + ABA Churn)
+## 运行 100 万块基准测试
+
+覆盖 100 万块内存占用（RSS）、1c–32c 读写吞吐与 P99 尾延迟、动态扩缩与实例重启 ABA 并发测试：
 
 ```bash
 /tmp/kvcm-index-release/kvcm_index_bench \
