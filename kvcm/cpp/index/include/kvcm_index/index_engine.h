@@ -15,6 +15,7 @@
 #include "ankerl/unordered_dense.h"
 #include "kvcm_index/chunk_table.h"
 #include "kvcm_index/instance_directory.h"
+#include "kvcm_index/session_table.h"
 #include "kvcm_index/types.h"
 
 namespace kvcm::index {
@@ -27,6 +28,7 @@ struct QueryByHashRequest {
   std::vector<Digest32> seq_hashes;
   uint32_t block_size_override = 0;
   std::string hash_seed_override;
+  std::string session_id;
 };
 
 struct QueryByTokensRequest {
@@ -37,10 +39,11 @@ struct QueryByTokensRequest {
   std::vector<int64_t> token_ids;
   uint32_t block_size_override = 0;
   std::string hash_seed_override;
+  std::string session_id;
 };
 
-// Management-plane prefix index engine holding InstanceDirectory and per-layout
-// ChunkTables (PD heterogeneous TP ratios share the same logical layout_id).
+// Unified KVT management-plane index engine holding InstanceDirectory,
+// per-layout ChunkTables, and the peer SessionTable.
 class IndexEngine {
  public:
   struct LayoutDefaults {
@@ -54,9 +57,27 @@ class IndexEngine {
   struct Config {
     InstanceDirectory::Config directory;
     LayoutDefaults layout_defaults;
+    SessionTable::Config sessions;
     bool enable_background_gc = true;
     uint32_t gc_interval_ms = 50;
     size_t gc_batch_size = 64;
+  };
+
+  struct SessionUpsertResult {
+    bool stored = false;
+    bool created = false;
+    bool expired_immediately = false;
+    uint32_t last_inst_id = kEmptyInstId;
+    bool last_instance_live = false;
+    uint32_t expires_at_sec = 0;
+    uint32_t updated_at_sec = 0;
+    uint64_t directory_epoch = 0;
+  };
+
+  struct SessionGetResult {
+    std::optional<SessionRecord> record;
+    bool last_instance_live = false;
+    uint64_t directory_epoch = 0;
   };
 
   IndexEngine();
@@ -104,11 +125,19 @@ class IndexEngine {
                                                   uint32_t ttl_sec = 0,
                                                   uint32_t now_sec = 0);
 
+  SessionUpsertResult upsert_session(SessionTable::UpsertInput input,
+                                     uint32_t now_sec = 0);
+  SessionGetResult get_session(std::string_view session_id,
+                               uint32_t now_sec = 0) const;
+  bool delete_session(std::string_view session_id, uint32_t now_sec = 0);
+
   ChunkTable::GcStepResult run_gc_step(size_t batch_size = 64, uint32_t now_sec = 0);
   EngineStats stats() const;
 
   InstanceDirectory& directory() noexcept { return directory_; }
   const InstanceDirectory& directory() const noexcept { return directory_; }
+  SessionTable& sessions() noexcept { return sessions_; }
+  const SessionTable& sessions() const noexcept { return sessions_; }
 
  private:
   std::shared_ptr<ChunkTable> get_or_create_layout(std::string_view layout_id);
@@ -117,6 +146,7 @@ class IndexEngine {
 
   Config cfg_;
   InstanceDirectory directory_;
+  SessionTable sessions_;
   mutable std::shared_mutex layouts_mu_;
   ankerl::unordered_dense::map<std::string, std::shared_ptr<ChunkTable>, StringViewHash,
                                std::equal_to<>>

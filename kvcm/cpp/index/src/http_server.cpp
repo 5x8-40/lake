@@ -1,5 +1,6 @@
 #include "kvcm_index/http_server.h"
 
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,10 @@ namespace {
 using json = nlohmann::json;
 
 constexpr uint32_t kMaxMediaMask = kMediaDisk | kMediaLocalDisk | kMediaNof;
+
+struct NotFoundError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 
 void send_json(httplib::Response& res, int status, const json& body) {
   res.status = status;
@@ -36,6 +41,8 @@ void post_json(httplib::Server& srv, const char* path, Fn&& handler) {
       send_json(res, 400, json{{"error", e.what()}});
     } catch (const std::invalid_argument& e) {
       send_json(res, 400, json{{"error", e.what()}});
+    } catch (const NotFoundError& e) {
+      send_json(res, 404, json{{"error", e.what()}});
     } catch (const std::exception& e) {
       send_json(res, 500, json{{"error", e.what()}});
     }
@@ -127,10 +134,36 @@ template <typename ReqT>
 void parse_query_common(const json& body, ReqT& q) {
   q.layout_id = require_layout_id(body);
   q.decision_id = get_optional_string(body, "decision_id");
+  q.session_id = get_optional_string(body, "session_id");
+  if (q.session_id.size() > kMaxSessionIdLen) {
+    throw std::invalid_argument("session_id exceeds max length (256)");
+  }
   q.include_ranges = get_optional_bool(body, "include_ranges", true);
   q.candidates = parse_candidates(body);
   q.block_size_override = get_optional_u32(body, "block_size", 0U);
   q.hash_seed_override = get_optional_string(body, "hash_seed");
+}
+
+float get_optional_prob(const json& obj, const char* key, float default_val) {
+  if (!obj.contains(key) || obj[key].is_null()) return default_val;
+  const auto& v = obj[key];
+  if (v.is_boolean() || !v.is_number()) {
+    throw std::invalid_argument(std::string(key) + " must be a number");
+  }
+  const double d = v.get<double>();
+  if (!std::isfinite(d) || d < 0.0 || d > 1.0) {
+    throw std::invalid_argument(std::string(key) + " must be within [0.0, 1.0]");
+  }
+  return static_cast<float>(d);
+}
+
+std::string require_session_id(const json& body) {
+  const std::string sid = get_optional_string(body, "session_id");
+  if (sid.empty()) throw std::invalid_argument("session_id is required");
+  if (sid.size() > kMaxSessionIdLen) {
+    throw std::invalid_argument("session_id exceeds max length (256)");
+  }
+  return sid;
 }
 
 std::vector<Digest32> parse_digests(const json& arr, const char* field_name) {
@@ -167,6 +200,28 @@ PoolState parse_pool_state(const json& v) {
   throw std::invalid_argument("invalid pool_state");
 }
 
+json serialize_session_view(const SessionView& sv) {
+  if (!sv.found) {
+    return json{{"session_id", sv.session_id}, {"found", false}};
+  }
+  return json{{"session_id", sv.session_id},
+              {"found", true},
+              {"branch_id", sv.branch_id},
+              {"layout_id", sv.layout_id},
+              {"last_instance_name", sv.last_instance_name},
+              {"last_inst_id", sv.last_inst_id},
+              {"last_instance_live", sv.last_instance_live},
+              {"context_version", sv.context_version},
+              {"state", static_cast<uint32_t>(sv.state)},
+              {"eta_ms", sv.eta_ms},
+              {"reuse_prob", sv.reuse_prob},
+              {"ttl_sec", sv.ttl_sec},
+              {"expires_at_sec", sv.expires_at_sec},
+              {"updated_at_sec", sv.updated_at_sec},
+              {"frontier_hash", sv.has_frontier ? sv.frontier_hash.to_hex() : std::string{}},
+              {"prefix_len", sv.prefix_len}};
+}
+
 json serialize_query_result(const QueryResult& qr) {
   json cands = json::array();
   for (const auto& c : qr.candidates) {
@@ -181,9 +236,13 @@ json serialize_query_result(const QueryResult& qr) {
                      {"fillable_prefix_tokens", c.fillable_prefix_tokens},
                      {"ranges", std::move(ranges)}});
   }
-  return {{"decision_id", qr.decision_id}, {"layout_id", qr.layout_id},
-          {"directory_epoch", qr.directory_epoch}, {"block_size", qr.block_size},
-          {"pool_prefix_tokens", qr.pool_prefix_tokens}, {"candidates", std::move(cands)}};
+  json out{{"decision_id", qr.decision_id}, {"layout_id", qr.layout_id},
+           {"directory_epoch", qr.directory_epoch}, {"block_size", qr.block_size},
+           {"pool_prefix_tokens", qr.pool_prefix_tokens}, {"candidates", std::move(cands)}};
+  if (qr.session.has_value()) {
+    out["session"] = serialize_session_view(*qr.session);
+  }
+  return out;
 }
 
 }  // namespace
@@ -235,6 +294,10 @@ void IndexHttpServer::register_routes() {
                          {"next_inst_id", st.next_inst_id},
                          {"directory_epoch", st.directory_epoch},
                          {"layout_count", st.layout_count},
+                         {"active_sessions", st.active_sessions},
+                         {"session_evictions", st.session_evictions},
+                         {"session_gc_sweeps", st.session_gc_sweeps},
+                         {"session_gc_evicted", st.session_gc_evicted},
                          {"clock_evictions", st.clock_evictions}, {"gc_sweeps", st.gc_sweeps},
                          {"gc_pruned_inst_refs", st.gc_pruned_inst_refs},
                          {"gc_shrunk_overflows", st.gc_shrunk_overflows},
@@ -351,6 +414,103 @@ void IndexHttpServer::register_routes() {
         require_layout_id(body), parse_digests(body.at("digests"), "digests"),
         get_optional_u32(body, "ttl_sec", 0U));
     return json{{"removed", r.removed}, {"not_found", r.not_found}};
+  });
+
+  post_json(srv, "/sessions/upsert", [this](const json& body) {
+    const std::string sid = require_session_id(body);
+    std::string branch_id = get_optional_string(body, "branch_id");
+    std::string layout_id = get_optional_string(body, "layout_id");
+    std::string last_inst_name =
+        get_optional_string(body, "last_instance_name", "last_instance_id");
+
+    SessionTable::UpsertInput in;
+    in.session_id = sid;
+    in.branch_id = std::move(branch_id);
+    in.layout_id = std::move(layout_id);
+    in.last_instance_name = std::move(last_inst_name);
+    in.last_inst_id = get_optional_u32(body, "last_inst_id", kEmptyInstId);
+    in.context_version = get_optional_u32(body, "context_version", 0U);
+    in.state = static_cast<SessionState>(get_optional_u32(
+        body, "state", static_cast<uint32_t>(SessionState::kActive), 0U, kMaxSessionState));
+    in.eta_ms = get_optional_u32(body, "eta_ms", 0U);
+    in.reuse_prob = get_optional_prob(body, "reuse_prob", 0.0f);
+    if (body.contains("ttl_sec") && !body["ttl_sec"].is_null()) {
+      in.ttl_sec = static_cast<uint32_t>(parse_strict_unsigned(
+          body["ttl_sec"], "ttl_sec", 0U, std::numeric_limits<uint32_t>::max()));
+    }
+    if (body.contains("frontier_hash") && !body["frontier_hash"].is_null()) {
+      if (!body["frontier_hash"].is_string()) {
+        throw std::invalid_argument("frontier_hash must be a 64-hex string");
+      }
+      const auto& fh_str = body["frontier_hash"].get_ref<const std::string&>();
+      if (!fh_str.empty()) {
+        auto d = Digest32::from_hex(fh_str);
+        if (!d.has_value()) {
+          throw std::invalid_argument("invalid 64-hex frontier_hash");
+        }
+        in.frontier_hash = *d;
+      }
+    }
+    if (body.contains("prefix_hashes") && !body["prefix_hashes"].is_null()) {
+      const auto& ph = body["prefix_hashes"];
+      if (!ph.is_array()) {
+        throw std::invalid_argument("prefix_hashes must be an array");
+      }
+      if (ph.size() > kMaxSessionPrefixHashes) {
+        throw std::invalid_argument("prefix_hashes exceeds max entries (4096)");
+      }
+      in.prefix_hashes = parse_digests(ph, "prefix_hashes");
+    }
+
+    const auto r = engine_.upsert_session(std::move(in));
+    return json{{"session_id", sid},
+                {"stored", r.stored},
+                {"created", r.created},
+                {"expired_immediately", r.expired_immediately},
+                {"last_inst_id", r.last_inst_id},
+                {"last_instance_live", r.last_instance_live},
+                {"expires_at_sec", r.expires_at_sec},
+                {"updated_at_sec", r.updated_at_sec},
+                {"directory_epoch", r.directory_epoch}};
+  });
+
+  post_json(srv, "/sessions/get", [this](const json& body) {
+    const std::string sid = require_session_id(body);
+    const auto res = engine_.get_session(sid);
+    if (!res.record.has_value()) {
+      throw NotFoundError("session not found: " + sid);
+    }
+    const auto& rec = *res.record;
+    json hashes = json::array();
+    for (const auto& h : rec.prefix_hashes) {
+      hashes.push_back(h.to_hex());
+    }
+    return json{{"session_id", rec.session_id},
+                {"branch_id", rec.branch_id},
+                {"layout_id", rec.layout_id},
+                {"last_instance_name", rec.last_instance_name},
+                {"last_inst_id", rec.last_inst_id},
+                {"last_instance_live", res.last_instance_live},
+                {"context_version", rec.context_version},
+                {"state", static_cast<uint32_t>(rec.state)},
+                {"eta_ms", rec.eta_ms},
+                {"reuse_prob", rec.reuse_prob},
+                {"ttl_sec", rec.ttl_sec},
+                {"expires_at_sec", rec.expires_at_sec},
+                {"updated_at_sec", rec.updated_at_sec},
+                {"frontier_hash",
+                 rec.has_frontier ? rec.frontier_hash.to_hex() : std::string{}},
+                {"prefix_len", rec.prefix_hashes.size()},
+                {"prefix_hashes", std::move(hashes)},
+                {"directory_epoch", res.directory_epoch}};
+  });
+
+  post_json(srv, "/sessions/delete", [this](const json& body) {
+    const std::string sid = require_session_id(body);
+    if (!engine_.delete_session(sid)) {
+      throw NotFoundError("session not found: " + sid);
+    }
+    return json{{"session_id", sid}, {"deleted", true}};
   });
 }
 

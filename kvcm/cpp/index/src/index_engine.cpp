@@ -179,7 +179,7 @@ uint32_t resolve_write_inst_id(const InstanceDirectory::Snapshot& snap,
 IndexEngine::IndexEngine() : IndexEngine(Config{}) {}
 
 IndexEngine::IndexEngine(Config cfg)
-    : cfg_(std::move(cfg)), directory_(cfg_.directory) {
+    : cfg_(std::move(cfg)), directory_(cfg_.directory), sessions_(cfg_.sessions) {
   if (cfg_.enable_background_gc && cfg_.gc_interval_ms > 0) {
     gc_thread_ = std::thread([this]() { gc_loop(); });
   }
@@ -273,22 +273,27 @@ QueryResult IndexEngine::query_by_hash(const QueryByHashRequest& req,
                                        uint32_t now_sec) const {
   const auto& snap = directory_.borrow_tls_snapshot();
   auto table = find_layout(req.layout_id);
+  const uint32_t effective_now = now_sec ? now_sec : monotonic_now_sec();
   const uint32_t block_size =
       table ? table->config().block_size
             : (req.block_size_override ? req.block_size_override : cfg_.layout_defaults.block_size);
   QueryEvaluator eval(req.decision_id, req.layout_id, block_size, req.include_ranges,
-                      req.candidates, snap, table.get(),
-                      now_sec ? now_sec : monotonic_now_sec());
+                      req.candidates, snap, table.get(), effective_now);
   for (uint32_t i = 0; i < static_cast<uint32_t>(req.seq_hashes.size()); ++i) {
     if (!eval.process_block(i, req.seq_hashes[i])) break;
   }
-  return eval.finish();
+  auto res = eval.finish();
+  if (!req.session_id.empty()) {
+    res.session = sessions_.get_view(req.session_id, snap, effective_now);
+  }
+  return res;
 }
 
 QueryResult IndexEngine::query_by_tokens(const QueryByTokensRequest& req,
                                          uint32_t now_sec) const {
   const auto& snap = directory_.borrow_tls_snapshot();
   auto table = find_layout(req.layout_id);
+  const uint32_t effective_now = now_sec ? now_sec : monotonic_now_sec();
   const uint32_t block_size =
       table ? table->config().block_size
             : (req.block_size_override ? req.block_size_override : cfg_.layout_defaults.block_size);
@@ -299,10 +304,17 @@ QueryResult IndexEngine::query_by_tokens(const QueryByTokensRequest& req,
                                                : cfg_.layout_defaults.hash_seed);
 
   QueryEvaluator eval(req.decision_id, req.layout_id, block_size, req.include_ranges,
-                      req.candidates, snap, table.get(),
-                      now_sec ? now_sec : monotonic_now_sec());
+                      req.candidates, snap, table.get(), effective_now);
+  auto finalize = [&]() {
+    auto res = eval.finish();
+    if (!req.session_id.empty()) {
+      res.session = sessions_.get_view(req.session_id, snap, effective_now);
+    }
+    return res;
+  };
+
   const size_t num_full_blocks = req.token_ids.size() / block_size;
-  if (num_full_blocks == 0) return eval.finish();
+  if (num_full_blocks == 0) return finalize();
 
   VllmChainHasher hasher(hash_seed);
   if (!req.include_ranges) {
@@ -316,7 +328,7 @@ QueryResult IndexEngine::query_by_tokens(const QueryByTokensRequest& req,
                          block_size, take, batch_digests);
       for (size_t j = 0; j < take; ++j) {
         if (!eval.process_block(static_cast<uint32_t>(block_idx + j), batch_digests[j])) {
-          return eval.finish();
+          return finalize();
         }
       }
       block_idx += take;
@@ -329,7 +341,7 @@ QueryResult IndexEngine::query_by_tokens(const QueryByTokensRequest& req,
                                            block_size));
     }
   }
-  return eval.finish();
+  return finalize();
 }
 
 ChunkTable::BatchReadyResult IndexEngine::batch_mark_ready(
@@ -389,12 +401,53 @@ ChunkTable::BatchRemoveResult IndexEngine::batch_remove_pool(
                                   (now_sec > 0) ? now_sec : monotonic_now_sec());
 }
 
+IndexEngine::SessionUpsertResult IndexEngine::upsert_session(
+    SessionTable::UpsertInput input, uint32_t now_sec) {
+  const auto& snap = directory_.borrow_tls_snapshot();
+  if (input.last_inst_id == kEmptyInstId && !input.last_instance_name.empty()) {
+    const auto it = snap.by_name.find(input.last_instance_name);
+    if (it != snap.by_name.end()) {
+      input.last_inst_id = it->second.inst_id;
+    }
+  }
+  const uint32_t effective_now = (now_sec > 0) ? now_sec : monotonic_now_sec();
+  const auto r = sessions_.upsert(std::move(input), effective_now);
+  const bool live =
+      (r.last_inst_id != kEmptyInstId) && snap.is_live(r.last_inst_id);
+  return SessionUpsertResult{r.stored,
+                             r.created,
+                             r.expired_immediately,
+                             r.last_inst_id,
+                             live,
+                             r.expires_at_sec,
+                             r.updated_at_sec,
+                             snap.directory_epoch};
+}
+
+IndexEngine::SessionGetResult IndexEngine::get_session(std::string_view session_id,
+                                                       uint32_t now_sec) const {
+  const auto& snap = directory_.borrow_tls_snapshot();
+  const uint32_t effective_now = (now_sec > 0) ? now_sec : monotonic_now_sec();
+  auto rec = sessions_.get(session_id, effective_now);
+  const bool live = rec.has_value() && rec->last_inst_id != kEmptyInstId &&
+                    snap.is_live(rec->last_inst_id);
+  return SessionGetResult{std::move(rec), live, snap.directory_epoch};
+}
+
+bool IndexEngine::delete_session(std::string_view session_id, uint32_t now_sec) {
+  const uint32_t effective_now = (now_sec > 0) ? now_sec : monotonic_now_sec();
+  return sessions_.erase(session_id, effective_now);
+}
+
 ChunkTable::GcStepResult IndexEngine::run_gc_step(size_t batch_size, uint32_t now_sec) {
+  const uint32_t effective_now = (now_sec > 0) ? now_sec : monotonic_now_sec();
+  sessions_.gc_sweep_one_shard(batch_size, effective_now);
+  directory_.prune_expired_tombstones(effective_now);
+
   auto tables = list_tables();
   if (tables.empty()) return {};
   const size_t idx = next_gc_layout_.fetch_add(1, std::memory_order_relaxed) % tables.size();
-  return tables[idx]->gc_sweep_one_shard(directory_, batch_size,
-                                         (now_sec > 0) ? now_sec : monotonic_now_sec());
+  return tables[idx]->gc_sweep_one_shard(directory_, batch_size, effective_now);
 }
 
 EngineStats IndexEngine::stats() const {
@@ -422,6 +475,11 @@ EngineStats IndexEngine::stats() const {
     out.gc_evicted_rows += ts.gc_evicted_rows;
     out.per_layout.push_back(std::move(ts));
   }
+  const auto ss = sessions_.stats();
+  out.active_sessions = ss.active_sessions;
+  out.session_evictions = ss.clock_evictions;
+  out.session_gc_sweeps = ss.gc_sweeps;
+  out.session_gc_evicted = ss.gc_evicted_sessions;
   read_process_memory_bytes(out.rss_bytes, out.vm_size_bytes);
   return out;
 }

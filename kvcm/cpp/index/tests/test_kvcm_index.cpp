@@ -31,6 +31,9 @@ std::ostream& operator<<(std::ostream& os, BlockRangeState s) {
 std::ostream& operator<<(std::ostream& os, CandidateStatus s) {
   return os << to_string(s);
 }
+std::ostream& operator<<(std::ostream& os, SessionState s) {
+  return os << static_cast<uint32_t>(s);
+}
 
 #define EXPECT_TRUE(cond)                                                     \
   do {                                                                        \
@@ -1216,6 +1219,345 @@ void test_p0_p1_regressions() {
   std::filesystem::remove_all(wide_dir_path);
 }
 
+void test_session_table_and_http_api() {
+  // 1) Pure SessionTable unit checks: CRUD, ttl=0 no-leak, TTL expiry + GC, capacity cap.
+  {
+    IndexEngine::Config cfg;
+    cfg.enable_background_gc = false;
+    cfg.sessions.num_shards = 4;
+    cfg.sessions.max_sessions = 16;  // 4 per shard
+    cfg.sessions.default_ttl_sec = 60;
+    IndexEngine eng(cfg);
+
+    auto r_a = eng.register_instance("sess-inst-a", "inc-1");
+    EXPECT_EQ(r_a.inst_id, 1U);
+
+    const Digest32 d0 = make_digest(8001);
+    const Digest32 d1 = make_digest(8002);
+
+    // Upsert resolves last_inst_id and defaults frontier_hash to prefix_hashes.back().
+    SessionTable::UpsertInput in;
+    in.session_id = "s-1";
+    in.branch_id = "main";
+    in.layout_id = "qwen-128";
+    in.last_instance_name = "sess-inst-a";
+    in.context_version = 3;
+    in.state = SessionState::kActive;
+    in.eta_ms = 120;
+    in.reuse_prob = 0.85f;
+    in.prefix_hashes = {d0, d1};
+    auto ur = eng.upsert_session(std::move(in), 1000);
+    EXPECT_TRUE(ur.stored);
+    EXPECT_TRUE(ur.created);
+    EXPECT_TRUE(!ur.expired_immediately);
+    EXPECT_EQ(ur.last_inst_id, 1U);
+    EXPECT_TRUE(ur.last_instance_live);
+    EXPECT_EQ(ur.expires_at_sec, 1060U);
+
+    auto gr = eng.get_session("s-1", 1010);
+    EXPECT_TRUE(gr.record.has_value());
+    EXPECT_TRUE(gr.last_instance_live);
+    EXPECT_EQ(gr.record->branch_id, std::string("main"));
+    EXPECT_EQ(gr.record->context_version, 3U);
+    EXPECT_EQ(gr.record->state, SessionState::kActive);
+    EXPECT_TRUE(gr.record->has_frontier);
+    EXPECT_TRUE(gr.record->frontier_hash == d1);
+    EXPECT_EQ(gr.record->prefix_hashes.size(), 2U);
+
+    // In-place restart flips last_instance_live to false without ABA confusion.
+    eng.register_instance("sess-inst-a", "inc-2");
+    auto gr_after_restart = eng.get_session("s-1", 1015);
+    EXPECT_TRUE(gr_after_restart.record.has_value());
+    EXPECT_TRUE(!gr_after_restart.last_instance_live);
+
+    // Explicit ttl_sec=0 expires immediately and removes existing session (zero leak).
+    SessionTable::UpsertInput zero_ttl;
+    zero_ttl.session_id = "s-1";
+    zero_ttl.ttl_sec = 0U;
+    auto ur0 = eng.upsert_session(std::move(zero_ttl), 1020);
+    EXPECT_TRUE(!ur0.stored);
+    EXPECT_TRUE(ur0.expired_immediately);
+    EXPECT_TRUE(!eng.get_session("s-1", 1020).record.has_value());
+    EXPECT_EQ(eng.stats().active_sessions, 0U);
+
+    // New key with ttl_sec=0 must not be retained either.
+    SessionTable::UpsertInput zero_new;
+    zero_new.session_id = "s-never";
+    zero_new.ttl_sec = 0U;
+    auto ur0_new = eng.upsert_session(std::move(zero_new), 1020);
+    EXPECT_TRUE(!ur0_new.stored);
+    EXPECT_TRUE(ur0_new.expired_immediately);
+    EXPECT_EQ(eng.stats().active_sessions, 0U);
+
+    // TTL expiry + GC sweeps SessionTable even when layouts_ is empty,
+    // and prunes expired InstanceDirectory tombstones.
+    eng.unregister_instance("sess-inst-a", "inc-2");
+    EXPECT_TRUE(eng.stats().tombstones >= 1U);
+    SessionTable::UpsertInput short_ttl;
+    short_ttl.session_id = "s-short";
+    short_ttl.ttl_sec = 10U;
+    eng.upsert_session(std::move(short_ttl), 2000);
+    EXPECT_TRUE(eng.get_session("s-short", 2009).record.has_value());
+    EXPECT_TRUE(!eng.get_session("s-short", 2010).record.has_value());
+    for (int step = 0; step < 8; ++step) eng.run_gc_step(64, 2015);
+    const auto st_gc = eng.stats();
+    EXPECT_EQ(st_gc.active_sessions, 0U);
+    EXPECT_EQ(st_gc.session_gc_evicted, 1U);
+    EXPECT_TRUE(st_gc.session_gc_sweeps >= 1U);
+    // Advance past tombstone_ttl_sec (default 300s) and confirm GC prunes tombstones.
+    const uint32_t future_sec = monotonic_now_sec() + 400U;
+    eng.run_gc_step(64, future_sec);
+    EXPECT_EQ(eng.stats().tombstones, 0U);
+
+    // Capacity cap (max_sessions=16) enforces Clock eviction.
+    for (int i = 0; i < 80; ++i) {
+      SessionTable::UpsertInput cap_in;
+      cap_in.session_id = "cap-" + std::to_string(i);
+      cap_in.state = (i % 3 == 0) ? SessionState::kClosed : SessionState::kPaused;
+      cap_in.ttl_sec = 600U;
+      eng.upsert_session(std::move(cap_in), 3000);
+    }
+    const auto st_cap = eng.stats();
+    EXPECT_TRUE(st_cap.active_sessions <= 16U);
+    EXPECT_TRUE(st_cap.session_evictions >= 64U);
+  }
+
+  // 2) Concurrent R/W + joint query + background GC under TSan.
+  {
+    IndexEngine::Config cfg;
+    cfg.enable_background_gc = true;
+    cfg.gc_interval_ms = 5;
+    cfg.gc_batch_size = 64;
+    cfg.sessions.num_shards = 16;
+    cfg.sessions.max_sessions = 512;
+    cfg.sessions.default_ttl_sec = 120;
+    IndexEngine eng(cfg);
+
+    eng.register_instance("w-0", "g1");
+    eng.register_layout(LayoutConfig{"lay-s", "m", 128, "vllm-none-hash", 16, 0});
+    const Digest32 d = make_digest(8100);
+    eng.batch_mark_ready("lay-s", "w-0", "g1", 0, {d});
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> reads{0};
+    std::vector<std::thread> ths;
+    for (int t = 0; t < 4; ++t) {
+      ths.emplace_back([&, t]() {
+        QueryByHashRequest q;
+        q.layout_id = "lay-s";
+        q.seq_hashes = {d};
+        q.candidates = {{"w-0", "g1"}};
+        uint64_t iter = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+          q.session_id = "conc-s-" + std::to_string((iter + static_cast<uint64_t>(t)) % 64);
+          auto r = eng.query_by_hash(q);
+          EXPECT_TRUE(r.session.has_value());
+          reads.fetch_add(1, std::memory_order_relaxed);
+          ++iter;
+        }
+      });
+    }
+    for (int w = 0; w < 2; ++w) {
+      ths.emplace_back([&, w]() {
+        uint64_t iter = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+          const std::string sid =
+              "conc-s-" + std::to_string((iter + static_cast<uint64_t>(w) * 17) % 96);
+          SessionTable::UpsertInput in;
+          in.session_id = sid;
+          in.layout_id = "lay-s";
+          in.last_instance_name = "w-0";
+          in.context_version = static_cast<uint32_t>(iter);
+          in.state = static_cast<SessionState>(iter % (kMaxSessionState + 1));
+          in.reuse_prob = 0.5f;
+          in.ttl_sec = (iter % 13 == 0) ? 0U : 30U;
+          eng.upsert_session(std::move(in));
+          if (iter % 7 == 0) eng.delete_session(sid);
+          ++iter;
+        }
+      });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    stop.store(true, std::memory_order_release);
+    for (auto& th : ths) th.join();
+    EXPECT_TRUE(reads.load() > 100U);
+  }
+
+  // 3) Full HTTP end-to-end: /sessions/{upsert,get,delete}, joint /query & /query_by_hash,
+  //    backward compatibility without session_id, and strict 400 / 404 status codes.
+  {
+    IndexEngine::Config cfg;
+    cfg.enable_background_gc = false;
+    IndexEngine eng(cfg);
+
+    HttpServerConfig hcfg;
+    hcfg.host = "127.0.0.1";
+    hcfg.port = 0;
+    hcfg.threads = 4;
+    IndexHttpServer srv(eng, hcfg);
+    const int port = srv.bind();
+    EXPECT_TRUE(port > 0);
+    std::thread srv_thread([&]() { srv.listen_after_bind(); });
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(5);
+    cli.set_read_timeout(5);
+
+    auto r_inst = cli.Post("/instances/register",
+                           R"({"instance_name":"gpu-0","incarnation":"inc-1"})",
+                           "application/json");
+    EXPECT_TRUE(r_inst && r_inst->status == 200);
+    auto r_lay = cli.Post("/layouts/register",
+                          R"({"layout_id":"qwen-s","block_size":128})",
+                          "application/json");
+    EXPECT_TRUE(r_lay && r_lay->status == 200);
+
+    std::vector<int64_t> tokens(256);
+    for (int i = 0; i < 256; ++i) tokens[static_cast<size_t>(i)] = i + 100;
+    const auto chain = VllmChainHasher::hash_chain(tokens, 128, "vllm-none-hash");
+
+    auto r_ready = cli.Post(
+        "/batch_mark_ready",
+        json{{"layout_id", "qwen-s"},
+             {"instance_name", "gpu-0"},
+             {"incarnation", "inc-1"},
+             {"digests", {chain[0].to_hex(), chain[1].to_hex()}}}
+            .dump(),
+        "application/json");
+    EXPECT_TRUE(r_ready && r_ready->status == 200);
+
+    // /sessions/upsert
+    json up_body = {
+        {"session_id", "agent-sess-42"},
+        {"branch_id", "tool-branch-1"},
+        {"layout_id", "qwen-s"},
+        {"last_instance_name", "gpu-0"},
+        {"context_version", 7},
+        {"state", 2},  // kPaused
+        {"eta_ms", 250},
+        {"reuse_prob", 0.9},
+        {"ttl_sec", 600},
+        {"prefix_hashes", {chain[0].to_hex(), chain[1].to_hex()}},
+    };
+    auto r_up = cli.Post("/sessions/upsert", up_body.dump(), "application/json");
+    EXPECT_TRUE(r_up && r_up->status == 200);
+    const auto up_j = json::parse(r_up->body);
+    EXPECT_TRUE(up_j["stored"].get<bool>());
+    EXPECT_TRUE(up_j["created"].get<bool>());
+    EXPECT_EQ(up_j["last_inst_id"].get<uint32_t>(), 1U);
+    EXPECT_TRUE(up_j["last_instance_live"].get<bool>());
+
+    // /sessions/get -> 200
+    auto r_get = cli.Post("/sessions/get", R"({"session_id":"agent-sess-42"})",
+                          "application/json");
+    EXPECT_TRUE(r_get && r_get->status == 200);
+    const auto get_j = json::parse(r_get->body);
+    EXPECT_EQ(get_j["branch_id"].get<std::string>(), std::string("tool-branch-1"));
+    EXPECT_EQ(get_j["state"].get<uint32_t>(), 2U);
+    EXPECT_EQ(get_j["eta_ms"].get<uint32_t>(), 250U);
+    EXPECT_EQ(get_j["prefix_len"].get<size_t>(), 2U);
+    EXPECT_EQ(get_j["frontier_hash"].get<std::string>(), chain[1].to_hex());
+    EXPECT_TRUE(get_j["last_instance_live"].get<bool>());
+
+    // /query WITHOUT session_id -> 100% backward compatible (no "session" key)
+    json q_no_sess = {
+        {"decision_id", "d-nosess"},
+        {"layout_id", "qwen-s"},
+        {"candidates", {{{"instance_name", "gpu-0"}, {"incarnation", "inc-1"}}}},
+        {"token_ids", tokens},
+    };
+    auto r_q0 = cli.Post("/query", q_no_sess.dump(), "application/json");
+    EXPECT_TRUE(r_q0 && r_q0->status == 200);
+    const auto q0_j = json::parse(r_q0->body);
+    EXPECT_TRUE(!q0_j.contains("session"));
+    EXPECT_EQ(q0_j["pool_prefix_tokens"].get<uint64_t>(), 256U);
+
+    // /query WITH session_id -> returns block hits + session snapshot
+    json q_with_sess = q_no_sess;
+    q_with_sess["session_id"] = "agent-sess-42";
+    auto r_q1 = cli.Post("/query", q_with_sess.dump(), "application/json");
+    EXPECT_TRUE(r_q1 && r_q1->status == 200);
+    const auto q1_j = json::parse(r_q1->body);
+    EXPECT_TRUE(q1_j.contains("session"));
+    EXPECT_TRUE(q1_j["session"]["found"].get<bool>());
+    EXPECT_EQ(q1_j["session"]["last_instance_name"].get<std::string>(), std::string("gpu-0"));
+    EXPECT_TRUE(q1_j["session"]["last_instance_live"].get<bool>());
+    EXPECT_EQ(q1_j["session"]["state"].get<uint32_t>(), 2U);
+    EXPECT_EQ(q1_j["session"]["frontier_hash"].get<std::string>(), chain[1].to_hex());
+
+    // /query_by_hash WITH missing session_id -> found: false (still 200 with block hits)
+    json qh_miss = {
+        {"layout_id", "qwen-s"},
+        {"session_id", "does-not-exist"},
+        {"candidates", {{{"instance_name", "gpu-0"}, {"incarnation", "inc-1"}}}},
+        {"seq_hashes", {chain[0].to_hex()}},
+    };
+    auto r_qh = cli.Post("/query_by_hash", qh_miss.dump(), "application/json");
+    EXPECT_TRUE(r_qh && r_qh->status == 200);
+    const auto qh_j = json::parse(r_qh->body);
+    EXPECT_EQ(qh_j["pool_prefix_tokens"].get<uint64_t>(), 128U);
+    EXPECT_TRUE(qh_j.contains("session"));
+    EXPECT_TRUE(!qh_j["session"]["found"].get<bool>());
+
+    // /stats exposes session metrics
+    auto r_st = cli.Get("/stats");
+    EXPECT_TRUE(r_st && r_st->status == 200);
+    const auto st_j = json::parse(r_st->body);
+    EXPECT_EQ(st_j["active_sessions"].get<uint64_t>(), 1U);
+
+    // /sessions/delete -> 200, then second delete and get -> 404
+    auto r_del = cli.Post("/sessions/delete", R"({"session_id":"agent-sess-42"})",
+                          "application/json");
+    EXPECT_TRUE(r_del && r_del->status == 200);
+    EXPECT_TRUE(json::parse(r_del->body)["deleted"].get<bool>());
+
+    auto r_del2 = cli.Post("/sessions/delete", R"({"session_id":"agent-sess-42"})",
+                           "application/json");
+    EXPECT_TRUE(r_del2 && r_del2->status == 404);
+
+    auto r_get404 = cli.Post("/sessions/get", R"({"session_id":"agent-sess-42"})",
+                             "application/json");
+    EXPECT_TRUE(r_get404 && r_get404->status == 404);
+
+    // Strict 400 validation cases
+    auto b1 = cli.Post("/sessions/upsert", R"({"session_id":""})", "application/json");
+    EXPECT_TRUE(b1 && b1->status == 400);
+    auto b2 = cli.Post("/sessions/upsert",
+                       json{{"session_id", std::string(300, 'x')}}.dump(),
+                       "application/json");
+    EXPECT_TRUE(b2 && b2->status == 400);
+    auto b3 = cli.Post("/sessions/upsert",
+                       R"({"session_id":"ok","state":6})", "application/json");
+    EXPECT_TRUE(b3 && b3->status == 400);
+    auto b4 = cli.Post("/sessions/upsert",
+                       R"({"session_id":"ok","state":"active"})", "application/json");
+    EXPECT_TRUE(b4 && b4->status == 400);
+    auto b5 = cli.Post("/sessions/upsert",
+                       R"({"session_id":"ok","reuse_prob":1.5})", "application/json");
+    EXPECT_TRUE(b5 && b5->status == 400);
+    auto b6 = cli.Post("/sessions/upsert",
+                       R"({"session_id":"ok","ttl_sec":-1})", "application/json");
+    EXPECT_TRUE(b6 && b6->status == 400);
+    auto b7 = cli.Post("/sessions/upsert",
+                       R"({"session_id":"ok","frontier_hash":"not-hex"})",
+                       "application/json");
+    EXPECT_TRUE(b7 && b7->status == 400);
+    auto b8 = cli.Post("/query_by_hash",
+                       R"({"layout_id":"qwen-s","session_id":123,"seq_hashes":[]})",
+                       "application/json");
+    EXPECT_TRUE(b8 && b8->status == 400);
+    auto b9 = cli.Post("/sessions/upsert",
+                       json{{"session_id", "ok"},
+                            {"branch_id", std::string(200, 'b')}}
+                           .dump(),
+                       "application/json");
+    EXPECT_TRUE(b9 && b9->status == 400);
+
+    srv.stop();
+    srv_thread.join();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1236,6 +1578,7 @@ int main() {
       {"openssl_sha256_multithread_parity", test_openssl_sha256_multithread_parity},
       {"concurrent_stress_tsan", test_concurrent_stress_tsan},
       {"p0_p1_regressions", test_p0_p1_regressions},
+      {"session_table_and_http_api", test_session_table_and_http_api},
   };
 
   for (const auto& c : cases) {

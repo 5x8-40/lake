@@ -94,7 +94,7 @@ InstanceDirectory::InstanceDirectory(Config cfg)
 
 void InstanceDirectory::publish_snapshot_locked(
     std::shared_ptr<const Snapshot> next) noexcept {
-  std::atomic_store_explicit(&snapshot_, std::move(next), std::memory_order_release);
+  snapshot_.store(std::move(next), std::memory_order_release);
   epoch_.fetch_add(1, std::memory_order_release);
 }
 
@@ -109,7 +109,7 @@ InstanceDirectory::thread_local_snapshot_ptr(uint64_t* out_epoch) const noexcept
 
   const uint64_t cur_epoch = epoch_.load(std::memory_order_acquire);
   if (cache.dir_id != dir_id_ || cache.epoch != cur_epoch || !cache.snap) {
-    cache.snap = std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
+    cache.snap = snapshot_.load(std::memory_order_acquire);
     cache.dir_id = dir_id_;
     cache.epoch = cur_epoch;
   }
@@ -184,7 +184,7 @@ void InstanceDirectory::load_high_water() {
   }
 
   manager_epoch_ = persisted_epoch + 1;
-  auto cur = std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
+  auto cur = snapshot_.load(std::memory_order_acquire);
   auto next = std::make_shared<Snapshot>(*cur);
   next->next_inst_id = std::max<uint32_t>(next->next_inst_id, persisted_next);
   publish_snapshot_locked(std::move(next));
@@ -258,7 +258,7 @@ InstanceDirectory::RegisterResult InstanceDirectory::register_instance(
     throw std::invalid_argument("instance_name must not be empty");
   }
   std::lock_guard<std::mutex> lock(write_mu_);
-  auto cur = std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
+  auto cur = snapshot_.load(std::memory_order_acquire);
   const auto existing = cur->by_name.find(instance_name);
   if (existing != cur->by_name.end() && existing->second.incarnation == incarnation) {
     return RegisterResult{existing->second.inst_id, kEmptyInstId,
@@ -305,7 +305,7 @@ InstanceDirectory::RegisterResult InstanceDirectory::register_instance(
 InstanceDirectory::UnregisterResult InstanceDirectory::unregister_instance(
     std::string_view instance_name, std::string_view incarnation) {
   std::lock_guard<std::mutex> lock(write_mu_);
-  auto cur = std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
+  auto cur = snapshot_.load(std::memory_order_acquire);
   const auto existing = cur->by_name.find(instance_name);
   if (existing == cur->by_name.end()) {
     return UnregisterResult{false, kEmptyInstId, cur->directory_epoch};
@@ -334,6 +334,34 @@ InstanceDirectory::UnregisterResult InstanceDirectory::unregister_instance(
   const uint64_t new_dir_epoch = next->directory_epoch;
   publish_snapshot_locked(std::move(next));
   return UnregisterResult{true, old_id, new_dir_epoch};
+}
+
+size_t InstanceDirectory::prune_expired_tombstones(uint32_t now_sec) {
+  if (now_sec == 0) now_sec = monotonic_now_sec();
+  const auto& tls = borrow_tls_snapshot();
+  if (tls.tombstones.empty()) return 0;
+
+  bool any_expired = false;
+  for (const auto& [id, entry] : tls.tombstones) {
+    (void)id;
+    if (entry.expire_sec != 0 && now_sec >= entry.expire_sec) {
+      any_expired = true;
+      break;
+    }
+  }
+  if (!any_expired) return 0;
+
+  std::lock_guard<std::mutex> lock(write_mu_);
+  auto cur = snapshot_.load(std::memory_order_acquire);
+  const size_t before = cur->tombstones.size();
+  if (before == 0) return 0;
+  auto next = std::make_shared<Snapshot>(*cur);
+  prune_expired_tombstones_in(*next, now_sec);
+  const size_t removed = before - next->tombstones.size();
+  if (removed == 0) return 0;
+  next->directory_epoch = cur->directory_epoch + 1;
+  publish_snapshot_locked(std::move(next));
+  return removed;
 }
 
 }  // namespace kvcm::index

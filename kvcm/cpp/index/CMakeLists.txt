@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(kvcm_shared_pool_index LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -46,6 +46,7 @@ add_library(kvcm_index_core STATIC
   src/hasher.cpp
   src/instance_directory.cpp
   src/chunk_table.cpp
+  src/session_table.cpp
   src/index_engine.cpp
   src/http_server.cpp
 )

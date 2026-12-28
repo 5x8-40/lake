@@ -26,13 +26,15 @@ namespace {
 struct BenchConfig {
   size_t num_chunks = 1000000;
   size_t num_shards = 256;
+  size_t num_sessions = 100000;
+  size_t session_shards = 64;
   size_t num_instances = 8;
   size_t blocks_per_req = 32;  // 32 * 128 = 4096 tokens (matches D8c §8.1)
   uint32_t block_size = 128;
   size_t http_threads = 16;
   int duration_sec = 3;
   std::vector<int> concurrencies = {1, 4, 8, 16};
-  std::string mode = "all";  // all | rss | engine | http | churn
+  std::string mode = "all";  // all | rss | engine | http | churn | session
 };
 
 std::vector<int> parse_csv_ints(const std::string& s) {
@@ -248,16 +250,239 @@ void run_churn_aba_stress(size_t num_shards) {
   }
 }
 
+void run_session_benchmark(const BenchConfig& cfg) {
+  std::cout << "\n=== [5] SessionTable Memory, Concurrent R/W & Joint Query Benchmark ===\n";
+  uint64_t rss_before = 0, vm_before = 0;
+  read_process_memory_bytes(rss_before, vm_before);
+
+  IndexEngine::Config eng_cfg;
+  eng_cfg.enable_background_gc = false;
+  eng_cfg.layout_defaults.num_shards = cfg.num_shards;
+  eng_cfg.layout_defaults.block_size = cfg.block_size;
+  eng_cfg.sessions.num_shards = cfg.session_shards;
+  eng_cfg.sessions.max_sessions = std::max<size_t>(cfg.num_sessions * 2, 1024);
+  eng_cfg.sessions.default_ttl_sec = 3600;
+  IndexEngine eng(eng_cfg);
+
+  eng.register_layout(LayoutConfig{"bench-s", "deepseek", cfg.block_size,
+                                   "vllm-none-hash", cfg.num_shards, 0});
+  std::vector<CandidateInput> cands;
+  for (size_t i = 0; i < cfg.num_instances; ++i) {
+    const std::string name = "inst-" + std::to_string(i);
+    eng.register_instance(name, "inc-1");
+    cands.push_back({name, "inc-1"});
+  }
+  std::vector<Digest32> query_digests;
+  query_digests.reserve(cfg.blocks_per_req);
+  for (size_t i = 0; i < cfg.blocks_per_req; ++i) {
+    query_digests.push_back(synth_digest(i + 100));
+  }
+  for (size_t i = 0; i < std::min<size_t>(cfg.num_instances, 4); ++i) {
+    eng.batch_mark_ready("bench-s", "inst-" + std::to_string(i), "inc-1", 0, query_digests);
+  }
+
+  const auto t_fill0 = std::chrono::steady_clock::now();
+  for (size_t i = 0; i < cfg.num_sessions; ++i) {
+    SessionTable::UpsertInput in;
+    const std::string sid = "sess-" + std::to_string(i);
+    const std::string inst = "inst-" + std::to_string(i % cfg.num_instances);
+    in.session_id = sid;
+    in.branch_id = "main";
+    in.layout_id = "bench-s";
+    in.last_instance_name = inst;
+    in.context_version = 1;
+    in.state = SessionState::kActive;
+    in.eta_ms = 50;
+    in.reuse_prob = 0.8f;
+    in.frontier_hash = query_digests.back();
+    eng.upsert_session(std::move(in));
+  }
+  const double fill_sec =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t_fill0).count();
+  uint64_t rss_after = 0, vm_after = 0;
+  read_process_memory_bytes(rss_after, vm_after);
+  const auto st = eng.stats();
+  const double delta_mib =
+      static_cast<double>(rss_after > rss_before ? rss_after - rss_before : 0) / (1024.0 * 1024.0);
+  const double bytes_per_sess =
+      (st.active_sessions > 0 && rss_after > rss_before)
+          ? static_cast<double>(rss_after - rss_before) / static_cast<double>(st.active_sessions)
+          : 0.0;
+
+  std::cout << std::fixed << std::setprecision(2)
+            << "  active_sessions=" << st.active_sessions
+            << " (shards=" << cfg.session_shards << ", fill=" << fill_sec << "s)"
+            << " | RSS delta=" << delta_mib << " MiB"
+            << " | net bytes/session=" << bytes_per_sess << " B/session\n"
+            << std::left << std::setw(28) << "Workload"
+            << std::right << std::setw(6) << "Conc"
+            << std::setw(12) << "QPS"
+            << std::setw(10) << "P50(ms)"
+            << std::setw(10) << "P95(ms)"
+            << std::setw(10) << "P99(ms)" << "\n";
+
+  auto run_engine_case = [&](const std::string& label, auto&& fn) {
+    for (int conc : cfg.concurrencies) {
+      std::atomic<bool> stop{false};
+      std::atomic<uint64_t> ops{0};
+      std::vector<std::vector<double>> samples(static_cast<size_t>(conc));
+      const auto t_start = std::chrono::steady_clock::now();
+      std::vector<std::thread> ths;
+      for (int c = 0; c < conc; ++c) {
+        ths.emplace_back([&, c]() {
+          auto& loc = samples[static_cast<size_t>(c)];
+          loc.reserve(65536);
+          uint64_t iter = 0;
+          while (!stop.load(std::memory_order_relaxed)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            fn(c, iter);
+            const auto t1 = std::chrono::steady_clock::now();
+            ops.fetch_add(1, std::memory_order_relaxed);
+            loc.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            ++iter;
+          }
+        });
+      }
+      std::this_thread::sleep_for(std::chrono::seconds(std::max(1, cfg.duration_sec)));
+      stop.store(true, std::memory_order_release);
+      for (auto& th : ths) th.join();
+      const double sec =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+      std::vector<double> all;
+      for (const auto& s : samples) all.insert(all.end(), s.begin(), s.end());
+      std::cout << std::left << std::setw(28) << label
+                << std::right << std::setw(6) << conc
+                << std::setw(12) << std::setprecision(1) << (static_cast<double>(ops.load()) / sec)
+                << std::setw(10) << std::setprecision(3) << percentile_ms(all, 0.50)
+                << std::setw(10) << percentile_ms(all, 0.95)
+                << std::setw(10) << percentile_ms(all, 0.99) << "\n";
+    }
+  };
+
+  run_engine_case("session_get (O(1))", [&](int c, uint64_t iter) {
+    const std::string sid =
+        "sess-" + std::to_string((static_cast<size_t>(c) * 1009U + iter) % cfg.num_sessions);
+    auto r = eng.get_session(sid);
+    (void)r.last_instance_live;
+  });
+
+  run_engine_case("session_upsert (update)", [&](int c, uint64_t iter) {
+    const std::string sid =
+        "sess-" + std::to_string((static_cast<size_t>(c) * 1009U + iter) % cfg.num_sessions);
+    SessionTable::UpsertInput in;
+    in.session_id = sid;
+    in.branch_id = "main";
+    in.layout_id = "bench-s";
+    in.last_instance_name = "inst-0";
+    in.context_version = static_cast<uint32_t>(iter);
+    in.state = SessionState::kActive;
+    in.eta_ms = 50;
+    in.reuse_prob = 0.8f;
+    in.frontier_hash = query_digests.back();
+    auto r = eng.upsert_session(std::move(in));
+    (void)r.stored;
+  });
+
+  run_engine_case("query_by_hash+session(len)", [&](int c, uint64_t iter) {
+    QueryByHashRequest qh;
+    qh.decision_id = "d";
+    qh.layout_id = "bench-s";
+    qh.candidates = cands;
+    qh.include_ranges = false;
+    qh.seq_hashes = query_digests;
+    qh.session_id =
+        "sess-" + std::to_string((static_cast<size_t>(c) * 1009U + iter) % cfg.num_sessions);
+    auto r = eng.query_by_hash(qh);
+    (void)r.pool_prefix_tokens;
+  });
+
+  // HTTP/1.1 Keep-Alive session & joint-query latency/QPS
+  HttpServerConfig hcfg;
+  hcfg.host = "127.0.0.1";
+  hcfg.port = 0;
+  hcfg.threads = cfg.http_threads;
+  IndexHttpServer srv(eng, hcfg);
+  const int port = srv.bind();
+  if (port < 0) {
+    std::cerr << "Failed to bind HTTP session benchmark port\n";
+    return;
+  }
+  std::thread srv_thread([&]() { srv.listen_after_bind(); });
+
+  json cands_json = json::array();
+  for (const auto& c : cands) {
+    cands_json.push_back({{"instance_name", c.instance_name}, {"incarnation", c.incarnation}});
+  }
+  json hashes_json = json::array();
+  for (const auto& d : query_digests) hashes_json.push_back(d.to_hex());
+
+  const std::string p_sess_get = json{{"session_id", "sess-0"}}.dump();
+  const std::string p_sess_upsert = json{
+      {"session_id", "sess-0"},
+      {"branch_id", "main"},
+      {"layout_id", "bench-s"},
+      {"last_instance_name", "inst-0"},
+      {"context_version", 2},
+      {"state", 1},
+      {"eta_ms", 50},
+      {"reuse_prob", 0.8},
+      {"frontier_hash", query_digests.back().to_hex()},
+  }.dump();
+  const std::string p_joint_query = json{
+      {"decision_id", "bs1"},
+      {"layout_id", "bench-s"},
+      {"session_id", "sess-0"},
+      {"candidates", cands_json},
+      {"include_ranges", false},
+      {"seq_hashes", hashes_json},
+  }.dump();
+
+  std::cout << "\n  [HTTP/1.1 Keep-Alive Session & Joint Query (threads=" << cfg.http_threads << ")]\n"
+            << std::left << std::setw(28) << "Endpoint"
+            << std::right << std::setw(6) << "Conc"
+            << std::setw(12) << "QPS"
+            << std::setw(10) << "P50(ms)"
+            << std::setw(10) << "P95(ms)"
+            << std::setw(10) << "P99(ms)"
+            << std::setw(8) << "Errs" << "\n";
+  struct SessionHttpCase {
+    const char* name;
+    const char* path;
+    const std::string* payload;
+  };
+  const SessionHttpCase hcases[] = {
+      {"/sessions/get", "/sessions/get", &p_sess_get},
+      {"/sessions/upsert", "/sessions/upsert", &p_sess_upsert},
+      {"/query_by_hash+session", "/query_by_hash", &p_joint_query},
+  };
+  for (const auto& hc : hcases) {
+    for (int conc : cfg.concurrencies) {
+      const auto rep = run_http_workload(port, hc.path, *hc.payload, conc, cfg.duration_sec);
+      std::cout << std::left << std::setw(28) << hc.name
+                << std::right << std::setw(6) << conc
+                << std::setw(12) << std::setprecision(1) << rep.qps
+                << std::setw(10) << std::setprecision(3) << rep.p50_ms
+                << std::setw(10) << rep.p95_ms
+                << std::setw(10) << rep.p99_ms
+                << std::setw(8) << rep.errors << "\n";
+    }
+  }
+  srv.stop();
+  srv_thread.join();
+}
+
 void print_usage(const char* prog) {
   std::cout << "Usage: " << prog << " [options]\n"
             << "  --chunks <n>           Number of prefilled chunks (default: 1000000)\n"
             << "  --shards <pow2>        Shards per ChunkTable (default: 256)\n"
+            << "  --sessions <n>         Number of prefilled sessions (default: 100000)\n"
+            << "  --session-shards <p2>  Shards for SessionTable (default: 64)\n"
             << "  --instances <n>        Number of candidate instances (default: 8)\n"
             << "  --blocks-per-req <n>   Blocks per query request (default: 32)\n"
             << "  --http-threads <n>     HTTP server threads (default: 16)\n"
             << "  --duration-sec <n>     Seconds per concurrency test (default: 3)\n"
             << "  --concurrencies <csv>  Concurrency list (default: 1,4,8,16)\n"
-            << "  --mode <m>             all | rss | engine | http | churn (default: all)\n";
+            << "  --mode <m>             all | rss | engine | http | churn | session (default: all)\n";
 }
 
 }  // namespace
@@ -297,6 +522,15 @@ int main(int argc, char** argv) {
         if ((cfg.num_shards & (cfg.num_shards - 1)) != 0) {
           throw std::invalid_argument("--shards must be a power of 2");
         }
+      } else if (arg == "--sessions") {
+        cfg.num_sessions = static_cast<size_t>(
+            parse_u64(arg, need_val(arg), 1, std::numeric_limits<size_t>::max()));
+      } else if (arg == "--session-shards") {
+        cfg.session_shards =
+            static_cast<size_t>(parse_u64(arg, need_val(arg), 1, kMaxSessionShards));
+        if ((cfg.session_shards & (cfg.session_shards - 1)) != 0) {
+          throw std::invalid_argument("--session-shards must be a power of 2");
+        }
       } else if (arg == "--instances") {
         cfg.num_instances = static_cast<size_t>(parse_u64(arg, need_val(arg), 1, 1000000));
       } else if (arg == "--blocks-per-req") {
@@ -318,7 +552,7 @@ int main(int argc, char** argv) {
       } else if (arg == "--mode") {
         cfg.mode = need_val(arg);
         if (cfg.mode != "all" && cfg.mode != "rss" && cfg.mode != "engine" &&
-            cfg.mode != "http" && cfg.mode != "churn") {
+            cfg.mode != "http" && cfg.mode != "churn" && cfg.mode != "session") {
           throw std::invalid_argument("invalid --mode: " + cfg.mode);
         }
       } else {
@@ -341,6 +575,10 @@ int main(int argc, char** argv) {
 
   if (cfg.mode == "churn") {
     run_churn_aba_stress(cfg.num_shards);
+    return 0;
+  }
+  if (cfg.mode == "session") {
+    run_session_benchmark(cfg);
     return 0;
   }
 
@@ -443,8 +681,8 @@ int main(int argc, char** argv) {
         std::vector<std::thread> ths;
         for (int c = 0; c < conc; ++c) {
           ths.emplace_back([&, c]() {
-            QueryByHashRequest qh{"d", "bench", cands, include_ranges, query_digests, 0, ""};
-            QueryByTokensRequest qt{"d", "bench", cands, include_ranges, query_tokens, 0, ""};
+            QueryByHashRequest qh{"d", "bench", cands, include_ranges, query_digests, 0, "", ""};
+            QueryByTokensRequest qt{"d", "bench", cands, include_ranges, query_tokens, 0, "", ""};
             auto& loc = samples[static_cast<size_t>(c)];
             loc.reserve(65536);
             while (!stop.load(std::memory_order_relaxed)) {
@@ -620,6 +858,7 @@ int main(int argc, char** argv) {
 
   if (cfg.mode == "all") {
     run_churn_aba_stress(cfg.num_shards);
+    run_session_benchmark(cfg);
   }
   return 0;
 }

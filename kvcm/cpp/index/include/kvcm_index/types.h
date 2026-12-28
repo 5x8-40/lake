@@ -19,6 +19,12 @@ namespace kvcm::index {
 constexpr uint32_t kEmptyInstId = 0;
 constexpr size_t kInlineInstSlots = 4;
 constexpr size_t kMaxShards = 65536;
+constexpr size_t kMaxSessionShards = 4096;
+constexpr size_t kMaxSessionIdLen = 256;
+constexpr size_t kMaxBranchIdLen = 128;
+constexpr size_t kMaxLayoutIdLen = 256;
+constexpr size_t kMaxInstanceNameLen = 256;
+constexpr size_t kMaxSessionPrefixHashes = 4096;
 
 struct StringViewHash {
   using is_transparent = void;
@@ -48,6 +54,18 @@ enum MediaMask : uint8_t {
   kMediaLocalDisk = 1 << 1,  // local_disk
   kMediaNof = 1 << 2,        // NoF
 };
+
+// Session lifecycle state (aligned with D8 §5.2 L1 Session & KV loop).
+enum class SessionState : uint8_t {
+  kObserving = 0,
+  kActive = 1,
+  kPaused = 2,
+  kRetained = 3,
+  kReleasing = 4,
+  kClosed = 5,
+};
+
+constexpr uint32_t kMaxSessionState = static_cast<uint32_t>(SessionState::kClosed);
 
 enum class BlockRangeState : uint8_t {
   kLocal = 0,
@@ -172,6 +190,44 @@ struct CandidateQueryResult {
   std::vector<BlockRange> ranges;
 };
 
+struct SessionRecord {
+  std::string session_id;
+  std::string branch_id;
+  std::string layout_id;
+  std::string last_instance_name;
+  uint32_t last_inst_id = kEmptyInstId;
+  uint32_t context_version = 0;
+  SessionState state = SessionState::kActive;
+  uint32_t eta_ms = 0;
+  float reuse_prob = 0.0f;
+  uint32_t ttl_sec = 0;
+  uint32_t expires_at_sec = 0;
+  uint32_t updated_at_sec = 0;
+  Digest32 frontier_hash{};
+  bool has_frontier = false;
+  std::vector<Digest32> prefix_hashes;
+};
+
+struct SessionView {
+  bool found = false;
+  std::string session_id;
+  std::string branch_id;
+  std::string layout_id;
+  std::string last_instance_name;
+  uint32_t last_inst_id = kEmptyInstId;
+  bool last_instance_live = false;
+  uint32_t context_version = 0;
+  SessionState state = SessionState::kObserving;
+  uint32_t eta_ms = 0;
+  float reuse_prob = 0.0f;
+  uint32_t ttl_sec = 0;
+  uint32_t expires_at_sec = 0;
+  uint32_t updated_at_sec = 0;
+  Digest32 frontier_hash{};
+  bool has_frontier = false;
+  size_t prefix_len = 0;
+};
+
 struct QueryResult {
   std::string decision_id;
   std::string layout_id;
@@ -179,6 +235,14 @@ struct QueryResult {
   uint32_t block_size = 128;
   uint64_t pool_prefix_tokens = 0;
   std::vector<CandidateQueryResult> candidates;
+  std::optional<SessionView> session;
+};
+
+struct SessionStats {
+  uint64_t active_sessions = 0;
+  uint64_t clock_evictions = 0;
+  uint64_t gc_sweeps = 0;
+  uint64_t gc_evicted_sessions = 0;
 };
 
 struct PoolStatusItem {
@@ -214,6 +278,10 @@ struct EngineStats {
   uint64_t gc_pruned_inst_refs = 0;
   uint64_t gc_shrunk_overflows = 0;
   uint64_t gc_evicted_rows = 0;
+  uint64_t active_sessions = 0;
+  uint64_t session_evictions = 0;
+  uint64_t session_gc_sweeps = 0;
+  uint64_t session_gc_evicted = 0;
   uint64_t rss_bytes = 0;
   uint64_t vm_size_bytes = 0;
   std::vector<TableStats> per_layout;

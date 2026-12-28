@@ -114,6 +114,7 @@ class InstanceDirectory {
                                    std::string_view incarnation);
   UnregisterResult unregister_instance(std::string_view instance_name,
                                        std::string_view incarnation = {});
+  size_t prune_expired_tombstones(uint32_t now_sec = 0);
 
  private:
   friend class ChunkTable;
@@ -134,7 +135,7 @@ class InstanceDirectory {
   alignas(64) std::atomic<uint64_t> epoch_{0};
   mutable std::mutex write_mu_;
   uint64_t manager_epoch_ = 1;
-  std::shared_ptr<const Snapshot> snapshot_;
+  std::atomic<std::shared_ptr<const Snapshot>> snapshot_;
 };
 
 }  // namespace kvcm::index
