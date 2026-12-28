@@ -173,7 +173,7 @@ Router HTTP 请求 (layout_id, 候选实例列表, 逻辑块哈希/token 序列,
 
 与 `ChunkTable` 同级的独立分桶哈希表，承接 [`D8-joint-scheduling.md`](D8-joint-scheduling.md) 与 L0/L1 会话亲和、分支上下文及生命周期视图。状态字段采用与 `PoolState` / `MediaMask` 一致的数字枚举口径：
 
-**`SessionState`（会话生命周期状态，`uint8_t` 枚举，与 D8 §5.2 逐项对应）**：
+**`SessionState`（会话生命周期状态，`uint8_t` 枚举，与 D8 §5.2 7 态逐项对应）**：
 
 | 枚举值 | 常量名 | 含义 |
 |---:|---|---|
@@ -183,6 +183,7 @@ Router HTTP 请求 (layout_id, 候选实例列表, 逻辑块哈希/token 序列,
 | `3` | `kRetained` | 明确保留（已固定驻留或预保留前缀） |
 | `4` | `kReleasing` | 正在释放或降层中 |
 | `5` | `kClosed` | 已结束（Clock 淘汰时优先回收） |
+| `6` | `kMigrating` | 迁移中（节点下线触发搬迁，完成后回切活跃） |
 
 `SessionTable` 的 Key / Value 内存结构如下：
 
@@ -194,7 +195,7 @@ Router HTTP 请求 (layout_id, 候选实例列表, 逻辑块哈希/token 序列,
   │                             │  ├─ branch_id (<=128B) / layout_id (<=256B)              │
   │                             │  ├─ last_instance_name (<=256B) + last_inst_id (uint32)  │
   │                             │  ├─ context_version (uint32)                             │
-  │                             │  ├─ state (uint8): SessionState 枚举 (0..5)              │
+  │                             │  ├─ state (uint8): SessionState 枚举 (0..6)              │
   │                             │  ├─ eta_ms (uint32) + reuse_prob (float [0.0, 1.0])      │
   │                             │  ├─ ttl_sec / expires_at_sec / updated_at_sec (uint32)   │
   │                             │  ├─ frontier_hash (32 B) + has_frontier (bool)           │
@@ -321,8 +322,8 @@ Offset  Size  Field           Semantics
 ### 5.3 会话状态表（`include/kvcm_index/session_table.h`）
 
 - **分桶锁与透明查找**：默认 `64` 桶（支持 `[1, 4096]` 内任意 2 的幂），每桶 64 B 对齐的 `std::shared_mutex` + `ankerl::unordered_dense::map<std::string, Entry, StringViewHash, std::equal_to<>>`；`get` / `get_view` / `erase` 全程透明 `std::string_view` 查找，热读路径零 `std::string` 堆分配。
-- **硬容量与输入防护**：强制校验字段长度上限（`session_id <= 256`、`branch_id <= 128`、`layout_id <= 256`、`last_instance_name <= 256`、`prefix_hashes <= 4096`）、枚举范围（`state ∈ [0, 5]`）与浮点合法性（`reuse_prob ∈ [0.0, 1.0]` 且有限值）；每桶硬上限 `max_per_shard = ceil(max_sessions / num_shards)`，满载时执行 Clock 淘汰（优先回收过期或 `kClosed` 会话），防止 DoS 或 OOM。
-- **TTL 与 `ttl_sec=0` 零泄漏语义**：写操作按 64 位饱和加法计算 `expires_at_sec`；显式传 `ttl_sec=0` 直接删除已有会话且不写入新条目；读操作惰性过滤过期条目；后台 GC 线程每拍按两阶段（`shared_lock` 扫描 → 仅脏桶加 `unique_lock` 复核后删除）清理过期会话，即使尚未注册任何 `layout_id` 也能持续回收。
+- **硬容量与输入防护**：强制校验字段长度上限（`session_id <= 256`、`branch_id <= 128`、`layout_id <= 256`、`last_instance_name <= 256`、`prefix_hashes <= 4096`）、枚举范围（`state ∈ [0, 6]`）与浮点合法性（`reuse_prob ∈ [0.0, 1.0]` 且有限值）；每桶硬上限 `max_per_shard = ceil(max_sessions / num_shards)`，满载时执行 Clock 淘汰（优先回收过期或 `kClosed` 会话），防止 DoS 或 OOM。
+- **TTL、`ttl_sec=0` 零泄漏与原子游标无写锁 GC**：写操作按 64 位饱和加法计算 `expires_at_sec`（覆写已逻辑过期但尚未被 GC 物理移除的槽位时返回 `created=true`）；显式传 `ttl_sec=0` 直接删除已有会话且不写入新条目；读操作惰性过滤过期条目；每桶 `gc_cursor` 与 `gc_sweeps` 均采用 `std::atomic`，后台 GC 线程在 `shared_lock` 下完成扫描与游标推进，干净分桶全程零写锁（避免高并发读下尾部过期会话饥饿），仅对存在过期条目的脏桶加 `unique_lock` 复核后删除，且即使尚未注册任何 `layout_id` 也能持续回收。
 
 ### 5.4 并发控制要点
 
@@ -334,7 +335,7 @@ Offset  Size  Field           Semantics
 
 ## 6. HTTP/1.1 JSON 接口
 
-服务基于 `cpp-httplib` 与 `nlohmann/json` 实现多线程 HTTP/1.1 接口，启用 `TCP_NODELAY`、Keep-Alive、请求体上限（默认 `16 MiB`）与线程池队列上限（默认 `4096`）。所有接口严格校验 JSON 字段类型、字符串长度与数值范围（包括 `incarnation`/`generation`、`instance_name`/`instance_id`、`ttl_sec`、`media <= 7`、`state ∈ [0, 5]`、`reuse_prob ∈ [0.0, 1.0]`、`num_shards ∈ [1, 65536]` 且为 2 的幂、`max_chunks >= 0`）。参数与 JSON 格式错误返回 HTTP `400`，目标会话不存在或已过期返回 HTTP `404`，服务端 I/O 或内部异常返回 HTTP `500`。
+服务基于 `cpp-httplib` 与 `nlohmann/json` 实现多线程 HTTP/1.1 接口，启用 `TCP_NODELAY`、Keep-Alive、请求体上限（默认 `16 MiB`）与线程池队列上限（默认 `4096`）。所有接口严格校验 JSON 字段类型、字符串长度与数值范围（包括 `incarnation`/`generation`、`instance_name`/`instance_id`、`ttl_sec`、`media <= 7`、`state ∈ [0, 6]`、`reuse_prob ∈ [0.0, 1.0]`、`num_shards ∈ [1, 65536]` 且为 2 的幂、`max_chunks >= 0`）。参数与 JSON 格式错误返回 HTTP `400`，目标会话不存在或已过期返回 HTTP `404`，服务端 I/O 或内部异常返回 HTTP `500`。
 
 | 分类 | 端点 | 核心入参 | 核心响应 |
 |---|---|---|---|
@@ -344,7 +345,7 @@ Offset  Size  Field           Semantics
 | **对账** | `POST /batch_apply_pool_status` | `layout_id, items[{digest, pool_state, media?, ttl_sec?}]` | `applied` |
 | **单实例失效** | `POST /batch_invalidate_instance` | `layout_id, instance_name/inst_id, incarnation?, digests[]` | `updated, not_found`（只清该 `inst_id`，保留 `pool_state`） |
 | **全池移除** | `POST /batch_remove_pool` | `layout_id, digests[], ttl_sec?` | `removed, not_found`（置 `pool_state=absent`、清全实例槽、递增 `revision`） |
-| **会话写入** | `POST /sessions/upsert` | `session_id, branch_id?, layout_id?, last_instance_name?, last_inst_id?, context_version?, state?, eta_ms?, reuse_prob?, ttl_sec?, frontier_hash?, prefix_hashes?` | `session_id, stored, created, expired_immediately, last_inst_id, last_instance_live, expires_at_sec, updated_at_sec, directory_epoch` |
+| **会话写入** | `POST /sessions/upsert` | **整行覆盖（PUT 语义）**：`session_id, branch_id?, layout_id?, last_instance_name?, last_inst_id?, context_version?, state?, eta_ms?, reuse_prob?, ttl_sec?, frontier_hash?, prefix_hashes?`（未传可选字段重置为默认值；同时传 `last_instance_name` 与非零 `last_inst_id` 时校验目录映射一致性，错配返回 `400`） | `session_id, stored, created, expired_immediately, last_inst_id, last_instance_live, expires_at_sec, updated_at_sec, directory_epoch`（覆写已逻辑过期槽位时 `created=true`） |
 | **会话查询** | `POST /sessions/get` | `session_id` | 命中返回 `200` 及完整 `SessionRecord`、`last_instance_live`、`directory_epoch`；不存在或已过期返回 `404` |
 | **会话删除** | `POST /sessions/delete` | `session_id` | 成功返回 `200 {session_id, deleted:true}`；不存在或已过期返回 `404` |
 | **实例注册** | `POST /instances/register` | `instance_name, incarnation` | `instance_name, incarnation, inst_id, replaced_inst_id, directory_epoch, reused_existing` |

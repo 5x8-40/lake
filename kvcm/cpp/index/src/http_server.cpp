@@ -420,8 +420,7 @@ void IndexHttpServer::register_routes() {
     const std::string sid = require_session_id(body);
     std::string branch_id = get_optional_string(body, "branch_id");
     std::string layout_id = get_optional_string(body, "layout_id");
-    std::string last_inst_name =
-        get_optional_string(body, "last_instance_name", "last_instance_id");
+    std::string last_inst_name = get_optional_string(body, "last_instance_name");
 
     SessionTable::UpsertInput in;
     in.session_id = sid;

@@ -1320,9 +1320,79 @@ void test_session_table_and_http_api() {
     const auto st_cap = eng.stats();
     EXPECT_TRUE(st_cap.active_sessions <= 16U);
     EXPECT_TRUE(st_cap.session_evictions >= 64U);
+
+    // P2-2: Overwriting a logically expired (not-yet-GC'd) slot reports created=true.
+    SessionTable::UpsertInput exp_slot;
+    exp_slot.session_id = "reborn-slot";
+    exp_slot.ttl_sec = 10U;
+    auto ur_first = eng.upsert_session(std::move(exp_slot), 4000);
+    EXPECT_TRUE(ur_first.created);
+    SessionTable::UpsertInput exp_slot_upd;
+    exp_slot_upd.session_id = "reborn-slot";
+    exp_slot_upd.ttl_sec = 10U;
+    auto ur_live_upd = eng.upsert_session(std::move(exp_slot_upd), 4005);
+    EXPECT_TRUE(!ur_live_upd.created);
+    SessionTable::UpsertInput exp_slot_reborn;
+    exp_slot_reborn.session_id = "reborn-slot";
+    exp_slot_reborn.ttl_sec = 30U;
+    auto ur_reborn = eng.upsert_session(std::move(exp_slot_reborn), 4020);
+    EXPECT_TRUE(ur_reborn.created);
   }
 
-  // 2) Concurrent R/W + joint query + background GC under TSan.
+  // 1b) P1-1 regression: single shard >64 entries under continuous concurrent reads
+  //     must advance gc_cursor without unique_lock starvation and evict tail expired entries.
+  {
+    IndexEngine::Config cfg;
+    cfg.enable_background_gc = false;
+    cfg.sessions.num_shards = 1;
+    cfg.sessions.max_sessions = 512;
+    cfg.sessions.default_ttl_sec = 3600;
+    IndexEngine eng(cfg);
+
+    for (int i = 0; i < 100; ++i) {
+      SessionTable::UpsertInput in;
+      in.session_id = "hot-" + std::to_string(i);
+      in.ttl_sec = 3600U;
+      eng.upsert_session(std::move(in), 5000);
+    }
+    for (int i = 0; i < 60; ++i) {
+      SessionTable::UpsertInput in;
+      in.session_id = "tail-exp-" + std::to_string(i);
+      in.ttl_sec = 5U;
+      eng.upsert_session(std::move(in), 5000);
+    }
+    EXPECT_EQ(eng.stats().active_sessions, 160U);
+
+    std::atomic<bool> stop_readers{false};
+    std::atomic<uint64_t> concurrent_reads{0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+      readers.emplace_back([&, t]() {
+        uint64_t iter = 0;
+        while (!stop_readers.load(std::memory_order_relaxed)) {
+          (void)eng.get_session("hot-" + std::to_string((iter + static_cast<uint64_t>(t)) % 100),
+                                5010);
+          concurrent_reads.fetch_add(1, std::memory_order_relaxed);
+          ++iter;
+        }
+      });
+    }
+
+    // Batch size 64 < 100 live head entries: cursor must advance past head under heavy readers.
+    for (int step = 0; step < 12; ++step) {
+      eng.run_gc_step(64, 5010);
+    }
+    stop_readers.store(true, std::memory_order_release);
+    for (auto& th : readers) th.join();
+
+    const auto st_tail = eng.stats();
+    EXPECT_TRUE(concurrent_reads.load() > 0U);
+    EXPECT_EQ(st_tail.active_sessions, 100U);
+    EXPECT_EQ(st_tail.session_gc_evicted, 60U);
+    EXPECT_EQ(st_tail.session_gc_sweeps, 12U);
+  }
+
+  // 2) Concurrent R/W + joint query + background GC under TSan (P2-4: atomic error count).
   {
     IndexEngine::Config cfg;
     cfg.enable_background_gc = true;
@@ -1340,6 +1410,7 @@ void test_session_table_and_http_api() {
 
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> reads{0};
+    std::atomic<uint64_t> missing_views{0};
     std::vector<std::thread> ths;
     for (int t = 0; t < 4; ++t) {
       ths.emplace_back([&, t]() {
@@ -1351,7 +1422,9 @@ void test_session_table_and_http_api() {
         while (!stop.load(std::memory_order_relaxed)) {
           q.session_id = "conc-s-" + std::to_string((iter + static_cast<uint64_t>(t)) % 64);
           auto r = eng.query_by_hash(q);
-          EXPECT_TRUE(r.session.has_value());
+          if (!r.session.has_value()) {
+            missing_views.fetch_add(1, std::memory_order_relaxed);
+          }
           reads.fetch_add(1, std::memory_order_relaxed);
           ++iter;
         }
@@ -1380,6 +1453,7 @@ void test_session_table_and_http_api() {
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
     stop.store(true, std::memory_order_release);
     for (auto& th : ths) th.join();
+    EXPECT_EQ(missing_views.load(), 0U);
     EXPECT_TRUE(reads.load() > 100U);
   }
 
@@ -1407,6 +1481,10 @@ void test_session_table_and_http_api() {
                            R"({"instance_name":"gpu-0","incarnation":"inc-1"})",
                            "application/json");
     EXPECT_TRUE(r_inst && r_inst->status == 200);
+    auto r_inst2 = cli.Post("/instances/register",
+                            R"({"instance_name":"gpu-1","incarnation":"inc-1"})",
+                            "application/json");
+    EXPECT_TRUE(r_inst2 && r_inst2->status == 200);
     auto r_lay = cli.Post("/layouts/register",
                           R"({"layout_id":"qwen-s","block_size":128})",
                           "application/json");
@@ -1519,6 +1597,28 @@ void test_session_table_and_http_api() {
                              "application/json");
     EXPECT_TRUE(r_get404 && r_get404->status == 404);
 
+    // P1-2: state=6 (kMigrating) accepted; state=7 rejected with 400.
+    auto r_mig = cli.Post(
+        "/sessions/upsert",
+        R"({"session_id":"mig-sess","last_instance_name":"gpu-0","last_inst_id":1,"state":6})",
+        "application/json");
+    EXPECT_TRUE(r_mig && r_mig->status == 200);
+    auto r_mig_get = cli.Post("/sessions/get", R"({"session_id":"mig-sess"})", "application/json");
+    EXPECT_TRUE(r_mig_get && r_mig_get->status == 200);
+    EXPECT_EQ(json::parse(r_mig_get->body)["state"].get<uint32_t>(), 6U);
+
+    // P1-3: mismatched (last_instance_name, last_inst_id) returns 400.
+    auto b_mismatch1 = cli.Post(
+        "/sessions/upsert",
+        R"({"session_id":"bad-aff","last_instance_name":"gpu-0","last_inst_id":2})",
+        "application/json");
+    EXPECT_TRUE(b_mismatch1 && b_mismatch1->status == 400);
+    auto b_mismatch2 = cli.Post(
+        "/sessions/upsert",
+        R"({"session_id":"bad-aff2","last_instance_name":"gpu-unknown","last_inst_id":1})",
+        "application/json");
+    EXPECT_TRUE(b_mismatch2 && b_mismatch2->status == 400);
+
     // Strict 400 validation cases
     auto b1 = cli.Post("/sessions/upsert", R"({"session_id":""})", "application/json");
     EXPECT_TRUE(b1 && b1->status == 400);
@@ -1527,7 +1627,7 @@ void test_session_table_and_http_api() {
                        "application/json");
     EXPECT_TRUE(b2 && b2->status == 400);
     auto b3 = cli.Post("/sessions/upsert",
-                       R"({"session_id":"ok","state":6})", "application/json");
+                       R"({"session_id":"ok","state":7})", "application/json");
     EXPECT_TRUE(b3 && b3->status == 400);
     auto b4 = cli.Post("/sessions/upsert",
                        R"({"session_id":"ok","state":"active"})", "application/json");

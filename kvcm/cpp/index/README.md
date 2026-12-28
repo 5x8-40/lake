@@ -6,10 +6,10 @@
 
 | 路径 | 职责 |
 |---|---|
-| `include/kvcm_index/types.h` | `Digest32`、数字枚举（`PoolState`、`MediaMask`、`SessionState`）、`ClockRef`（`mutable std::atomic<uint8_t>`）、会话与查询结构体 |
+| `include/kvcm_index/types.h` | `Digest32`、数字枚举（`PoolState`、`MediaMask`、`SessionState` 0..6）、`ClockRef`（`mutable std::atomic<uint8_t>`）、会话与查询结构体 |
 | `include/kvcm_index/instance_directory.h`、`src/instance_directory.cpp` | `InstanceDirectory`（C++20 `atomic<shared_ptr<const Snapshot>>`、线程本地 `(dir_id, epoch)` 缓存、滑窗位图、墓碑清理与高水位持久化） |
 | `include/kvcm_index/chunk_table.h`、`src/chunk_table.cpp` | 32 B `ChunkRow`（4 槽内联 + `unique_ptr<vector<uint32_t>>` 溢出回缩）、256 分桶哈希表、Clock 淘汰、负缓存保护与后台轮转清理 |
-| `include/kvcm_index/session_table.h`、`src/session_table.cpp` | 同级独立 `SessionTable`（64 分桶哈希表、透明 `string_view` 查找、TTL 与 `ttl=0` 零泄漏、容量上限 Clock 淘汰与后台 GC 清理） |
+| `include/kvcm_index/session_table.h`、`src/session_table.cpp` | 同级独立 `SessionTable`（64 分桶哈希表、透明 `string_view` 查找、整行覆盖 upsert、TTL 与 `ttl=0` 零泄漏、容量上限 Clock 淘汰与原子游标无写锁干净桶 GC） |
 | `include/kvcm_index/hasher.h`、`src/hasher.cpp` | `VllmChainHasher`（vLLM 0.30.0 `pickle protocol 5` + OpenSSL EVP SHA-256） |
 | `include/kvcm_index/index_engine.h`、`src/index_engine.cpp` | `IndexEngine`（内置 `layout_id -> ChunkTable` 映射、块与会话联合查询引擎、批量写删与会话 CRUD 入口、统一后台 GC 调度） |
 | `include/kvcm_index/http_server.h`、`src/http_server.cpp`、`src/main.cpp` | 多线程 HTTP/1.1 JSON 接口（含 `/sessions/{upsert,get,delete}` 与 `400/404/500` 严格校验）与服务入口 |

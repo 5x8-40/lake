@@ -27,7 +27,7 @@ void validate_upsert_input(const SessionTable::UpsertInput& in) {
     throw std::invalid_argument("last_instance_name exceeds max length (256)");
   }
   if (static_cast<uint32_t>(in.state) > kMaxSessionState) {
-    throw std::invalid_argument("session state out of range (0..5)");
+    throw std::invalid_argument("session state out of range (0..6)");
   }
   if (!std::isfinite(in.reuse_prob) || in.reuse_prob < 0.0f || in.reuse_prob > 1.0f) {
     throw std::invalid_argument("reuse_prob must be within [0.0, 1.0]");
@@ -121,6 +121,8 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input,
     auto [ins_it, ok] = shard.map.emplace(std::string(input.session_id), Entry{});
     (void)ok;
     it = ins_it;
+    created = true;
+  } else if (is_expired(it->second.record, now_sec)) {
     created = true;
   }
 
@@ -227,15 +229,19 @@ SessionTable::GcStepResult SessionTable::gc_sweep_one_shard(size_t batch_size,
   res.shard_idx = sid;
   auto& shard = shards_[sid];
 
-  // Phase 1: shared_lock scan; clean shards take no unique_lock.
+  // Phase 1: shared_lock scan with atomic cursor/sweeps; clean shards take zero unique_lock.
   std::vector<std::string> expired_keys;
-  size_t next_cursor = 0;
   {
     std::shared_lock<std::shared_mutex> rlock(shard.mu);
     const auto& vals = shard.map.values();
     const size_t n = vals.size();
-    if (n == 0) return res;
-    size_t cursor = (shard.gc_cursor < n) ? shard.gc_cursor : 0;
+    if (n == 0) {
+      shard.gc_cursor.store(0, std::memory_order_relaxed);
+      shard.gc_sweeps.fetch_add(1, std::memory_order_relaxed);
+      return res;
+    }
+    size_t cursor = shard.gc_cursor.load(std::memory_order_relaxed);
+    if (cursor >= n) cursor = 0;
     const size_t limit = std::min(batch_size, n);
     for (size_t i = 0; i < limit; ++i) {
       const auto& kv = vals[cursor];
@@ -245,22 +251,16 @@ SessionTable::GcStepResult SessionTable::gc_sweep_one_shard(size_t batch_size,
       }
       cursor = (cursor + 1U < n) ? (cursor + 1U) : 0;
     }
-    next_cursor = cursor;
+    shard.gc_cursor.store(cursor, std::memory_order_relaxed);
+    shard.gc_sweeps.fetch_add(1, std::memory_order_relaxed);
   }
 
   if (expired_keys.empty()) {
-    std::unique_lock<std::shared_mutex> wlock(shard.mu, std::try_to_lock);
-    if (wlock.owns_lock()) {
-      shard.gc_cursor = next_cursor;
-      ++shard.gc_sweeps;
-    }
     return res;
   }
 
   // Phase 2: unique_lock cleanup re-verifying expiry (a concurrent upsert may have refreshed TTL).
   std::unique_lock<std::shared_mutex> wlock(shard.mu);
-  ++shard.gc_sweeps;
-  shard.gc_cursor = next_cursor;
   for (const auto& key : expired_keys) {
     auto it = shard.map.find(key);
     if (it != shard.map.end() && is_expired(it->second.record, now_sec)) {
@@ -278,7 +278,7 @@ SessionStats SessionTable::stats() const {
     std::shared_lock<std::shared_mutex> lock(shard.mu);
     out.active_sessions += shard.map.size();
     out.clock_evictions += shard.clock_evictions;
-    out.gc_sweeps += shard.gc_sweeps;
+    out.gc_sweeps += shard.gc_sweeps.load(std::memory_order_relaxed);
     out.gc_evicted_sessions += shard.gc_evicted_sessions;
   }
   return out;

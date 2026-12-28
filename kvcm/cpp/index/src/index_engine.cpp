@@ -404,10 +404,15 @@ ChunkTable::BatchRemoveResult IndexEngine::batch_remove_pool(
 IndexEngine::SessionUpsertResult IndexEngine::upsert_session(
     SessionTable::UpsertInput input, uint32_t now_sec) {
   const auto& snap = directory_.borrow_tls_snapshot();
-  if (input.last_inst_id == kEmptyInstId && !input.last_instance_name.empty()) {
+  if (!input.last_instance_name.empty()) {
     const auto it = snap.by_name.find(input.last_instance_name);
-    if (it != snap.by_name.end()) {
-      input.last_inst_id = it->second.inst_id;
+    if (input.last_inst_id == kEmptyInstId) {
+      if (it != snap.by_name.end()) {
+        input.last_inst_id = it->second.inst_id;
+      }
+    } else if (it == snap.by_name.end() || it->second.inst_id != input.last_inst_id) {
+      throw std::invalid_argument(
+          "last_instance_name and last_inst_id mismatch in InstanceDirectory");
     }
   }
   const uint32_t effective_now = (now_sec > 0) ? now_sec : monotonic_now_sec();

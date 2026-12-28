@@ -90,9 +90,9 @@ class SessionTable {
     mutable std::shared_mutex mu;
     ankerl::unordered_dense::map<std::string, Entry, StringViewHash, std::equal_to<>> map;
     size_t clock_hand = 0;
-    size_t gc_cursor = 0;
+    std::atomic<size_t> gc_cursor{0};
     uint64_t clock_evictions = 0;
-    uint64_t gc_sweeps = 0;
+    std::atomic<uint64_t> gc_sweeps{0};
     uint64_t gc_evicted_sessions = 0;
   };
 

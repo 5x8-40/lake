@@ -55,7 +55,7 @@ enum MediaMask : uint8_t {
   kMediaNof = 1 << 2,        // NoF
 };
 
-// Session lifecycle state (aligned with D8 §5.2 L1 Session & KV loop).
+// Session lifecycle state (aligned 1:1 with D8 §5.2 7-state L1 Session & KV loop).
 enum class SessionState : uint8_t {
   kObserving = 0,
   kActive = 1,
@@ -63,9 +63,10 @@ enum class SessionState : uint8_t {
   kRetained = 3,
   kReleasing = 4,
   kClosed = 5,
+  kMigrating = 6,
 };
 
-constexpr uint32_t kMaxSessionState = static_cast<uint32_t>(SessionState::kClosed);
+constexpr uint32_t kMaxSessionState = static_cast<uint32_t>(SessionState::kMigrating);
 
 enum class BlockRangeState : uint8_t {
   kLocal = 0,
