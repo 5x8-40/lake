@@ -56,6 +56,13 @@ std::ostream& operator<<(std::ostream& os, SessionState s) {
     }                                                                         \
   } while (0)
 
+template <typename IntT>
+std::string prefixed_id(const char* prefix, IntT n) {
+  std::string out(prefix);
+  out += std::to_string(n);
+  return out;
+}
+
 Digest32 make_digest(uint64_t id) {
   std::vector<int64_t> toks(4);
   toks[0] = static_cast<int64_t>(id);
@@ -159,14 +166,14 @@ void test_row_size_and_inline_overflow_lifecycle() {
 
   std::vector<uint32_t> ids;
   for (int i = 0; i < 10; ++i) {
-    auto r = eng.register_instance("inst-" + std::to_string(i), "inc-1");
+    auto r = eng.register_instance(prefixed_id("inst-", i), "inc-1");
     ids.push_back(r.inst_id);
   }
 
   const Digest32 d = make_digest(1001);
   // 1..4 replicas remain strictly inline (zero overflow).
   for (int i = 0; i < 4; ++i) {
-    eng.batch_mark_ready("lay-1", "inst-" + std::to_string(i), "inc-1", 0, {d});
+    eng.batch_mark_ready("lay-1", prefixed_id("inst-", i), "inc-1", 0, {d});
     auto st = eng.stats();
     EXPECT_EQ(st.total_chunks, 1U);
     EXPECT_EQ(st.inline_chunks, 1U);
@@ -175,7 +182,7 @@ void test_row_size_and_inline_overflow_lifecycle() {
 
   // 5th..10th live replica promotes to overflow.
   for (int i = 4; i < 10; ++i) {
-    eng.batch_mark_ready("lay-1", "inst-" + std::to_string(i), "inc-1", 0, {d});
+    eng.batch_mark_ready("lay-1", prefixed_id("inst-", i), "inc-1", 0, {d});
     auto st = eng.stats();
     EXPECT_EQ(st.total_chunks, 1U);
     EXPECT_EQ(st.inline_chunks, 0U);
@@ -187,7 +194,7 @@ void test_row_size_and_inline_overflow_lifecycle() {
   q.layout_id = "lay-1";
   q.seq_hashes = {d};
   for (int i = 0; i < 10; ++i) {
-    q.candidates.push_back({"inst-" + std::to_string(i), "inc-1"});
+    q.candidates.push_back({prefixed_id("inst-", i), "inc-1"});
   }
   auto qr = eng.query_by_hash(q);
   EXPECT_EQ(qr.pool_prefix_tokens, 128U);
@@ -198,7 +205,7 @@ void test_row_size_and_inline_overflow_lifecycle() {
 
   // Invalidate 6 instances -> drops from 10 to 4 -> auto-shrinks back to Inline!
   for (int i = 0; i < 6; ++i) {
-    eng.batch_invalidate_instance("lay-1", "inst-" + std::to_string(i), "inc-1", 0, {d});
+    eng.batch_invalidate_instance("lay-1", prefixed_id("inst-", i), "inc-1", 0, {d});
   }
   auto st_after = eng.stats();
   EXPECT_EQ(st_after.total_chunks, 1U);
@@ -268,7 +275,7 @@ void test_row_size_and_inline_overflow_lifecycle() {
   EXPECT_TRUE(r_shrink_found.is_overflow());
   EXPECT_TRUE(r_shrink_new.is_overflow());
   // Unregister 3 of 6 -> 3 live left in overflow
-  for (int i = 0; i < 3; ++i) eng.unregister_instance("inst-" + std::to_string(i), "inc-1");
+  for (int i = 0; i < 3; ++i) eng.unregister_instance(prefixed_id("inst-", i), "inc-1");
   const auto snap2 = eng.directory().snapshot();
   // Branch 1: re-add already-present live inst-3 -> shrinks from 3 to inline
   r_shrink_found.add_instance(ids[3], *snap2, delta);
@@ -292,11 +299,11 @@ void test_inline_dead_slot_overwrite() {
   IndexEngine eng(cfg);
 
   for (int i = 0; i < 5; ++i) {
-    eng.register_instance("n-" + std::to_string(i), "v1");
+    eng.register_instance(prefixed_id("n-", i), "v1");
   }
   const Digest32 d = make_digest(2002);
   for (int i = 0; i < 4; ++i) {
-    eng.batch_mark_ready("lay", "n-" + std::to_string(i), "v1", 0, {d});
+    eng.batch_mark_ready("lay", prefixed_id("n-", i), "v1", 0, {d});
   }
   EXPECT_EQ(eng.stats().overflow_chunks, 0U);
 
@@ -311,7 +318,7 @@ void test_inline_dead_slot_overwrite() {
 void test_instance_directory_cow_aba_and_persistence() {
   const std::filesystem::path tmp_dir =
       std::filesystem::temp_directory_path() /
-      ("kvcm_test_hw_" + std::to_string(::getpid()));
+      (prefixed_id("kvcm_test_hw_", ::getpid()));
   std::filesystem::create_directories(tmp_dir);
   const std::string hw_path = (tmp_dir / "hw_mark.txt").string();
   std::remove(hw_path.c_str());
@@ -539,11 +546,11 @@ void test_pool_remove_and_pool_status() {
   IndexEngine eng(cfg);
 
   for (int i = 0; i < 6; ++i) {
-    eng.register_instance("w-" + std::to_string(i), "g1");
+    eng.register_instance(prefixed_id("w-", i), "g1");
   }
   const Digest32 d = make_digest(5005);
   for (int i = 0; i < 6; ++i) {
-    eng.batch_mark_ready("lay", "w-" + std::to_string(i), "g1", 0, {d});
+    eng.batch_mark_ready("lay", prefixed_id("w-", i), "g1", 0, {d});
   }
   EXPECT_EQ(eng.stats().overflow_chunks, 1U);
 
@@ -577,7 +584,7 @@ void test_ttl_clock_eviction_and_gc() {
   // 4 shards, max 16 chunks (4 per shard) to test per-shard Clock eviction.
   eng.register_layout(LayoutConfig{"cap-lay", "m", 128, "vllm-none-hash", 4, 16});
   for (int i = 0; i < 6; ++i) {
-    eng.register_instance("c-" + std::to_string(i), "g1");
+    eng.register_instance(prefixed_id("c-", i), "g1");
   }
 
   std::vector<Digest32> keys;
@@ -592,7 +599,7 @@ void test_ttl_clock_eviction_and_gc() {
   const Digest32 d_hot = make_digest(7001);
   const Digest32 d_exp = make_digest(7002);
   for (int i = 0; i < 6; ++i) {
-    eng.batch_mark_ready("gc-lay", "c-" + std::to_string(i), "g1", 0, {d_hot},
+    eng.batch_mark_ready("gc-lay", prefixed_id("c-", i), "g1", 0, {d_hot},
                          kMediaNone, 0, nullptr, 100);
   }
   eng.batch_mark_ready("gc-lay", "c-0", "g1", 0, {d_exp}, kMediaNone, 10, nullptr, 100);
@@ -607,7 +614,7 @@ void test_ttl_clock_eviction_and_gc() {
 
   // Unregister 4 of 6 instances -> d_hot has 2 live instances left (should shrink <=4 in GC).
   for (int i = 0; i < 4; ++i) {
-    eng.unregister_instance("c-" + std::to_string(i), "g1");
+    eng.unregister_instance(prefixed_id("c-", i), "g1");
   }
 
   // Sweep all shards of both layouts at t=115.
@@ -966,7 +973,7 @@ void test_tls_snapshot_isolation_and_refresh() {
     });
   }
   for (int g = 1; g <= 50; ++g) {
-    shared_dir.register_instance("node-0", "g" + std::to_string(g));
+    shared_dir.register_instance("node-0", prefixed_id("g", g));
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   stop.store(true, std::memory_order_release);
@@ -1021,7 +1028,7 @@ void test_concurrent_stress_tsan() {
 
   constexpr int kNumInst = 12;
   for (int i = 0; i < kNumInst; ++i) {
-    eng.register_instance("node-" + std::to_string(i), "inc-0");
+    eng.register_instance(prefixed_id("node-", i), "inc-0");
   }
 
   std::vector<Digest32> pool_keys(512);
@@ -1042,7 +1049,7 @@ void test_concurrent_stress_tsan() {
       req.include_ranges = (t % 2 == 0);
       req.seq_hashes.assign(pool_keys.begin(), pool_keys.begin() + 32);
       for (int i = 0; i < 8; ++i) {
-        req.candidates.push_back({"node-" + std::to_string(i), ""});
+        req.candidates.push_back({prefixed_id("node-", i), ""});
       }
       while (!stop.load(std::memory_order_relaxed)) {
         auto r = eng.query_by_hash(req);
@@ -1066,9 +1073,9 @@ void test_concurrent_stress_tsan() {
         std::vector<Digest32> batch(pool_keys.begin() + static_cast<ptrdiff_t>(base),
                                     pool_keys.begin() + static_cast<ptrdiff_t>(base + 16));
         const int idx = static_cast<int>((iter + static_cast<uint64_t>(w)) % kNumInst);
-        eng.batch_mark_ready("stress", "node-" + std::to_string(idx), "", 0, batch);
+        eng.batch_mark_ready("stress", prefixed_id("node-", idx), "", 0, batch);
         if (iter % 5 == 0) {
-          eng.batch_invalidate_instance("stress", "node-" + std::to_string(idx), "", 0, batch);
+          eng.batch_invalidate_instance("stress", prefixed_id("node-", idx), "", 0, batch);
         }
         if (iter % 11 == 0) {
           eng.batch_remove_pool("stress", batch);
@@ -1083,11 +1090,11 @@ void test_concurrent_stress_tsan() {
     int gen = 1;
     while (!stop.load(std::memory_order_relaxed)) {
       const int victim = gen % kNumInst;
-      eng.register_instance("node-" + std::to_string(victim), "inc-" + std::to_string(gen));
+      eng.register_instance(prefixed_id("node-", victim), prefixed_id("inc-", gen));
       if (gen % 3 == 0) {
-        eng.unregister_instance("node-" + std::to_string((victim + 1) % kNumInst));
-        eng.register_instance("node-" + std::to_string((victim + 1) % kNumInst),
-                              "inc-" + std::to_string(gen));
+        eng.unregister_instance(prefixed_id("node-", (victim + 1) % kNumInst));
+        eng.register_instance(prefixed_id("node-", (victim + 1) % kNumInst),
+                              prefixed_id("inc-", gen));
       }
       ++gen;
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -1121,7 +1128,7 @@ void test_p0_p1_regressions() {
   }
   EXPECT_TRUE(conflict_threw);
 
-  for (int i = 0; i < 6; ++i) eng.register_instance("w-" + std::to_string(i), "g1");
+  for (int i = 0; i < 6; ++i) eng.register_instance(prefixed_id("w-", i), "g1");
 
   // P0-2: Unexpired negative-cache row (batch_remove_pool with ttl_sec > 0) must survive GC
   // and return `missing` before expiry, then get evicted to `unknown` after expiry.
@@ -1172,7 +1179,7 @@ void test_p0_p1_regressions() {
                                     make_digest(9102), make_digest(9103)};
   for (const auto& k : ovf_keys) {
     for (int i = 0; i < 6; ++i) {
-      eng.batch_mark_ready("ovf-cap", "w-" + std::to_string(i), "g1", 0, {k}, kMediaNone, 0,
+      eng.batch_mark_ready("ovf-cap", prefixed_id("w-", i), "g1", 0, {k}, kMediaNone, 0,
                            nullptr, 200);
     }
   }
@@ -1193,7 +1200,7 @@ void test_p0_p1_regressions() {
   // Wide inst_id span (> 1,048,576) falls back cleanly from bitset to live_set.
   const std::filesystem::path wide_dir_path =
       std::filesystem::temp_directory_path() /
-      ("kvcm_test_wide_" + std::to_string(::getpid()));
+      (prefixed_id("kvcm_test_wide_", ::getpid()));
   std::filesystem::create_directories(wide_dir_path);
   const std::string wide_hw = (wide_dir_path / "hw.txt").string();
   {
@@ -1312,7 +1319,7 @@ void test_session_table_and_http_api() {
     // Capacity cap (max_sessions=16) enforces Clock eviction.
     for (int i = 0; i < 80; ++i) {
       SessionTable::UpsertInput cap_in;
-      cap_in.session_id = "cap-" + std::to_string(i);
+      cap_in.session_id = prefixed_id("cap-", i);
       cap_in.state = (i % 3 == 0) ? SessionState::kClosed : SessionState::kPaused;
       cap_in.ttl_sec = 600U;
       eng.upsert_session(std::move(cap_in), 3000);
@@ -1351,13 +1358,13 @@ void test_session_table_and_http_api() {
 
     for (int i = 0; i < 100; ++i) {
       SessionTable::UpsertInput in;
-      in.session_id = "hot-" + std::to_string(i);
+      in.session_id = prefixed_id("hot-", i);
       in.ttl_sec = 3600U;
       eng.upsert_session(std::move(in), 5000);
     }
     for (int i = 0; i < 60; ++i) {
       SessionTable::UpsertInput in;
-      in.session_id = "tail-exp-" + std::to_string(i);
+      in.session_id = prefixed_id("tail-exp-", i);
       in.ttl_sec = 5U;
       eng.upsert_session(std::move(in), 5000);
     }
@@ -1370,7 +1377,7 @@ void test_session_table_and_http_api() {
       readers.emplace_back([&, t]() {
         uint64_t iter = 0;
         while (!stop_readers.load(std::memory_order_relaxed)) {
-          (void)eng.get_session("hot-" + std::to_string((iter + static_cast<uint64_t>(t)) % 100),
+          (void)eng.get_session(prefixed_id("hot-", (iter + static_cast<uint64_t>(t)) % 100),
                                 5010);
           concurrent_reads.fetch_add(1, std::memory_order_relaxed);
           ++iter;
@@ -1420,7 +1427,7 @@ void test_session_table_and_http_api() {
         q.candidates = {{"w-0", "g1"}};
         uint64_t iter = 0;
         while (!stop.load(std::memory_order_relaxed)) {
-          q.session_id = "conc-s-" + std::to_string((iter + static_cast<uint64_t>(t)) % 64);
+          q.session_id = prefixed_id("conc-s-", (iter + static_cast<uint64_t>(t)) % 64);
           auto r = eng.query_by_hash(q);
           if (!r.session.has_value()) {
             missing_views.fetch_add(1, std::memory_order_relaxed);
@@ -1435,7 +1442,7 @@ void test_session_table_and_http_api() {
         uint64_t iter = 0;
         while (!stop.load(std::memory_order_relaxed)) {
           const std::string sid =
-              "conc-s-" + std::to_string((iter + static_cast<uint64_t>(w) * 17) % 96);
+              prefixed_id("conc-s-", (iter + static_cast<uint64_t>(w) * 17) % 96);
           SessionTable::UpsertInput in;
           in.session_id = sid;
           in.layout_id = "lay-s";

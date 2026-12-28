@@ -84,8 +84,8 @@ ctest --test-dir /tmp/kvcm-index-tsan --output-on-failure
   --instances 8 --blocks-per-req 32 --http-threads 32 \
   --duration-sec 4 --concurrencies 1,4,8,16,32 --mode all
 
-# 单独运行 SessionTable 内存与并发读写/联合查询基准
+# 单独运行 SessionTable 内存与并发读写/联合查询基准（独立进程可测纯净 RSS 净增）
 /tmp/kvcm-index-release/kvcm_index_bench \
-  --sessions 100000 --session-shards 64 --http-threads 16 \
-  --duration-sec 3 --concurrencies 1,4,8,16 --mode session
+  --sessions 100000 --session-shards 64 --http-threads 32 \
+  --duration-sec 2 --concurrencies 1,4,8,16,32 --mode session
 ```
