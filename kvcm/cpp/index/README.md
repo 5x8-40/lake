@@ -13,7 +13,7 @@
 | `include/kvcm_index/session_table.h`、`src/session_table.cpp` | 同级独立 `SessionTable`（64 分桶、复合键 `(session_id, branch_id)`、缺省分支 `"main"`、透明查找、去重精确 diff 同步 `BranchRefTable`、TTL 与 `ttl=0` 零泄漏、Clock 淘汰与原子游标无写锁干净桶 GC） |
 | `include/kvcm_index/hasher.h`、`src/hasher.cpp` | `VllmChainHasher`（vLLM 0.30.0 `pickle protocol 5` + OpenSSL EVP SHA-256） |
 | `include/kvcm_index/index_engine.h`、`src/index_engine.cpp` | `IndexEngine`（内置 `model_spec -> ChunkTable` 映射、块与多分支会话联合查询引擎、批量写删、分支 CRUD、零引用队列消费与统一后台 GC 调度） |
-| `include/kvcm_index/http_server.h`、`src/http_server.cpp`、`src/main.cpp` | 多线程 HTTP/1.1 JSON 接口（含 `/models/register`、`/sessions/{upsert,get,delete,drain_zero_ref}`、`/blocks/ref_counts` 与目标态预留接口 `/batch_invalidate_instance`）及服务入口 |
+| `include/kvcm_index/http_server.h`、`src/http_server.cpp`、`src/main.cpp` | 多线程 HTTP/1.1 JSON 接口（含 `/models/register` 继承启动 `model_defaults`、`/sessions/upsert` 非空 `prefix_hashes` 必传 `model_spec` 且归零时返回 `zero_ref_model_spec`、`/sessions/drain_zero_ref` 返回 `released_at_sec`、`/blocks/ref_counts` 与目标态预留接口 `/batch_invalidate_instance`）及服务入口 |
 | `tests/test_kvcm_index.cpp`、`bench/kvcm_index_bench.cpp` | 15 组单元/集成/哈希对拍/多分支与引用计数 TSan 压测，以及 100 万块 + 10 万分支性能基准测试 |
 
 > **关于 `POST /batch_invalidate_instance`**：该端点为**目标态预留接口**（当前 KVCM 控制面尚未接通单实例读池失败上报通路，现状依赖全池 `removed` 事件、低频对账与 TTL 兜底）。

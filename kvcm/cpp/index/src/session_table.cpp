@@ -39,6 +39,9 @@ void validate_upsert_input(const SessionTable::UpsertInput& in) {
   if (in.prefix_hashes.size() > kMaxSessionPrefixHashes) {
     throw std::invalid_argument("prefix_hashes exceeds max entries (4096)");
   }
+  if (!in.prefix_hashes.empty() && in.model_spec.empty()) {
+    throw std::invalid_argument("model_spec is required when prefix_hashes is non-empty");
+  }
 }
 
 void dedup_digests_preserve_order(std::vector<Digest32>& hashes) {
@@ -186,6 +189,7 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
   // Explicit ttl_sec == 0 expires immediately, releases held refs, and retains nothing.
   if (effective_ttl == 0) {
     std::vector<Digest32> zero_refs;
+    std::string zero_ref_model;
     auto it = shard.map.find(key_ref);
     if (it != shard.map.end()) {
       std::string old_model = std::move(it->second.record.model_spec);
@@ -193,6 +197,7 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
       shard.map.erase(it);
       if (branch_refs_ != nullptr && !old_hashes.empty()) {
         zero_refs = branch_refs_->release_refs(old_model, old_hashes, now_sec);
+        if (!zero_refs.empty()) zero_ref_model = std::move(old_model);
       }
     }
     return UpsertResult{false,
@@ -204,7 +209,8 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
                         now_sec,
                         now_sec,
                         0U,
-                        std::move(zero_refs)};
+                        std::move(zero_refs),
+                        std::move(zero_ref_model)};
   }
 
   const uint32_t expires_at = saturating_add_u32(now_sec, effective_ttl);
@@ -231,6 +237,7 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
   }
 
   std::vector<Digest32> zero_refs;
+  std::string zero_ref_model;
   if (branch_refs_ != nullptr && (!old_hashes.empty() || !input.prefix_hashes.empty())) {
     if (old_model == input.model_spec) {
       std::vector<Digest32> added;
@@ -240,6 +247,9 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
     } else {
       zero_refs = branch_refs_->apply_diff(input.model_spec, input.prefix_hashes, old_model,
                                            old_hashes, now_sec);
+    }
+    if (!zero_refs.empty()) {
+      zero_ref_model = std::move(old_model);
     }
   }
 
@@ -280,7 +290,8 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
                       expires_at,
                       now_sec,
                       rec.prefix_hashes.size(),
-                      std::move(zero_refs)};
+                      std::move(zero_refs),
+                      std::move(zero_ref_model)};
 }
 
 std::optional<SessionRecord> SessionTable::get(std::string_view session_id,

@@ -81,6 +81,7 @@ class IndexEngine {
     uint32_t updated_at_sec = 0;
     size_t prefix_len = 0;
     std::vector<Digest32> zero_ref_hashes;
+    std::string zero_ref_model_spec;
     uint64_t directory_epoch = 0;
   };
 
@@ -152,6 +153,7 @@ class IndexEngine {
   ChunkTable::GcStepResult run_gc_step(size_t batch_size = 64, uint32_t now_sec = 0);
   EngineStats stats() const;
 
+  const Config& config() const noexcept { return cfg_; }
   InstanceDirectory& directory() noexcept { return directory_; }
   const InstanceDirectory& directory() const noexcept { return directory_; }
   SessionTable& sessions() noexcept { return sessions_; }

@@ -1821,9 +1821,24 @@ void test_branch_ref_table_fork_compact_ttl_eviction_and_drain() {
       auto r_sw = eng.upsert_session(std::move(in), 115);
       EXPECT_EQ(r_sw.zero_ref_hashes.size(), 1U);
       EXPECT_TRUE(r_sw.zero_ref_hashes[0] == b0);
+      EXPECT_EQ(r_sw.zero_ref_model_spec, std::string("llama3-v1"));
     }
     EXPECT_EQ(eng.get_block_ref_counts("llama3-v1", {b0})[0], 0U);
     EXPECT_EQ(eng.get_block_ref_counts("qwen3-v1", {b5})[0], 2U);
+
+    // P1-1: non-empty prefix_hashes with empty model_spec must throw std::invalid_argument.
+    {
+      SessionTable::UpsertInput bad_in;
+      bad_in.session_id = "s-bad-ms";
+      bad_in.prefix_hashes = {b0};
+      bool threw = false;
+      try {
+        (void)eng.upsert_session(std::move(bad_in), 116);
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      EXPECT_TRUE(threw);
+    }
 
     // Expire (s2, main) via background GC at t=130 -> b0: 2->1, b4: 1->0!
     for (int step = 0; step < 8; ++step) eng.run_gc_step(64, 130);
@@ -1966,8 +1981,9 @@ void test_branch_ref_table_http_and_concurrent_tsan() {
     const auto cmp_j = json::parse(r_cmp->body);
     EXPECT_EQ(cmp_j["zero_ref_hashes"].size(), 1U);
     EXPECT_EQ(cmp_j["zero_ref_hashes"][0].get<std::string>(), h1.to_hex());
+    EXPECT_EQ(cmp_j["zero_ref_model_spec"].get<std::string>(), std::string("qwen3-bf16"));
 
-    // /sessions/drain_zero_ref -> returns h1
+    // /sessions/drain_zero_ref -> returns h1 with released_at_sec
     auto r_dr = cli.Post("/sessions/drain_zero_ref",
                          R"({"model_spec":"qwen3-bf16","max_items":16})",
                          "application/json");
@@ -1975,6 +1991,8 @@ void test_branch_ref_table_http_and_concurrent_tsan() {
     const auto dr_j = json::parse(r_dr->body);
     EXPECT_EQ(dr_j["items"].size(), 1U);
     EXPECT_EQ(dr_j["items"][0]["digest"].get<std::string>(), h1.to_hex());
+    EXPECT_TRUE(dr_j["items"][0].contains("released_at_sec"));
+    EXPECT_TRUE(dr_j["items"][0]["released_at_sec"].get<uint32_t>() > 0U);
 
     // /query_by_hash with explicit branch_id="branch-a" vs default ("main")
     auto r_qa = cli.Post(
@@ -1991,12 +2009,109 @@ void test_branch_ref_table_http_and_concurrent_tsan() {
     EXPECT_EQ(qa_j["session"]["parent_branch_id"].get<std::string>(), std::string("main"));
     EXPECT_EQ(qa_j["session"]["frontier_hash"].get<std::string>(), h2.to_hex());
 
-    // Validation 400 checks on new endpoints
+    // P2-2: cross-model switch on branch-a (qwen3-bf16 -> llama3-fp8) reports old model_spec!
+    auto r_xsw = cli.Post(
+        "/sessions/upsert",
+        json{{"session_id", "s-http"},
+             {"branch_id", "branch-a"},
+             {"model_spec", "llama3-fp8"},
+             {"prefix_hashes", {h3.to_hex()}}}
+            .dump(),
+        "application/json");
+    EXPECT_TRUE(r_xsw && r_xsw->status == 200);
+    const auto xsw_j = json::parse(r_xsw->body);
+    EXPECT_EQ(xsw_j["zero_ref_hashes"].size(), 1U);
+    EXPECT_EQ(xsw_j["zero_ref_hashes"][0].get<std::string>(), h2.to_hex());
+    EXPECT_EQ(xsw_j["zero_ref_model_spec"].get<std::string>(), std::string("qwen3-bf16"));
+
+    // When zero_ref_hashes is empty, zero_ref_model_spec is omitted.
+    auto r_nozero = cli.Post(
+        "/sessions/upsert",
+        json{{"session_id", "s-http"},
+             {"branch_id", "branch-b"},
+             {"model_spec", "llama3-fp8"},
+             {"prefix_hashes", {h3.to_hex()}}}
+            .dump(),
+        "application/json");
+    EXPECT_TRUE(r_nozero && r_nozero->status == 200);
+    const auto nozero_j = json::parse(r_nozero->body);
+    EXPECT_EQ(nozero_j["zero_ref_hashes"].size(), 0U);
+    EXPECT_TRUE(!nozero_j.contains("zero_ref_model_spec"));
+
+    // Validation 400 checks on new endpoints (incl. P1-1: prefix_hashes without model_spec)
+    auto b_empty_ms = cli.Post(
+        "/sessions/upsert",
+        json{{"session_id", "s-no-ms"}, {"prefix_hashes", {h0.to_hex()}}}.dump(),
+        "application/json");
+    EXPECT_TRUE(b_empty_ms && b_empty_ms->status == 400);
     auto b_rc = cli.Post("/blocks/ref_counts", R"({"model_spec":"qwen3-bf16"})",
                          "application/json");
     EXPECT_TRUE(b_rc && b_rc->status == 400);
     auto b_dr = cli.Post("/sessions/drain_zero_ref", R"({"max_items":0})", "application/json");
     EXPECT_TRUE(b_dr && b_dr->status == 400);
+
+    srv.stop();
+    srv_thread.join();
+  }
+
+  // 1b) P1-2: POST /models/register inherits custom non-default engine model_defaults
+  //     and remains idempotent with auto_create.
+  {
+    IndexEngine::Config cfg;
+    cfg.enable_background_gc = false;
+    cfg.model_defaults.block_size = 64;
+    cfg.model_defaults.hash_seed = "0";
+    cfg.model_defaults.kv_dtype = "fp8";
+    cfg.model_defaults.num_shards = 16;
+    cfg.model_defaults.max_chunks = 50000;
+    IndexEngine eng(cfg);
+    eng.register_instance("w0", "inc-1");
+
+    HttpServerConfig hcfg;
+    hcfg.host = "127.0.0.1";
+    hcfg.port = 0;
+    hcfg.threads = 2;
+    IndexHttpServer srv(eng, hcfg);
+    const int port = srv.bind();
+    EXPECT_TRUE(port > 0);
+    std::thread srv_thread([&]() { srv.listen_after_bind(); });
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(5);
+    cli.set_read_timeout(5);
+
+    // Trigger auto_create first via /batch_mark_ready using custom model_defaults.
+    const Digest32 d0 = make_digest(9750);
+    auto r_mr = cli.Post(
+        "/batch_mark_ready",
+        json{{"model_spec", "auto-custom"},
+             {"instance_name", "w0"},
+             {"digests", {d0.to_hex()}}}
+            .dump(),
+        "application/json");
+    EXPECT_TRUE(r_mr && r_mr->status == 200);
+
+    // Idempotent /models/register omitting optional fields must inherit model_defaults -> 200!
+    auto r_reg_auto = cli.Post("/models/register", R"({"model_spec":"auto-custom"})",
+                               "application/json");
+    EXPECT_TRUE(r_reg_auto && r_reg_auto->status == 200);
+    const auto ja = json::parse(r_reg_auto->body);
+    EXPECT_EQ(ja["block_size"].get<uint32_t>(), 64U);
+    EXPECT_EQ(ja["hash_seed"].get<std::string>(), std::string("0"));
+    EXPECT_EQ(ja["kv_dtype"].get<std::string>(), std::string("fp8"));
+    EXPECT_EQ(ja["num_shards"].get<size_t>(), 16U);
+    EXPECT_EQ(ja["max_chunks"].get<size_t>(), 50000U);
+
+    // Brand-new /models/register omitting optional fields also inherits custom model_defaults.
+    auto r_reg_new = cli.Post("/models/register", R"({"model_spec":"fresh-custom"})",
+                              "application/json");
+    EXPECT_TRUE(r_reg_new && r_reg_new->status == 200);
+    const auto jn = json::parse(r_reg_new->body);
+    EXPECT_EQ(jn["block_size"].get<uint32_t>(), 64U);
+    EXPECT_EQ(jn["hash_seed"].get<std::string>(), std::string("0"));
+    EXPECT_EQ(jn["kv_dtype"].get<std::string>(), std::string("fp8"));
+    EXPECT_EQ(jn["num_shards"].get<size_t>(), 16U);
+    EXPECT_EQ(jn["max_chunks"].get<size_t>(), 50000U);
 
     srv.stop();
     srv_thread.join();

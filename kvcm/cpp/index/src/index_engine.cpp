@@ -451,6 +451,7 @@ IndexEngine::SessionUpsertResult IndexEngine::upsert_session(
                              r.updated_at_sec,
                              r.prefix_len,
                              std::move(r.zero_ref_hashes),
+                             std::move(r.zero_ref_model_spec),
                              snap.directory_epoch};
 }
 

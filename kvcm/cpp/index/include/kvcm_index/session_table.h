@@ -57,6 +57,7 @@ class SessionTable {
     uint32_t updated_at_sec = 0;
     size_t prefix_len = 0;
     std::vector<Digest32> zero_ref_hashes;
+    std::string zero_ref_model_spec;
   };
 
   struct EraseResult {

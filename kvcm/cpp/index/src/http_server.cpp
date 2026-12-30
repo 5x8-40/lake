@@ -351,15 +351,17 @@ void IndexHttpServer::register_routes() {
   });
 
   post_json(srv, "/models/register", [this](const json& body) {
+    const auto& defaults = engine_.config().model_defaults;
     const std::string seed = get_optional_string(body, "hash_seed");
     const std::string kv_dtype = get_optional_string(body, "kv_dtype");
-    ModelSpecConfig cfg{require_model_spec(body),
-                        get_optional_string(body, "model_id"),
-                        kv_dtype,
-                        get_optional_u32(body, "block_size", 128U, 1U),
-                        seed.empty() ? std::string("vllm-none-hash") : seed,
-                        get_optional_size(body, "num_shards", size_t{256}, 1U, kMaxShards),
-                        get_optional_size(body, "max_chunks", size_t{0})};
+    ModelSpecConfig cfg{
+        require_model_spec(body),
+        get_optional_string(body, "model_id"),
+        kv_dtype.empty() ? defaults.kv_dtype : kv_dtype,
+        get_optional_u32(body, "block_size", defaults.block_size, 1U),
+        seed.empty() ? defaults.hash_seed : seed,
+        get_optional_size(body, "num_shards", defaults.num_shards, 1U, kMaxShards),
+        get_optional_size(body, "max_chunks", defaults.max_chunks)};
     const auto& c = engine_.register_model_spec(cfg)->config();
     return json{{"model_spec", c.model_spec}, {"model_id", c.model_id},
                 {"kv_dtype", c.kv_dtype},     {"block_size", c.block_size},
@@ -494,19 +496,23 @@ void IndexHttpServer::register_routes() {
     }
 
     const auto r = engine_.upsert_session(std::move(in));
-    return json{{"session_id", sid},
-                {"branch_id", r.branch_id},
-                {"parent_branch_id", r.parent_branch_id},
-                {"stored", r.stored},
-                {"created", r.created},
-                {"expired_immediately", r.expired_immediately},
-                {"last_inst_id", r.last_inst_id},
-                {"last_instance_live", r.last_instance_live},
-                {"expires_at_sec", r.expires_at_sec},
-                {"updated_at_sec", r.updated_at_sec},
-                {"prefix_len", r.prefix_len},
-                {"zero_ref_hashes", serialize_digests(r.zero_ref_hashes)},
-                {"directory_epoch", r.directory_epoch}};
+    json resp{{"session_id", sid},
+              {"branch_id", r.branch_id},
+              {"parent_branch_id", r.parent_branch_id},
+              {"stored", r.stored},
+              {"created", r.created},
+              {"expired_immediately", r.expired_immediately},
+              {"last_inst_id", r.last_inst_id},
+              {"last_instance_live", r.last_instance_live},
+              {"expires_at_sec", r.expires_at_sec},
+              {"updated_at_sec", r.updated_at_sec},
+              {"prefix_len", r.prefix_len},
+              {"zero_ref_hashes", serialize_digests(r.zero_ref_hashes)},
+              {"directory_epoch", r.directory_epoch}};
+    if (!r.zero_ref_hashes.empty()) {
+      resp["zero_ref_model_spec"] = r.zero_ref_model_spec;
+    }
+    return resp;
   });
 
   post_json(srv, "/sessions/get", [this](const json& body) {

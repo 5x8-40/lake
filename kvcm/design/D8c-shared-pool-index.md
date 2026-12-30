@@ -198,7 +198,7 @@ flowchart TB
 |---|---|---|---|
 | 模型名驻留表 | `model_spec`（字符串） | `model_id`（`uint32_t`） | 将变长 `model_spec` 驻留为 4 B 内部整数，避免每个块条目重复保存字符串 |
 | 分桶引用计数表（64 分桶） | `{chunk_hash (32 B), model_id (4 B)}` | `ref_count`（`uint32_t`） | 仅保存 `ref_count >= 1` 的活跃引用块，引用归零即刻擦除；未被引用的冷块占用 **0 B** |
-| 有界零引用事件队列 | FIFO 环形双端队列 | `{model_spec, chunk_hash}` | 收集 `upsert`/`compact`/`delete`/`ttl_sec=0`/Clock 淘汰/后台 GC 触发的全部归零块；默认容量上限 `65,536`（满时丢弃最旧条目并累加 `zero_ref_dropped_total` 防止 OOM） |
+| 有界零引用事件队列 | FIFO 环形双端队列 | `{model_spec, chunk_hash, released_at_sec}` | 收集 `upsert`/`compact`/`delete`/`ttl_sec=0`/Clock 淘汰/后台 GC 触发的全部归零块及释放单调秒；默认容量上限 `65,536`（满时丢弃最旧条目并累加 `zero_ref_dropped_total` 防止 OOM） |
 
 **精确 diff、去重与防误删保障**：
 1. **单分支去重**：`SessionTable::upsert` 写入前对 `prefix_hashes` 保序去重，同一分支传入重复块哈希值只计 1 次引用，彻底杜绝计数虚高。
@@ -397,13 +397,13 @@ sequenceDiagram
 | **池状态对账** | `POST /batch_apply_pool_status` | `model_spec, items[{digest, pool_state, media?, ttl_sec?}]` | `applied` |
 | **单实例失效（目标态预留接口）** | `POST /batch_invalidate_instance` | `model_spec, instance_name/inst_id, incarnation?, digests[]` | `updated, not_found`（只清该 `inst_id` 本地副本，保留 `pool_state`；**目标态预留接口**：当前 KVCM 控制面尚未接通单实例读池失败上报通路，现状依赖全池 `removed` 事件、低频对账与 TTL 兜底） |
 | **全池移除** | `POST /batch_remove_pool` | `model_spec, digests[], ttl_sec?` | `removed, not_found`（置 `pool_state=absent`、清全实例槽、递增 `revision`） |
-| **分支写入 / 压缩** | `POST /sessions/upsert` | **整行覆盖（PUT 语义）**：`session_id, branch_id?（缺省 "main"）, parent_branch_id?, model_spec?, last_instance_name?, last_inst_id?, context_version?, state?, eta_ms?, reuse_prob?, ttl_sec?, frontier_hash?, prefix_hashes?`（对 `prefix_hashes` 保序去重并做精确引用 diff；同时传 `last_instance_name` 与非零 `last_inst_id` 时校验目录映射一致性） | `session_id, branch_id, parent_branch_id, stored, created, expired_immediately, last_inst_id, last_instance_live, prefix_len, expires_at_sec, updated_at_sec, directory_epoch, zero_ref_hashes[]` |
+| **分支写入 / 压缩** | `POST /sessions/upsert` | **整行覆盖（PUT 语义）**：`session_id, branch_id?（缺省 "main"）, parent_branch_id?, model_spec?, last_instance_name?, last_inst_id?, context_version?, state?, eta_ms?, reuse_prob?, ttl_sec?, frontier_hash?, prefix_hashes?`（携带非空 `prefix_hashes` 时必须传非空 `model_spec`，否则返回 `400`；对 `prefix_hashes` 保序去重并做精确引用 diff；同时传 `last_instance_name` 与非零 `last_inst_id` 时校验目录映射一致性） | `session_id, branch_id, parent_branch_id, stored, created, expired_immediately, last_inst_id, last_instance_live, prefix_len, expires_at_sec, updated_at_sec, directory_epoch, zero_ref_hashes[], zero_ref_model_spec?`（当 `zero_ref_hashes` 非空时同步返回 `zero_ref_model_spec`，明确归零块所属的原/旧 `model_spec`） |
 | **分支查询** | `POST /sessions/get` | `session_id, branch_id?（缺省 "main"）` | 命中返回 `200` 及完整 `SessionRecord`、`last_instance_live`、`directory_epoch`；不存在或已过期返回 `404` |
 | **分支删除** | `POST /sessions/delete` | `session_id, branch_id?（缺省 "main"）` | 成功返回 `200 {session_id, branch_id, deleted:true, zero_ref_hashes[]}`；不存在或已过期返回 `404` |
-| **消费零引用队列** | `POST /sessions/drain_zero_ref` | `max_items?（默认 1024，上限 65536）, model_spec?（可选过滤）` | `items[{model_spec, digest}], remaining, dropped_total`（弹出后二次复核 `ref_count == 0` 并批内去重） |
+| **消费零引用队列** | `POST /sessions/drain_zero_ref` | `max_items?（默认 1024，上限 65536）, model_spec?（可选过滤）` | `items[{model_spec, digest, released_at_sec}], remaining, dropped_total`（弹出后二次复核 `ref_count == 0` 并批内去重） |
 | **块引用计数查询** | `POST /blocks/ref_counts` | `model_spec, digests[]` | `model_spec, ref_counts[]`（与 `digests` 逐项对齐，未引用块返回 `0`） |
 | **实例注册 / 注销** | `POST /instances/register`、`POST /instances/unregister` | `instance_name, incarnation`（注销时 `incarnation` 可选） | 分配或注销结果、`inst_id`、`replaced_inst_id`、`directory_epoch` |
-| **模型规格注册** | `POST /models/register` | `model_spec, model_id?, kv_dtype?, block_size?, hash_seed?, num_shards?, max_chunks?` | 规范化后的模型规格配置（相同属性幂等，冲突返回 `400`） |
+| **模型规格注册** | `POST /models/register` | `model_spec, model_id?, kv_dtype?, block_size?, hash_seed?, num_shards?, max_chunks?`（未传可选属性默认继承服务启动参数 `model_defaults`） | 规范化后的模型规格配置（相同属性幂等，冲突返回 `400`） |
 | **运维观测** | `GET /healthz`、`GET /stats` | — | 健康状态 / 块表统计（`model_count`、`per_model`）、在线实例数与黑名单数、活跃分支数、引用块数（`referenced_blocks`）与零引用队列统计、进程 RSS |
 
 **`ranges` 状态枚举与查询不变量**：
