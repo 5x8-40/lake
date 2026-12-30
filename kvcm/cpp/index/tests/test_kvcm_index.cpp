@@ -191,7 +191,7 @@ void test_row_size_and_inline_overflow_lifecycle() {
 
   // All 10 candidates should hit locally.
   QueryByHashRequest q;
-  q.layout_id = "lay-1";
+  q.model_spec = "lay-1";
   q.seq_hashes = {d};
   for (int i = 0; i < 10; ++i) {
     q.candidates.push_back({prefixed_id("inst-", i), "inc-1"});
@@ -376,7 +376,7 @@ void test_instance_directory_cow_aba_and_persistence() {
 
     // Query for pod-a (inc-2) MUST NOT see old inc-1's local hit (ABA immune!)
     QueryByHashRequest q;
-    q.layout_id = "lay";
+    q.model_spec = "lay";
     q.seq_hashes = {d};
     q.candidates = {{"pod-a", "inc-2"}, {"pod-a", "inc-1"}};
     auto qr = eng.query_by_hash(q);
@@ -455,13 +455,15 @@ void test_instance_directory_cow_aba_and_persistence() {
   std::filesystem::remove_all(tmp_dir);
 }
 
-void test_layout_isolation_and_query_semantics() {
+void test_model_spec_isolation_and_query_semantics() {
   IndexEngine::Config cfg;
   cfg.enable_background_gc = false;
   IndexEngine eng(cfg);
 
-  eng.register_layout(LayoutConfig{"qwen3-b128", "qwen3", 128, "vllm-none-hash", 16, 0});
-  eng.register_layout(LayoutConfig{"llama3-b128", "llama3", 128, "0", 16, 0});
+  eng.register_model_spec(
+      ModelSpecConfig{"qwen3-b128", "qwen3", "bf16", 128, "vllm-none-hash", 16, 0});
+  eng.register_model_spec(
+      ModelSpecConfig{"llama3-b128", "llama3", "bf16", 128, "0", 16, 0});
 
   eng.register_instance("A", "g1");
   eng.register_instance("B", "g1");
@@ -487,7 +489,7 @@ void test_layout_isolation_and_query_semantics() {
   // Full range query on qwen3-b128
   QueryByHashRequest q;
   q.decision_id = "dec-42";
-  q.layout_id = "qwen3-b128";
+  q.model_spec = "qwen3-b128";
   q.include_ranges = true;
   q.seq_hashes = d;
   q.candidates = {{"A", "g1"}, {"B", "g1"}, {"C-missing", "g1"}};
@@ -535,7 +537,7 @@ void test_layout_isolation_and_query_semantics() {
   EXPECT_TRUE(qr_len.candidates[0].ranges.empty());
 
   // Layout isolation: llama3-b128 has zero hits for the same digests
-  q.layout_id = "llama3-b128";
+  q.model_spec = "llama3-b128";
   auto qr_iso = eng.query_by_hash(q);
   EXPECT_EQ(qr_iso.pool_prefix_tokens, 0U);
 }
@@ -566,7 +568,7 @@ void test_pool_remove_and_pool_status() {
   EXPECT_EQ(aps.applied, 1U);
 
   QueryByHashRequest q;
-  q.layout_id = "lay";
+  q.model_spec = "lay";
   q.seq_hashes = {d};
   q.candidates = {{"w-0", "g1"}};
   auto qr = eng.query_by_hash(q);
@@ -582,32 +584,32 @@ void test_ttl_clock_eviction_and_gc() {
   IndexEngine eng(cfg);
 
   // 4 shards, max 16 chunks (4 per shard) to test per-shard Clock eviction.
-  eng.register_layout(LayoutConfig{"cap-lay", "m", 128, "vllm-none-hash", 4, 16});
+  eng.register_model_spec(ModelSpecConfig{"cap-ms", "m", "", 128, "vllm-none-hash", 4, 16});
   for (int i = 0; i < 6; ++i) {
     eng.register_instance(prefixed_id("c-", i), "g1");
   }
 
   std::vector<Digest32> keys;
   for (int i = 0; i < 80; ++i) keys.push_back(make_digest(6000 + i));
-  eng.batch_mark_ready("cap-lay", "c-0", "g1", 0, keys, kMediaNone, 0, nullptr, 100);
+  eng.batch_mark_ready("cap-ms", "c-0", "g1", 0, keys, kMediaNone, 0, nullptr, 100);
   auto st_cap = eng.stats();
   EXPECT_TRUE(st_cap.total_chunks <= 16U);
   EXPECT_TRUE(st_cap.clock_evictions >= 64U);
 
   // Test TTL + overflow shrinkback via background shard GC on a clean layout.
-  eng.register_layout(LayoutConfig{"gc-lay", "m", 128, "vllm-none-hash", 4, 0});
+  eng.register_model_spec(ModelSpecConfig{"gc-ms", "m", "", 128, "vllm-none-hash", 4, 0});
   const Digest32 d_hot = make_digest(7001);
   const Digest32 d_exp = make_digest(7002);
   for (int i = 0; i < 6; ++i) {
-    eng.batch_mark_ready("gc-lay", prefixed_id("c-", i), "g1", 0, {d_hot},
+    eng.batch_mark_ready("gc-ms", prefixed_id("c-", i), "g1", 0, {d_hot},
                          kMediaNone, 0, nullptr, 100);
   }
-  eng.batch_mark_ready("gc-lay", "c-0", "g1", 0, {d_exp}, kMediaNone, 10, nullptr, 100);
-  EXPECT_EQ(eng.find_layout("gc-lay")->stats().overflow_chunks, 1U);
+  eng.batch_mark_ready("gc-ms", "c-0", "g1", 0, {d_exp}, kMediaNone, 10, nullptr, 100);
+  EXPECT_EQ(eng.find_model_spec("gc-ms")->stats().overflow_chunks, 1U);
 
   // Query at t=115: d_exp expired -> treated as unknown!
   QueryByHashRequest q_exp;
-  q_exp.layout_id = "gc-lay";
+  q_exp.model_spec = "gc-ms";
   q_exp.seq_hashes = {d_exp};
   q_exp.candidates = {{"c-0", "g1"}};
   EXPECT_EQ(eng.query_by_hash(q_exp, 115).pool_prefix_tokens, 0U);
@@ -621,7 +623,7 @@ void test_ttl_clock_eviction_and_gc() {
   for (int step = 0; step < 16; ++step) {
     eng.run_gc_step(64, 115);
   }
-  auto gc_st = eng.find_layout("gc-lay")->stats();
+  auto gc_st = eng.find_model_spec("gc-ms")->stats();
   EXPECT_EQ(gc_st.total_chunks, 1U);       // d_exp evicted, d_hot kept
   EXPECT_EQ(gc_st.inline_chunks, 1U);      // d_hot shrunk back to inline!
   EXPECT_EQ(gc_st.overflow_chunks, 0U);
@@ -667,8 +669,8 @@ void test_http_api_end_to_end() {
   EXPECT_TRUE(reg_b && reg_b->status == 200);
 
   // Register layout with default vllm-none-hash seed, block_size=128
-  auto reg_l = cli.Post("/layouts/register",
-                        R"({"layout_id":"qwen-128","block_size":128,"hash_seed":"vllm-none-hash"})",
+  auto reg_l = cli.Post("/models/register",
+                        R"({"model_spec":"qwen-128","block_size":128,"hash_seed":"vllm-none-hash"})",
                         "application/json");
   EXPECT_TRUE(reg_l && reg_l->status == 200);
 
@@ -678,7 +680,7 @@ void test_http_api_end_to_end() {
   const auto chain = VllmChainHasher::hash_chain(tokens, 128, "vllm-none-hash");
 
   json mark_a = {
-      {"layout_id", "qwen-128"},
+      {"model_spec", "qwen-128"},
       {"instance_name", "inst-a"},
       {"incarnation", "inc-1"},
       {"digests", {chain[0].to_hex()}},
@@ -688,7 +690,7 @@ void test_http_api_end_to_end() {
   EXPECT_EQ(json::parse(ra->body)["applied"].get<size_t>(), 1U);
 
   json mark_b = {
-      {"layout_id", "qwen-128"},
+      {"model_spec", "qwen-128"},
       {"instance_name", "inst-b"},
       {"incarnation", "inc-1"},
       {"digests", {chain[0].to_hex(), chain[1].to_hex()}},
@@ -700,7 +702,7 @@ void test_http_api_end_to_end() {
   // POST /query (token_ids)
   json q_tok = {
       {"decision_id", "d1"},
-      {"layout_id", "qwen-128"},
+      {"model_spec", "qwen-128"},
       {"candidates", {
           {{"instance_name", "inst-a"}, {"incarnation", "inc-1"}},
           {{"instance_name", "inst-b"}, {"incarnation", "inc-1"}},
@@ -723,7 +725,7 @@ void test_http_api_end_to_end() {
   // POST /query_by_hash (length-only mode)
   json q_hash = {
       {"decision_id", "d2"},
-      {"layout_id", "qwen-128"},
+      {"model_spec", "qwen-128"},
       {"candidates", {{{"instance_name", "inst-a"}, {"incarnation", "inc-1"}}}},
       {"include_ranges", false},
       {"seq_hashes", {chain[0].to_hex(), chain[1].to_hex()}},
@@ -736,7 +738,7 @@ void test_http_api_end_to_end() {
 
   // POST /batch_invalidate_instance
   json inv = {
-      {"layout_id", "qwen-128"},
+      {"model_spec", "qwen-128"},
       {"instance_name", "inst-b"},
       {"incarnation", "inc-1"},
       {"digests", {chain[1].to_hex()}},
@@ -746,14 +748,14 @@ void test_http_api_end_to_end() {
   EXPECT_EQ(json::parse(inv_res->body)["updated"].get<size_t>(), 1U);
 
   // POST /batch_remove_pool
-  json rm = {{"layout_id", "qwen-128"}, {"digests", {chain[0].to_hex()}}};
+  json rm = {{"model_spec", "qwen-128"}, {"digests", {chain[0].to_hex()}}};
   auto rm_res = cli.Post("/batch_remove_pool", rm.dump(), "application/json");
   EXPECT_TRUE(rm_res && rm_res->status == 200);
   EXPECT_EQ(json::parse(rm_res->body)["removed"].get<size_t>(), 1U);
 
   // POST /batch_apply_pool_status
   json aps = {
-      {"layout_id", "qwen-128"},
+      {"model_spec", "qwen-128"},
       {"items", {{
           {"digest", chain[0].to_hex()},
           {"pool_state", "absent"},
@@ -779,7 +781,7 @@ void test_http_api_end_to_end() {
   EXPECT_TRUE(unreg && unreg->status == 200);
   EXPECT_TRUE(json::parse(unreg->body)["unregistered"].get<bool>());
 
-  auto bad = cli.Post("/query_by_hash", R"({"layout_id":"qwen-128","seq_hashes":["bad"]})",
+  auto bad = cli.Post("/query_by_hash", R"({"model_spec":"qwen-128","seq_hashes":["bad"]})",
                       "application/json");
   EXPECT_TRUE(bad && bad->status == 400);
 
@@ -799,25 +801,25 @@ void test_http_api_end_to_end() {
     EXPECT_TRUE(r2 && r2->status == 400);
 
     const std::string ready_bad =
-        std::string(R"({"layout_id":"qwen-128","instance_name":"inst-b","incarnation":)") +
+        std::string(R"({"model_spec":"qwen-128","instance_name":"inst-b","incarnation":)") +
         bad_val + R"(,"digests":[")" + chain[0].to_hex() + R"("]})";
     auto r3 = cli.Post("/batch_mark_ready", ready_bad, "application/json");
     EXPECT_TRUE(r3 && r3->status == 400);
 
     const std::string inv_bad =
-        std::string(R"({"layout_id":"qwen-128","instance_name":"inst-b","incarnation":)") +
+        std::string(R"({"model_spec":"qwen-128","instance_name":"inst-b","incarnation":)") +
         bad_val + R"(,"digests":[")" + chain[0].to_hex() + R"("]})";
     auto r4 = cli.Post("/batch_invalidate_instance", inv_bad, "application/json");
     EXPECT_TRUE(r4 && r4->status == 400);
 
     const std::string qh_bad =
-        std::string(R"({"layout_id":"qwen-128","candidates":[{"instance_name":"inst-b","incarnation":)") +
+        std::string(R"({"model_spec":"qwen-128","candidates":[{"instance_name":"inst-b","incarnation":)") +
         bad_val + R"(}],"seq_hashes":[")" + chain[0].to_hex() + R"("]})";
     auto r5 = cli.Post("/query_by_hash", qh_bad, "application/json");
     EXPECT_TRUE(r5 && r5->status == 400);
 
     const std::string qt_bad =
-        std::string(R"({"layout_id":"qwen-128","candidates":[{"instance_name":"inst-b","incarnation":)") +
+        std::string(R"({"model_spec":"qwen-128","candidates":[{"instance_name":"inst-b","incarnation":)") +
         bad_val + R"(}],"token_ids":[0,1,2]})";
     auto r6 = cli.Post("/query", qt_bad, "application/json");
     EXPECT_TRUE(r6 && r6->status == 400);
@@ -843,33 +845,33 @@ void test_http_api_end_to_end() {
   // negative max_chunks, oversized/non-pow2 num_shards, and malformed JSON with 400.
   auto neg_ttl = cli.Post(
       "/batch_mark_ready",
-      R"({"layout_id":"qwen-128","instance_name":"inst-b","incarnation":"inc-1","digests":[")" +
+      R"({"model_spec":"qwen-128","instance_name":"inst-b","incarnation":"inc-1","digests":[")" +
           chain[0].to_hex() + R"("],"ttl_sec":-1})",
       "application/json");
   EXPECT_TRUE(neg_ttl && neg_ttl->status == 400);
 
   auto bad_media = cli.Post(
       "/batch_mark_ready",
-      R"({"layout_id":"qwen-128","instance_name":"inst-b","incarnation":"inc-1","digests":[")" +
+      R"({"model_spec":"qwen-128","instance_name":"inst-b","incarnation":"inc-1","digests":[")" +
           chain[0].to_hex() + R"("],"media":256})",
       "application/json");
   EXPECT_TRUE(bad_media && bad_media->status == 400);
 
   auto neg_max_chunks = cli.Post(
-      "/layouts/register",
-      R"({"layout_id":"bad-mc","max_chunks":-1})",
+      "/models/register",
+      R"({"model_spec":"bad-mc","max_chunks":-1})",
       "application/json");
   EXPECT_TRUE(neg_max_chunks && neg_max_chunks->status == 400);
 
   auto huge_shards = cli.Post(
-      "/layouts/register",
-      R"({"layout_id":"bad-sh","num_shards":1073741824})",
+      "/models/register",
+      R"({"model_spec":"bad-sh","num_shards":1073741824})",
       "application/json");
   EXPECT_TRUE(huge_shards && huge_shards->status == 400);
 
   auto non_pow2_shards = cli.Post(
-      "/layouts/register",
-      R"({"layout_id":"bad-sh3","num_shards":3})",
+      "/models/register",
+      R"({"model_spec":"bad-sh3","num_shards":3})",
       "application/json");
   EXPECT_TRUE(non_pow2_shards && non_pow2_shards->status == 400);
 
@@ -1022,8 +1024,8 @@ void test_concurrent_stress_tsan() {
   cfg.enable_background_gc = true;
   cfg.gc_interval_ms = 5;
   cfg.gc_batch_size = 64;
-  cfg.layout_defaults.num_shards = 32;
-  cfg.layout_defaults.max_chunks = 2048;
+  cfg.model_defaults.num_shards = 32;
+  cfg.model_defaults.max_chunks = 2048;
   IndexEngine eng(cfg);
 
   constexpr int kNumInst = 12;
@@ -1045,7 +1047,7 @@ void test_concurrent_stress_tsan() {
   for (int t = 0; t < 4; ++t) {
     threads.emplace_back([&, t]() {
       QueryByHashRequest req;
-      req.layout_id = "stress";
+      req.model_spec = "stress";
       req.include_ranges = (t % 2 == 0);
       req.seq_hashes.assign(pool_keys.begin(), pool_keys.begin() + 32);
       for (int i = 0; i < 8; ++i) {
@@ -1115,29 +1117,36 @@ void test_p0_p1_regressions() {
   cfg.enable_background_gc = false;
   IndexEngine eng(cfg);
 
-  // P1-6: register_layout with empty hash_seed is idempotent; conflicting config throws.
-  auto t1 = eng.register_layout(LayoutConfig{"norm-lay", "m", 128, "", 4, 0});
-  auto t2 = eng.register_layout(LayoutConfig{"norm-lay", "m", 128, "", 4, 0});
+  // P1-6: register_model_spec with empty hash_seed is idempotent; conflicting config throws.
+  auto t1 = eng.register_model_spec(ModelSpecConfig{"norm-ms", "m", "bf16", 128, "", 4, 0});
+  auto t2 = eng.register_model_spec(ModelSpecConfig{"norm-ms", "m", "bf16", 128, "", 4, 0});
   EXPECT_TRUE(t1.get() == t2.get());
   EXPECT_EQ(t1->config().hash_seed, std::string("vllm-none-hash"));
   bool conflict_threw = false;
   try {
-    eng.register_layout(LayoutConfig{"norm-lay", "m", 64, "", 4, 0});
+    eng.register_model_spec(ModelSpecConfig{"norm-ms", "m", "bf16", 64, "", 4, 0});
   } catch (const std::invalid_argument&) {
     conflict_threw = true;
   }
   EXPECT_TRUE(conflict_threw);
+  bool dtype_conflict_threw = false;
+  try {
+    eng.register_model_spec(ModelSpecConfig{"norm-ms", "m", "fp8", 128, "", 4, 0});
+  } catch (const std::invalid_argument&) {
+    dtype_conflict_threw = true;
+  }
+  EXPECT_TRUE(dtype_conflict_threw);
 
   for (int i = 0; i < 6; ++i) eng.register_instance(prefixed_id("w-", i), "g1");
 
   // P0-2: Unexpired negative-cache row (batch_remove_pool with ttl_sec > 0) must survive GC
   // and return `missing` before expiry, then get evicted to `unknown` after expiry.
   const Digest32 d_neg = make_digest(9001);
-  eng.batch_mark_ready("norm-lay", "w-0", "g1", 0, {d_neg}, kMediaNone, 0, nullptr, 100);
-  eng.batch_remove_pool("norm-lay", {d_neg}, 60, 100);  // deadline_sec = 160
+  eng.batch_mark_ready("norm-ms", "w-0", "g1", 0, {d_neg}, kMediaNone, 0, nullptr, 100);
+  eng.batch_remove_pool("norm-ms", {d_neg}, 60, 100);  // deadline_sec = 160
   for (int step = 0; step < 8; ++step) eng.run_gc_step(64, 120);
   QueryByHashRequest q_neg;
-  q_neg.layout_id = "norm-lay";
+  q_neg.model_spec = "norm-ms";
   q_neg.seq_hashes = {d_neg};
   q_neg.candidates = {{"w-0", "g1"}};
   auto qr_before_exp = eng.query_by_hash(q_neg, 120);
@@ -1152,17 +1161,17 @@ void test_p0_p1_regressions() {
   // P0-3: batch_apply_pool_status on an expired row resets deadline_sec and clears stale instances.
   const Digest32 d_exp1 = make_digest(9002);
   const Digest32 d_exp2 = make_digest(9003);
-  eng.batch_mark_ready("norm-lay", "w-0", "g1", 0, {d_exp1, d_exp2}, kMediaNone, 10, nullptr, 100);
+  eng.batch_mark_ready("norm-ms", "w-0", "g1", 0, {d_exp1, d_exp2}, kMediaNone, 10, nullptr, 100);
   // At t=120 both rows are expired (deadline=110) and not yet swept by GC.
   eng.batch_apply_pool_status(
-      "norm-lay",
+      "norm-ms",
       {
           PoolStatusItem{d_exp1, PoolState::kAbsent, kMediaDisk, std::nullopt},
           PoolStatusItem{d_exp2, PoolState::kPresent, kMediaNone, 50U},
       },
       120);
   QueryByHashRequest q_p03;
-  q_p03.layout_id = "norm-lay";
+  q_p03.model_spec = "norm-ms";
   q_p03.seq_hashes = {d_exp1, d_exp2};
   q_p03.candidates = {{"w-0", "g1"}};
   auto qr_p03 = eng.query_by_hash(q_p03, 120);
@@ -1174,7 +1183,7 @@ void test_p0_p1_regressions() {
   EXPECT_EQ(qr_p03.candidates[0].ranges[1].state, BlockRangeState::kRemote);
 
   // Clock eviction of overflow rows keeps overflow_chunks accounting exact.
-  eng.register_layout(LayoutConfig{"ovf-cap", "m", 128, "vllm-none-hash", 1, 2});
+  eng.register_model_spec(ModelSpecConfig{"ovf-cap", "m", "", 128, "vllm-none-hash", 1, 2});
   std::vector<Digest32> ovf_keys = {make_digest(9100), make_digest(9101),
                                     make_digest(9102), make_digest(9103)};
   for (const auto& k : ovf_keys) {
@@ -1183,7 +1192,7 @@ void test_p0_p1_regressions() {
                            nullptr, 200);
     }
   }
-  auto ovf_st = eng.find_layout("ovf-cap")->stats();
+  auto ovf_st = eng.find_model_spec("ovf-cap")->stats();
   EXPECT_EQ(ovf_st.total_chunks, 2U);
   EXPECT_EQ(ovf_st.overflow_chunks, 2U);
   EXPECT_EQ(ovf_st.inline_chunks, 0U);
@@ -1192,7 +1201,7 @@ void test_p0_p1_regressions() {
     eng.batch_mark_ready("ovf-cap", "w-0", "g1", 0, {make_digest(9200 + i)}, kMediaNone, 0,
                          nullptr, 200);
   }
-  auto ovf_st2 = eng.find_layout("ovf-cap")->stats();
+  auto ovf_st2 = eng.find_model_spec("ovf-cap")->stats();
   EXPECT_EQ(ovf_st2.total_chunks, 2U);
   EXPECT_EQ(ovf_st2.overflow_chunks, 0U);
   EXPECT_EQ(ovf_st2.inline_chunks, 2U);
@@ -1246,7 +1255,7 @@ void test_session_table_and_http_api() {
     SessionTable::UpsertInput in;
     in.session_id = "s-1";
     in.branch_id = "main";
-    in.layout_id = "qwen-128";
+    in.model_spec = "qwen-128";
     in.last_instance_name = "sess-inst-a";
     in.context_version = 3;
     in.state = SessionState::kActive;
@@ -1261,7 +1270,7 @@ void test_session_table_and_http_api() {
     EXPECT_TRUE(ur.last_instance_live);
     EXPECT_EQ(ur.expires_at_sec, 1060U);
 
-    auto gr = eng.get_session("s-1", 1010);
+    auto gr = eng.get_session("s-1", {}, 1010);
     EXPECT_TRUE(gr.record.has_value());
     EXPECT_TRUE(gr.last_instance_live);
     EXPECT_EQ(gr.record->branch_id, std::string("main"));
@@ -1273,7 +1282,7 @@ void test_session_table_and_http_api() {
 
     // In-place restart flips last_instance_live to false without ABA confusion.
     eng.register_instance("sess-inst-a", "inc-2");
-    auto gr_after_restart = eng.get_session("s-1", 1015);
+    auto gr_after_restart = eng.get_session("s-1", {}, 1015);
     EXPECT_TRUE(gr_after_restart.record.has_value());
     EXPECT_TRUE(!gr_after_restart.last_instance_live);
 
@@ -1284,8 +1293,10 @@ void test_session_table_and_http_api() {
     auto ur0 = eng.upsert_session(std::move(zero_ttl), 1020);
     EXPECT_TRUE(!ur0.stored);
     EXPECT_TRUE(ur0.expired_immediately);
-    EXPECT_TRUE(!eng.get_session("s-1", 1020).record.has_value());
+    EXPECT_EQ(ur0.zero_ref_hashes.size(), 2U);
+    EXPECT_TRUE(!eng.get_session("s-1", {}, 1020).record.has_value());
     EXPECT_EQ(eng.stats().active_sessions, 0U);
+    EXPECT_EQ(eng.stats().referenced_blocks, 0U);
 
     // New key with ttl_sec=0 must not be retained either.
     SessionTable::UpsertInput zero_new;
@@ -1296,7 +1307,7 @@ void test_session_table_and_http_api() {
     EXPECT_TRUE(ur0_new.expired_immediately);
     EXPECT_EQ(eng.stats().active_sessions, 0U);
 
-    // TTL expiry + GC sweeps SessionTable even when layouts_ is empty,
+    // TTL expiry + GC sweeps SessionTable even when models_ is empty,
     // and prunes expired InstanceDirectory tombstones.
     eng.unregister_instance("sess-inst-a", "inc-2");
     EXPECT_TRUE(eng.stats().tombstones >= 1U);
@@ -1304,8 +1315,8 @@ void test_session_table_and_http_api() {
     short_ttl.session_id = "s-short";
     short_ttl.ttl_sec = 10U;
     eng.upsert_session(std::move(short_ttl), 2000);
-    EXPECT_TRUE(eng.get_session("s-short", 2009).record.has_value());
-    EXPECT_TRUE(!eng.get_session("s-short", 2010).record.has_value());
+    EXPECT_TRUE(eng.get_session("s-short", {}, 2009).record.has_value());
+    EXPECT_TRUE(!eng.get_session("s-short", {}, 2010).record.has_value());
     for (int step = 0; step < 8; ++step) eng.run_gc_step(64, 2015);
     const auto st_gc = eng.stats();
     EXPECT_EQ(st_gc.active_sessions, 0U);
@@ -1378,7 +1389,7 @@ void test_session_table_and_http_api() {
         uint64_t iter = 0;
         while (!stop_readers.load(std::memory_order_relaxed)) {
           (void)eng.get_session(prefixed_id("hot-", (iter + static_cast<uint64_t>(t)) % 100),
-                                5010);
+                                {}, 5010);
           concurrent_reads.fetch_add(1, std::memory_order_relaxed);
           ++iter;
         }
@@ -1411,9 +1422,9 @@ void test_session_table_and_http_api() {
     IndexEngine eng(cfg);
 
     eng.register_instance("w-0", "g1");
-    eng.register_layout(LayoutConfig{"lay-s", "m", 128, "vllm-none-hash", 16, 0});
+    eng.register_model_spec(ModelSpecConfig{"ms-s", "m", "bf16", 128, "vllm-none-hash", 16, 0});
     const Digest32 d = make_digest(8100);
-    eng.batch_mark_ready("lay-s", "w-0", "g1", 0, {d});
+    eng.batch_mark_ready("ms-s", "w-0", "g1", 0, {d});
 
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> reads{0};
@@ -1422,7 +1433,7 @@ void test_session_table_and_http_api() {
     for (int t = 0; t < 4; ++t) {
       ths.emplace_back([&, t]() {
         QueryByHashRequest q;
-        q.layout_id = "lay-s";
+        q.model_spec = "ms-s";
         q.seq_hashes = {d};
         q.candidates = {{"w-0", "g1"}};
         uint64_t iter = 0;
@@ -1445,7 +1456,7 @@ void test_session_table_and_http_api() {
               prefixed_id("conc-s-", (iter + static_cast<uint64_t>(w) * 17) % 96);
           SessionTable::UpsertInput in;
           in.session_id = sid;
-          in.layout_id = "lay-s";
+          in.model_spec = "ms-s";
           in.last_instance_name = "w-0";
           in.context_version = static_cast<uint32_t>(iter);
           in.state = static_cast<SessionState>(iter % (kMaxSessionState + 1));
@@ -1492,8 +1503,8 @@ void test_session_table_and_http_api() {
                             R"({"instance_name":"gpu-1","incarnation":"inc-1"})",
                             "application/json");
     EXPECT_TRUE(r_inst2 && r_inst2->status == 200);
-    auto r_lay = cli.Post("/layouts/register",
-                          R"({"layout_id":"qwen-s","block_size":128})",
+    auto r_lay = cli.Post("/models/register",
+                          R"({"model_spec":"qwen-s","block_size":128})",
                           "application/json");
     EXPECT_TRUE(r_lay && r_lay->status == 200);
 
@@ -1503,7 +1514,7 @@ void test_session_table_and_http_api() {
 
     auto r_ready = cli.Post(
         "/batch_mark_ready",
-        json{{"layout_id", "qwen-s"},
+        json{{"model_spec", "qwen-s"},
              {"instance_name", "gpu-0"},
              {"incarnation", "inc-1"},
              {"digests", {chain[0].to_hex(), chain[1].to_hex()}}}
@@ -1515,7 +1526,7 @@ void test_session_table_and_http_api() {
     json up_body = {
         {"session_id", "agent-sess-42"},
         {"branch_id", "tool-branch-1"},
-        {"layout_id", "qwen-s"},
+        {"model_spec", "qwen-s"},
         {"last_instance_name", "gpu-0"},
         {"context_version", 7},
         {"state", 2},  // kPaused
@@ -1532,8 +1543,12 @@ void test_session_table_and_http_api() {
     EXPECT_EQ(up_j["last_inst_id"].get<uint32_t>(), 1U);
     EXPECT_TRUE(up_j["last_instance_live"].get<bool>());
 
-    // /sessions/get -> 200
-    auto r_get = cli.Post("/sessions/get", R"({"session_id":"agent-sess-42"})",
+    // /sessions/get -> 200 (composite key (session_id, branch_id))
+    auto r_get_main = cli.Post("/sessions/get", R"({"session_id":"agent-sess-42"})",
+                               "application/json");
+    EXPECT_TRUE(r_get_main && r_get_main->status == 404);
+    auto r_get = cli.Post("/sessions/get",
+                          R"({"session_id":"agent-sess-42","branch_id":"tool-branch-1"})",
                           "application/json");
     EXPECT_TRUE(r_get && r_get->status == 200);
     const auto get_j = json::parse(r_get->body);
@@ -1547,7 +1562,7 @@ void test_session_table_and_http_api() {
     // /query WITHOUT session_id -> 100% backward compatible (no "session" key)
     json q_no_sess = {
         {"decision_id", "d-nosess"},
-        {"layout_id", "qwen-s"},
+        {"model_spec", "qwen-s"},
         {"candidates", {{{"instance_name", "gpu-0"}, {"incarnation", "inc-1"}}}},
         {"token_ids", tokens},
     };
@@ -1557,14 +1572,16 @@ void test_session_table_and_http_api() {
     EXPECT_TRUE(!q0_j.contains("session"));
     EXPECT_EQ(q0_j["pool_prefix_tokens"].get<uint64_t>(), 256U);
 
-    // /query WITH session_id -> returns block hits + session snapshot
+    // /query WITH session_id + branch_id -> returns block hits + session snapshot
     json q_with_sess = q_no_sess;
     q_with_sess["session_id"] = "agent-sess-42";
+    q_with_sess["branch_id"] = "tool-branch-1";
     auto r_q1 = cli.Post("/query", q_with_sess.dump(), "application/json");
     EXPECT_TRUE(r_q1 && r_q1->status == 200);
     const auto q1_j = json::parse(r_q1->body);
     EXPECT_TRUE(q1_j.contains("session"));
     EXPECT_TRUE(q1_j["session"]["found"].get<bool>());
+    EXPECT_EQ(q1_j["session"]["branch_id"].get<std::string>(), std::string("tool-branch-1"));
     EXPECT_EQ(q1_j["session"]["last_instance_name"].get<std::string>(), std::string("gpu-0"));
     EXPECT_TRUE(q1_j["session"]["last_instance_live"].get<bool>());
     EXPECT_EQ(q1_j["session"]["state"].get<uint32_t>(), 2U);
@@ -1572,7 +1589,7 @@ void test_session_table_and_http_api() {
 
     // /query_by_hash WITH missing session_id -> found: false (still 200 with block hits)
     json qh_miss = {
-        {"layout_id", "qwen-s"},
+        {"model_spec", "qwen-s"},
         {"session_id", "does-not-exist"},
         {"candidates", {{{"instance_name", "gpu-0"}, {"incarnation", "inc-1"}}}},
         {"seq_hashes", {chain[0].to_hex()}},
@@ -1583,24 +1600,31 @@ void test_session_table_and_http_api() {
     EXPECT_EQ(qh_j["pool_prefix_tokens"].get<uint64_t>(), 128U);
     EXPECT_TRUE(qh_j.contains("session"));
     EXPECT_TRUE(!qh_j["session"]["found"].get<bool>());
+    EXPECT_EQ(qh_j["session"]["branch_id"].get<std::string>(), std::string("main"));
 
-    // /stats exposes session metrics
+    // /stats exposes session & branch_ref metrics
     auto r_st = cli.Get("/stats");
     EXPECT_TRUE(r_st && r_st->status == 200);
     const auto st_j = json::parse(r_st->body);
     EXPECT_EQ(st_j["active_sessions"].get<uint64_t>(), 1U);
+    EXPECT_EQ(st_j["referenced_blocks"].get<uint64_t>(), 2U);
 
-    // /sessions/delete -> 200, then second delete and get -> 404
-    auto r_del = cli.Post("/sessions/delete", R"({"session_id":"agent-sess-42"})",
+    // /sessions/delete -> 200 with zero_ref_hashes, then second delete and get -> 404
+    auto r_del = cli.Post("/sessions/delete",
+                          R"({"session_id":"agent-sess-42","branch_id":"tool-branch-1"})",
                           "application/json");
     EXPECT_TRUE(r_del && r_del->status == 200);
-    EXPECT_TRUE(json::parse(r_del->body)["deleted"].get<bool>());
+    const auto del_j = json::parse(r_del->body);
+    EXPECT_TRUE(del_j["deleted"].get<bool>());
+    EXPECT_EQ(del_j["zero_ref_hashes"].size(), 2U);
 
-    auto r_del2 = cli.Post("/sessions/delete", R"({"session_id":"agent-sess-42"})",
+    auto r_del2 = cli.Post("/sessions/delete",
+                           R"({"session_id":"agent-sess-42","branch_id":"tool-branch-1"})",
                            "application/json");
     EXPECT_TRUE(r_del2 && r_del2->status == 404);
 
-    auto r_get404 = cli.Post("/sessions/get", R"({"session_id":"agent-sess-42"})",
+    auto r_get404 = cli.Post("/sessions/get",
+                             R"({"session_id":"agent-sess-42","branch_id":"tool-branch-1"})",
                              "application/json");
     EXPECT_TRUE(r_get404 && r_get404->status == 404);
 
@@ -1650,7 +1674,7 @@ void test_session_table_and_http_api() {
                        "application/json");
     EXPECT_TRUE(b7 && b7->status == 400);
     auto b8 = cli.Post("/query_by_hash",
-                       R"({"layout_id":"qwen-s","session_id":123,"seq_hashes":[]})",
+                       R"({"model_spec":"qwen-s","session_id":123,"seq_hashes":[]})",
                        "application/json");
     EXPECT_TRUE(b8 && b8->status == 400);
     auto b9 = cli.Post("/sessions/upsert",
@@ -1662,6 +1686,412 @@ void test_session_table_and_http_api() {
 
     srv.stop();
     srv_thread.join();
+  }
+}
+
+void test_branch_ref_table_fork_compact_ttl_eviction_and_drain() {
+  const Digest32 b0 = make_digest(9000);
+  const Digest32 b1 = make_digest(9001);
+  const Digest32 b2 = make_digest(9002);
+  const Digest32 b3 = make_digest(9003);
+  const Digest32 b4 = make_digest(9004);
+  const Digest32 b5 = make_digest(9005);
+
+  // 1) Multi-branch fork, dedup, compact diff, shared-prefix protection, re-ref suppression,
+  //    TTL GC release, model_spec filter, cross-model isolation.
+  {
+    IndexEngine::Config cfg;
+    cfg.enable_background_gc = false;
+    cfg.sessions.num_shards = 4;
+    cfg.sessions.max_sessions = 256;
+    cfg.sessions.default_ttl_sec = 600;
+    cfg.branch_refs.num_shards = 8;
+    cfg.branch_refs.max_zero_ref_queue = 64;
+    IndexEngine eng(cfg);
+
+    // (s1, main) with duplicate hashes [b0, b1, b1, b2, b2] -> deduped to [b0, b1, b2].
+    {
+      SessionTable::UpsertInput in;
+      in.session_id = "s1";
+      // omit branch_id -> normalizes to "main"
+      in.model_spec = "qwen3-v1";
+      in.prefix_hashes = {b0, b1, b1, b2, b2};
+      auto r = eng.upsert_session(std::move(in), 100);
+      EXPECT_TRUE(r.stored);
+      EXPECT_EQ(r.branch_id, std::string("main"));
+      EXPECT_EQ(r.prefix_len, 3U);
+      EXPECT_EQ(r.zero_ref_hashes.size(), 0U);
+    }
+
+    // Fork (s1, b1, parent=main) sharing [b0, b1] + delta [b3].
+    {
+      SessionTable::UpsertInput in;
+      in.session_id = "s1";
+      in.branch_id = "branch-1";
+      in.parent_branch_id = "main";
+      in.model_spec = "qwen3-v1";
+      in.prefix_hashes = {b0, b1, b3};
+      auto r = eng.upsert_session(std::move(in), 105);
+      EXPECT_TRUE(r.stored);
+      EXPECT_EQ(r.branch_id, std::string("branch-1"));
+      EXPECT_EQ(r.parent_branch_id, std::string("main"));
+    }
+
+    // Another session (s2, main) sharing [b0] + delta [b4] with short TTL=15s.
+    {
+      SessionTable::UpsertInput in;
+      in.session_id = "s2";
+      in.model_spec = "qwen3-v1";
+      in.ttl_sec = 15U;
+      in.prefix_hashes = {b0, b4};
+      eng.upsert_session(std::move(in), 105);
+    }
+
+    // Verify exact ref_counts: b0=3, b1=2, b2=1, b3=1, b4=1, b5=0.
+    auto counts = eng.get_block_ref_counts("qwen3-v1", {b0, b1, b2, b3, b4, b5});
+    EXPECT_EQ(counts.size(), 6U);
+    EXPECT_EQ(counts[0], 3U);
+    EXPECT_EQ(counts[1], 2U);
+    EXPECT_EQ(counts[2], 1U);
+    EXPECT_EQ(counts[3], 1U);
+    EXPECT_EQ(counts[4], 1U);
+    EXPECT_EQ(counts[5], 0U);
+    EXPECT_EQ(eng.stats().referenced_blocks, 5U);
+
+    // Compact (s1, main) context_version 0 -> 1: [b0, b1, b2] -> [b0, b5].
+    // b0 stays 3 (never dips); b1 drops 2->1 (protected by branch-1!); ONLY b2 drops 1->0!
+    {
+      SessionTable::UpsertInput in;
+      in.session_id = "s1";
+      in.branch_id = "main";
+      in.model_spec = "qwen3-v1";
+      in.context_version = 1;
+      in.prefix_hashes = {b0, b5};
+      auto r = eng.upsert_session(std::move(in), 110);
+      EXPECT_TRUE(r.stored);
+      EXPECT_TRUE(!r.created);
+      EXPECT_EQ(r.zero_ref_hashes.size(), 1U);
+      EXPECT_TRUE(r.zero_ref_hashes[0] == b2);
+    }
+    counts = eng.get_block_ref_counts("qwen3-v1", {b0, b1, b2, b3, b4, b5});
+    EXPECT_EQ(counts[0], 3U);
+    EXPECT_EQ(counts[1], 1U);
+    EXPECT_EQ(counts[2], 0U);
+    EXPECT_EQ(counts[5], 1U);
+
+    // Drain zero_ref returns b2.
+    auto dr1 = eng.drain_zero_ref(16, "qwen3-v1");
+    EXPECT_EQ(dr1.items.size(), 1U);
+    EXPECT_TRUE(dr1.items[0].digest == b2);
+    EXPECT_EQ(dr1.items[0].model_spec, std::string("qwen3-v1"));
+
+    // Delete (s1, branch-1) -> b1 & b3 hit 0; re-reference b3 from s3 before draining!
+    auto del_b1 = eng.delete_session("s1", "branch-1", 112);
+    EXPECT_TRUE(del_b1.deleted);
+    EXPECT_EQ(del_b1.zero_ref_hashes.size(), 2U);
+    {
+      SessionTable::UpsertInput in;
+      in.session_id = "s3";
+      in.model_spec = "qwen3-v1";
+      in.prefix_hashes = {b3};
+      eng.upsert_session(std::move(in), 113);
+    }
+    // Drain must emit b1 ONLY and suppress re-referenced b3!
+    auto dr2 = eng.drain_zero_ref(16);
+    EXPECT_EQ(dr2.items.size(), 1U);
+    EXPECT_TRUE(dr2.items[0].digest == b1);
+
+    // Cross-model_spec isolation & model_spec switch on a branch.
+    {
+      SessionTable::UpsertInput in;
+      in.session_id = "s-other";
+      in.model_spec = "llama3-v1";
+      in.prefix_hashes = {b0};
+      eng.upsert_session(std::move(in), 114);
+    }
+    EXPECT_EQ(eng.get_block_ref_counts("llama3-v1", {b0})[0], 1U);
+    EXPECT_EQ(eng.get_block_ref_counts("qwen3-v1", {b0})[0], 2U);
+
+    // Switch s-other from llama3-v1 to qwen3-v1 -> releases llama3-v1's b0 (zero-ref!).
+    {
+      SessionTable::UpsertInput in;
+      in.session_id = "s-other";
+      in.model_spec = "qwen3-v1";
+      in.prefix_hashes = {b5};
+      auto r_sw = eng.upsert_session(std::move(in), 115);
+      EXPECT_EQ(r_sw.zero_ref_hashes.size(), 1U);
+      EXPECT_TRUE(r_sw.zero_ref_hashes[0] == b0);
+    }
+    EXPECT_EQ(eng.get_block_ref_counts("llama3-v1", {b0})[0], 0U);
+    EXPECT_EQ(eng.get_block_ref_counts("qwen3-v1", {b5})[0], 2U);
+
+    // Expire (s2, main) via background GC at t=130 -> b0: 2->1, b4: 1->0!
+    for (int step = 0; step < 8; ++step) eng.run_gc_step(64, 130);
+    EXPECT_EQ(eng.get_block_ref_counts("qwen3-v1", {b0, b4})[0], 1U);
+    EXPECT_EQ(eng.get_block_ref_counts("qwen3-v1", {b0, b4})[1], 0U);
+
+    // Filtered drain on qwen3-v1 gets b4 while keeping llama3-v1's b0 in queue.
+    auto dr_qwen = eng.drain_zero_ref(16, "qwen3-v1");
+    EXPECT_EQ(dr_qwen.items.size(), 1U);
+    EXPECT_TRUE(dr_qwen.items[0].digest == b4);
+    EXPECT_EQ(dr_qwen.remaining, 1U);
+
+    auto dr_llama = eng.drain_zero_ref(16, "llama3-v1");
+    EXPECT_EQ(dr_llama.items.size(), 1U);
+    EXPECT_TRUE(dr_llama.items[0].digest == b0);
+    EXPECT_EQ(dr_llama.remaining, 0U);
+  }
+
+  // 2) Clock eviction releases victim refs + bounded zero-ref queue drops oldest without OOM.
+  {
+    IndexEngine::Config cfg;
+    cfg.enable_background_gc = false;
+    cfg.sessions.num_shards = 1;
+    cfg.sessions.max_sessions = 2;
+    cfg.sessions.default_ttl_sec = 600;
+    cfg.branch_refs.num_shards = 2;
+    cfg.branch_refs.max_zero_ref_queue = 4;
+    IndexEngine eng(cfg);
+
+    for (uint64_t i = 0; i < 12; ++i) {
+      SessionTable::UpsertInput in;
+      in.session_id = prefixed_id("ev-", i);
+      in.model_spec = "cap-m";
+      in.state = SessionState::kClosed;
+      in.prefix_hashes = {make_digest(9500 + i)};
+      eng.upsert_session(std::move(in), 200);
+    }
+    const auto st = eng.stats();
+    EXPECT_EQ(st.active_sessions, 2U);
+    EXPECT_EQ(st.referenced_blocks, 2U);
+    EXPECT_EQ(st.zero_ref_queue_size, 4U);
+    EXPECT_EQ(st.zero_ref_enqueued_total, 10U);
+    EXPECT_EQ(st.zero_ref_dropped_total, 6U);
+
+    auto dr = eng.drain_zero_ref(16);
+    EXPECT_EQ(dr.items.size(), 4U);
+    EXPECT_EQ(dr.remaining, 0U);
+    EXPECT_EQ(dr.dropped_total, 6U);
+  }
+}
+
+void test_branch_ref_table_http_and_concurrent_tsan() {
+  // 1) HTTP end-to-end for /models/register, multi-branch /sessions/upsert + compact,
+  //    /blocks/ref_counts, /sessions/drain_zero_ref, and joint /query_by_hash with branch_id.
+  {
+    IndexEngine::Config cfg;
+    cfg.enable_background_gc = false;
+    IndexEngine eng(cfg);
+
+    HttpServerConfig hcfg;
+    hcfg.host = "127.0.0.1";
+    hcfg.port = 0;
+    hcfg.threads = 4;
+    IndexHttpServer srv(eng, hcfg);
+    const int port = srv.bind();
+    EXPECT_TRUE(port > 0);
+    std::thread srv_thread([&]() { srv.listen_after_bind(); });
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(5);
+    cli.set_read_timeout(5);
+
+    auto r_reg = cli.Post(
+        "/models/register",
+        R"({"model_spec":"qwen3-bf16","model_id":"qwen3","kv_dtype":"bf16","block_size":128})",
+        "application/json");
+    EXPECT_TRUE(r_reg && r_reg->status == 200);
+    EXPECT_EQ(json::parse(r_reg->body)["kv_dtype"].get<std::string>(), std::string("bf16"));
+
+    // Conflicting kv_dtype -> 400
+    auto r_conf = cli.Post(
+        "/models/register",
+        R"({"model_spec":"qwen3-bf16","kv_dtype":"fp8","block_size":128})",
+        "application/json");
+    EXPECT_TRUE(r_conf && r_conf->status == 400);
+
+    const Digest32 h0 = make_digest(9700);
+    const Digest32 h1 = make_digest(9701);
+    const Digest32 h2 = make_digest(9702);
+    const Digest32 h3 = make_digest(9703);
+
+    // Upsert main branch [h0, h1]
+    auto r_m = cli.Post(
+        "/sessions/upsert",
+        json{{"session_id", "s-http"},
+             {"model_spec", "qwen3-bf16"},
+             {"prefix_hashes", {h0.to_hex(), h1.to_hex()}}}
+            .dump(),
+        "application/json");
+    EXPECT_TRUE(r_m && r_m->status == 200);
+    EXPECT_EQ(json::parse(r_m->body)["branch_id"].get<std::string>(), std::string("main"));
+
+    // Fork branch-a from main: [h0, h2]
+    auto r_fa = cli.Post(
+        "/sessions/upsert",
+        json{{"session_id", "s-http"},
+             {"branch_id", "branch-a"},
+             {"parent_branch_id", "main"},
+             {"model_spec", "qwen3-bf16"},
+             {"prefix_hashes", {h0.to_hex(), h2.to_hex()}}}
+            .dump(),
+        "application/json");
+    EXPECT_TRUE(r_fa && r_fa->status == 200);
+
+    // /blocks/ref_counts -> h0=2, h1=1, h2=1, h3=0
+    auto r_rc = cli.Post(
+        "/blocks/ref_counts",
+        json{{"model_spec", "qwen3-bf16"},
+             {"digests", {h0.to_hex(), h1.to_hex(), h2.to_hex(), h3.to_hex()}}}
+            .dump(),
+        "application/json");
+    EXPECT_TRUE(r_rc && r_rc->status == 200);
+    const auto rc_j = json::parse(r_rc->body)["ref_counts"];
+    EXPECT_EQ(rc_j[0].get<uint32_t>(), 2U);
+    EXPECT_EQ(rc_j[1].get<uint32_t>(), 1U);
+    EXPECT_EQ(rc_j[2].get<uint32_t>(), 1U);
+    EXPECT_EQ(rc_j[3].get<uint32_t>(), 0U);
+
+    // Compact main [h0, h1] -> [h0, h3]: h1 hits zero, h0 stays 2!
+    auto r_cmp = cli.Post(
+        "/sessions/upsert",
+        json{{"session_id", "s-http"},
+             {"branch_id", "main"},
+             {"model_spec", "qwen3-bf16"},
+             {"context_version", 1},
+             {"prefix_hashes", {h0.to_hex(), h3.to_hex()}}}
+            .dump(),
+        "application/json");
+    EXPECT_TRUE(r_cmp && r_cmp->status == 200);
+    const auto cmp_j = json::parse(r_cmp->body);
+    EXPECT_EQ(cmp_j["zero_ref_hashes"].size(), 1U);
+    EXPECT_EQ(cmp_j["zero_ref_hashes"][0].get<std::string>(), h1.to_hex());
+
+    // /sessions/drain_zero_ref -> returns h1
+    auto r_dr = cli.Post("/sessions/drain_zero_ref",
+                         R"({"model_spec":"qwen3-bf16","max_items":16})",
+                         "application/json");
+    EXPECT_TRUE(r_dr && r_dr->status == 200);
+    const auto dr_j = json::parse(r_dr->body);
+    EXPECT_EQ(dr_j["items"].size(), 1U);
+    EXPECT_EQ(dr_j["items"][0]["digest"].get<std::string>(), h1.to_hex());
+
+    // /query_by_hash with explicit branch_id="branch-a" vs default ("main")
+    auto r_qa = cli.Post(
+        "/query_by_hash",
+        json{{"model_spec", "qwen3-bf16"},
+             {"session_id", "s-http"},
+             {"branch_id", "branch-a"},
+             {"seq_hashes", {h0.to_hex()}}}
+            .dump(),
+        "application/json");
+    EXPECT_TRUE(r_qa && r_qa->status == 200);
+    const auto qa_j = json::parse(r_qa->body);
+    EXPECT_EQ(qa_j["session"]["branch_id"].get<std::string>(), std::string("branch-a"));
+    EXPECT_EQ(qa_j["session"]["parent_branch_id"].get<std::string>(), std::string("main"));
+    EXPECT_EQ(qa_j["session"]["frontier_hash"].get<std::string>(), h2.to_hex());
+
+    // Validation 400 checks on new endpoints
+    auto b_rc = cli.Post("/blocks/ref_counts", R"({"model_spec":"qwen3-bf16"})",
+                         "application/json");
+    EXPECT_TRUE(b_rc && b_rc->status == 400);
+    auto b_dr = cli.Post("/sessions/drain_zero_ref", R"({"max_items":0})", "application/json");
+    EXPECT_TRUE(b_dr && b_dr->status == 400);
+
+    srv.stop();
+    srv_thread.join();
+  }
+
+  // 2) High-concurrency TSan stress: concurrent fork/compact/delete/GC/drain + exact zero leak.
+  {
+    IndexEngine::Config cfg;
+    cfg.enable_background_gc = true;
+    cfg.gc_interval_ms = 5;
+    cfg.gc_batch_size = 64;
+    cfg.sessions.num_shards = 16;
+    cfg.sessions.max_sessions = 4096;
+    cfg.sessions.default_ttl_sec = 600;
+    cfg.branch_refs.num_shards = 16;
+    cfg.branch_refs.max_zero_ref_queue = 2048;
+    IndexEngine eng(cfg);
+
+    constexpr size_t kPoolBlocks = 64;
+    std::vector<Digest32> pool(kPoolBlocks);
+    for (size_t i = 0; i < kPoolBlocks; ++i) pool[i] = make_digest(9800 + i);
+
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> ths;
+
+    // 4 writers hammering overlapping (session_id, branch_id) and shared blocks
+    for (int w = 0; w < 4; ++w) {
+      ths.emplace_back([&, w]() {
+        uint64_t iter = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+          const std::string sid = prefixed_id("ts-", (iter + static_cast<uint64_t>(w)) % 16);
+          const std::string bid = prefixed_id("br-", (iter / 3 + static_cast<uint64_t>(w)) % 4);
+          if (iter % 5 == 0) {
+            (void)eng.delete_session(sid, bid);
+          } else {
+            SessionTable::UpsertInput in;
+            in.session_id = sid;
+            in.branch_id = bid;
+            in.parent_branch_id = "main";
+            in.model_spec = "tsan-m";
+            in.context_version = static_cast<uint32_t>(iter);
+            in.ttl_sec = (iter % 11 == 0) ? 0U : 300U;
+            const size_t base = static_cast<size_t>((iter + static_cast<uint64_t>(w) * 7) % 48);
+            for (size_t k = 0; k < 8; ++k) {
+              in.prefix_hashes.push_back(pool[(base + k) % kPoolBlocks]);
+            }
+            (void)eng.upsert_session(std::move(in));
+          }
+          ++iter;
+        }
+      });
+    }
+
+    // 2 readers querying ref counts and joint query
+    for (int r = 0; r < 2; ++r) {
+      ths.emplace_back([&, r]() {
+        uint64_t iter = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+          (void)eng.get_block_ref_counts("tsan-m", {pool[iter % kPoolBlocks],
+                                                    pool[(iter + 1) % kPoolBlocks]});
+          QueryByHashRequest q;
+          q.model_spec = "tsan-m";
+          q.session_id = prefixed_id("ts-", (iter + static_cast<uint64_t>(r)) % 16);
+          q.branch_id = prefixed_id("br-", iter % 4);
+          q.seq_hashes = {pool[0]};
+          (void)eng.query_by_hash(q);
+          ++iter;
+        }
+      });
+    }
+
+    // 1 drainer consuming bounded zero-ref queue concurrently
+    ths.emplace_back([&]() {
+      while (!stop.load(std::memory_order_relaxed)) {
+        (void)eng.drain_zero_ref(64, "tsan-m");
+      }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    stop.store(true, std::memory_order_release);
+    for (auto& th : ths) th.join();
+
+    // Cleanly delete every possible (session_id, branch_id) and assert ZERO ref leak!
+    for (int s = 0; s < 16; ++s) {
+      for (int b = 0; b < 4; ++b) {
+        (void)eng.delete_session(prefixed_id("ts-", s), prefixed_id("br-", b));
+      }
+    }
+    const auto st_end = eng.stats();
+    EXPECT_EQ(st_end.active_sessions, 0U);
+    EXPECT_EQ(st_end.referenced_blocks, 0U);
+    const auto final_counts = eng.get_block_ref_counts("tsan-m", pool);
+    for (uint32_t c : final_counts) {
+      EXPECT_EQ(c, 0U);
+    }
   }
 }
 
@@ -1677,7 +2107,7 @@ int main() {
       {"row_size_and_inline_overflow_lifecycle", test_row_size_and_inline_overflow_lifecycle},
       {"inline_dead_slot_overwrite", test_inline_dead_slot_overwrite},
       {"instance_directory_cow_aba_and_persistence", test_instance_directory_cow_aba_and_persistence},
-      {"layout_isolation_and_query_semantics", test_layout_isolation_and_query_semantics},
+      {"model_spec_isolation_and_query_semantics", test_model_spec_isolation_and_query_semantics},
       {"pool_remove_and_pool_status", test_pool_remove_and_pool_status},
       {"ttl_clock_eviction_and_gc", test_ttl_clock_eviction_and_gc},
       {"http_api_end_to_end", test_http_api_end_to_end},
@@ -1686,6 +2116,10 @@ int main() {
       {"concurrent_stress_tsan", test_concurrent_stress_tsan},
       {"p0_p1_regressions", test_p0_p1_regressions},
       {"session_table_and_http_api", test_session_table_and_http_api},
+      {"branch_ref_table_fork_compact_ttl_eviction_and_drain",
+       test_branch_ref_table_fork_compact_ttl_eviction_and_drain},
+      {"branch_ref_table_http_and_concurrent_tsan",
+       test_branch_ref_table_http_and_concurrent_tsan},
   };
 
   for (const auto& c : cases) {

@@ -20,11 +20,15 @@ constexpr uint32_t kEmptyInstId = 0;
 constexpr size_t kInlineInstSlots = 4;
 constexpr size_t kMaxShards = 65536;
 constexpr size_t kMaxSessionShards = 4096;
+constexpr size_t kMaxBranchRefShards = 4096;
+constexpr size_t kDefaultZeroRefQueueCap = 65536;
 constexpr size_t kMaxSessionIdLen = 256;
 constexpr size_t kMaxBranchIdLen = 128;
-constexpr size_t kMaxLayoutIdLen = 256;
+constexpr size_t kMaxModelSpecLen = 256;
+constexpr size_t kMaxKvDtypeLen = 64;
 constexpr size_t kMaxInstanceNameLen = 256;
 constexpr size_t kMaxSessionPrefixHashes = 4096;
+constexpr std::string_view kDefaultBranchId = "main";
 
 struct StringViewHash {
   using is_transparent = void;
@@ -161,9 +165,10 @@ struct ClockRef {
 
 static_assert(sizeof(ClockRef) == 1, "ClockRef must be 1 byte");
 
-struct LayoutConfig {
-  std::string layout_id;
+struct ModelSpecConfig {
+  std::string model_spec;
   std::string model_id;
+  std::string kv_dtype;
   uint32_t block_size = 128;
   std::string hash_seed = "vllm-none-hash";
   size_t num_shards = 256;
@@ -194,7 +199,8 @@ struct CandidateQueryResult {
 struct SessionRecord {
   std::string session_id;
   std::string branch_id;
-  std::string layout_id;
+  std::string parent_branch_id;
+  std::string model_spec;
   std::string last_instance_name;
   uint32_t last_inst_id = kEmptyInstId;
   uint32_t context_version = 0;
@@ -213,7 +219,8 @@ struct SessionView {
   bool found = false;
   std::string session_id;
   std::string branch_id;
-  std::string layout_id;
+  std::string parent_branch_id;
+  std::string model_spec;
   std::string last_instance_name;
   uint32_t last_inst_id = kEmptyInstId;
   bool last_instance_live = false;
@@ -229,9 +236,23 @@ struct SessionView {
   size_t prefix_len = 0;
 };
 
+struct ZeroRefEvent {
+  std::string model_spec;
+  Digest32 digest{};
+  uint32_t released_at_sec = 0;
+};
+
+struct BranchRefStats {
+  uint64_t referenced_blocks = 0;
+  uint64_t zero_ref_queue_size = 0;
+  uint64_t zero_ref_enqueued_total = 0;
+  uint64_t zero_ref_drained_total = 0;
+  uint64_t zero_ref_dropped_total = 0;
+};
+
 struct QueryResult {
   std::string decision_id;
-  std::string layout_id;
+  std::string model_spec;
   uint64_t directory_epoch = 0;
   uint32_t block_size = 128;
   uint64_t pool_prefix_tokens = 0;
@@ -254,7 +275,7 @@ struct PoolStatusItem {
 };
 
 struct TableStats {
-  std::string layout_id;
+  std::string model_spec;
   uint64_t total_chunks = 0;
   uint64_t inline_chunks = 0;
   uint64_t overflow_chunks = 0;
@@ -273,7 +294,7 @@ struct EngineStats {
   uint64_t tombstones = 0;
   uint32_t next_inst_id = 1;
   uint64_t directory_epoch = 0;
-  uint64_t layout_count = 0;
+  uint64_t model_count = 0;
   uint64_t clock_evictions = 0;
   uint64_t gc_sweeps = 0;
   uint64_t gc_pruned_inst_refs = 0;
@@ -283,9 +304,14 @@ struct EngineStats {
   uint64_t session_evictions = 0;
   uint64_t session_gc_sweeps = 0;
   uint64_t session_gc_evicted = 0;
+  uint64_t referenced_blocks = 0;
+  uint64_t zero_ref_queue_size = 0;
+  uint64_t zero_ref_enqueued_total = 0;
+  uint64_t zero_ref_drained_total = 0;
+  uint64_t zero_ref_dropped_total = 0;
   uint64_t rss_bytes = 0;
   uint64_t vm_size_bytes = 0;
-  std::vector<TableStats> per_layout;
+  std::vector<TableStats> per_model;
 };
 
 // Monotonic seconds since process start (starts at 1 so 0 means "no expiry").

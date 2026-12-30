@@ -36,21 +36,24 @@ uint64_t parse_u64_arg(const std::string& flag, const std::string& val, uint64_t
 void print_usage(const char* prog) {
   std::cout
       << "Usage: " << prog << " [options]\n"
-      << "  --host <addr>            Bind host (default: 0.0.0.0)\n"
-      << "  --port <port>            Bind port 0..65535 (default: 8080)\n"
-      << "  --threads <n>            HTTP worker threads >= 1 (default: 16)\n"
-      << "  --shards <pow2>          Default shards per ChunkTable, pow2 in [1,65536] (default: 256)\n"
-      << "  --block-size <n>         Default block_size >= 1 (default: 128)\n"
-      << "  --hash-seed <str>        Default hash_seed (default: vllm-none-hash)\n"
-      << "  --max-chunks <n>         Default max chunks per layout, 0=unbounded (default: 0)\n"
-      << "  --session-shards <pow2>  SessionTable shards, pow2 in [1,4096] (default: 64)\n"
-      << "  --max-sessions <n>       SessionTable max capacity >= 1 (default: 100000)\n"
-      << "  --session-ttl <sec>      SessionTable default TTL seconds >= 1 (default: 3600)\n"
-      << "  --high-water-path <path> High-water persistence file path for next_inst_id\n"
-      << "  --tombstone-ttl <sec>    Tombstone TTL seconds, 0=disabled (default: 300)\n"
-      << "  --gc-interval-ms <ms>    Background GC tick interval ms, 0=disabled (default: 50)\n"
-      << "  --gc-batch <n>           Background GC rows per tick >= 1 (default: 64)\n"
-      << "  -h, --help               Show this help\n";
+      << "  --host <addr>               Bind host (default: 0.0.0.0)\n"
+      << "  --port <port>               Bind port 0..65535 (default: 8080)\n"
+      << "  --threads <n>               HTTP worker threads >= 1 (default: 16)\n"
+      << "  --shards <pow2>             Default shards per ChunkTable, pow2 in [1,65536] (default: 256)\n"
+      << "  --block-size <n>            Default block_size >= 1 (default: 128)\n"
+      << "  --hash-seed <str>           Default hash_seed (default: vllm-none-hash)\n"
+      << "  --kv-dtype <str>            Default kv_dtype attribute (default: empty)\n"
+      << "  --max-chunks <n>            Default max chunks per model_spec, 0=unbounded (default: 0)\n"
+      << "  --session-shards <pow2>     SessionTable shards, pow2 in [1,4096] (default: 64)\n"
+      << "  --max-sessions <n>          SessionTable max (session,branch) entries >= 1 (default: 100000)\n"
+      << "  --session-ttl <sec>         SessionTable default TTL seconds >= 1 (default: 3600)\n"
+      << "  --ref-shards <pow2>         BranchRefTable shards, pow2 in [1,4096] (default: 64)\n"
+      << "  --max-zero-ref-queue <n>    Bounded zero-ref event queue cap >= 1 (default: 65536)\n"
+      << "  --high-water-path <path>    High-water persistence file path for next_inst_id\n"
+      << "  --tombstone-ttl <sec>       Tombstone TTL seconds, 0=disabled (default: 300)\n"
+      << "  --gc-interval-ms <ms>       Background GC tick interval ms, 0=disabled (default: 50)\n"
+      << "  --gc-batch <n>              Background GC rows per tick >= 1 (default: 64)\n"
+      << "  -h, --help                  Show this help\n";
 }
 
 }  // namespace
@@ -81,14 +84,20 @@ int main(int argc, char** argv) {
         if (!is_power_of_two(s)) {
           throw std::invalid_argument("--shards must be a power of 2");
         }
-        eng_cfg.layout_defaults.num_shards = s;
+        eng_cfg.model_defaults.num_shards = s;
       } else if (arg == "--block-size") {
-        eng_cfg.layout_defaults.block_size = static_cast<uint32_t>(
+        eng_cfg.model_defaults.block_size = static_cast<uint32_t>(
             parse_u64_arg(arg, need_val(arg), 1, std::numeric_limits<uint32_t>::max()));
       } else if (arg == "--hash-seed") {
-        eng_cfg.layout_defaults.hash_seed = need_val(arg);
+        eng_cfg.model_defaults.hash_seed = need_val(arg);
+      } else if (arg == "--kv-dtype") {
+        const std::string dt = need_val(arg);
+        if (dt.size() > kvcm::index::kMaxKvDtypeLen) {
+          throw std::invalid_argument("--kv-dtype exceeds max length (64)");
+        }
+        eng_cfg.model_defaults.kv_dtype = dt;
       } else if (arg == "--max-chunks") {
-        eng_cfg.layout_defaults.max_chunks = static_cast<size_t>(
+        eng_cfg.model_defaults.max_chunks = static_cast<size_t>(
             parse_u64_arg(arg, need_val(arg), 0, std::numeric_limits<size_t>::max()));
       } else if (arg == "--session-shards") {
         const size_t s = static_cast<size_t>(
@@ -103,6 +112,16 @@ int main(int argc, char** argv) {
       } else if (arg == "--session-ttl") {
         eng_cfg.sessions.default_ttl_sec = static_cast<uint32_t>(
             parse_u64_arg(arg, need_val(arg), 1, std::numeric_limits<uint32_t>::max()));
+      } else if (arg == "--ref-shards") {
+        const size_t s = static_cast<size_t>(
+            parse_u64_arg(arg, need_val(arg), 1, kvcm::index::kMaxBranchRefShards));
+        if (!is_power_of_two(s)) {
+          throw std::invalid_argument("--ref-shards must be a power of 2");
+        }
+        eng_cfg.branch_refs.num_shards = s;
+      } else if (arg == "--max-zero-ref-queue") {
+        eng_cfg.branch_refs.max_zero_ref_queue = static_cast<size_t>(
+            parse_u64_arg(arg, need_val(arg), 1, std::numeric_limits<size_t>::max()));
       } else if (arg == "--high-water-path") {
         eng_cfg.directory.high_water_path = need_val(arg);
       } else if (arg == "--tombstone-ttl") {
@@ -159,7 +178,7 @@ int main(int argc, char** argv) {
 
     std::cout << "kvcm_index_server listening on " << http_cfg.host << ":" << port
               << " (threads=" << http_cfg.threads
-              << ", shards=" << eng_cfg.layout_defaults.num_shards << ")\n"
+              << ", shards=" << eng_cfg.model_defaults.num_shards << ")\n"
               << std::flush;
     server.listen_after_bind();
 

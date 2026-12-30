@@ -104,12 +104,12 @@ class ChunkTable {
     size_t evicted_rows = 0;
   };
 
-  explicit ChunkTable(LayoutConfig config);
+  explicit ChunkTable(ModelSpecConfig config);
   ~ChunkTable() = default;
   ChunkTable(const ChunkTable&) = delete;
   ChunkTable& operator=(const ChunkTable&) = delete;
 
-  const LayoutConfig& config() const noexcept { return config_; }
+  const ModelSpecConfig& config() const noexcept { return config_; }
   size_t num_shards() const noexcept { return shards_.size(); }
   size_t shard_for(const Digest32& digest) const noexcept {
     return static_cast<size_t>(digest.shard_u64()) & shard_mask_;
@@ -163,7 +163,7 @@ class ChunkTable {
   size_t evict_clock_locked(Shard& shard, uint32_t now_sec,
                             const InstanceDirectory::Snapshot& snap, size_t needed);
 
-  LayoutConfig config_;
+  ModelSpecConfig config_;
   size_t shard_mask_ = 0;
   size_t max_per_shard_ = 0;
   std::vector<Shard> shards_;

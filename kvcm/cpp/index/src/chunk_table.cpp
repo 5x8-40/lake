@@ -196,7 +196,7 @@ size_t ChunkRow::prune_dead(const InstanceDirectory::Snapshot& snap,
   return removed;
 }
 
-ChunkTable::ChunkTable(LayoutConfig config) : config_(std::move(config)) {
+ChunkTable::ChunkTable(ModelSpecConfig config) : config_(std::move(config)) {
   const size_t n_shards = (config_.num_shards == 0) ? 256 : config_.num_shards;
   if (!is_power_of_two(n_shards) || n_shards > kMaxShards) {
     throw std::invalid_argument(
@@ -501,7 +501,7 @@ ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
 
 TableStats ChunkTable::stats() const {
   TableStats s;
-  s.layout_id = config_.layout_id;
+  s.model_spec = config_.model_spec;
   for (const auto& shard : shards_) {
     std::shared_lock<std::shared_mutex> lock(shard.mu);
     const uint64_t n = shard.map.size();

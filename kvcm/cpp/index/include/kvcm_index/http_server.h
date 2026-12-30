@@ -20,7 +20,8 @@ struct HttpServerConfig {
 };
 
 // Native multi-threaded C++ HTTP/1.1 JSON server exposing query, batch
-// write/delete, instance lifecycle, layout registration, and stats endpoints.
+// write/delete, instance lifecycle, model_spec registration, session/branch
+// management, block ref-count / zero-ref drain, and stats endpoints.
 class IndexHttpServer {
  public:
   IndexHttpServer(IndexEngine& engine, HttpServerConfig cfg);

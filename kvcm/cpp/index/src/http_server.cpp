@@ -16,6 +16,7 @@ namespace {
 using json = nlohmann::json;
 
 constexpr uint32_t kMaxMediaMask = kMediaDisk | kMediaLocalDisk | kMediaNof;
+constexpr size_t kMaxDrainBatch = 65536;
 
 struct NotFoundError : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -108,10 +109,21 @@ std::string get_incarnation(const json& obj) {
   return get_optional_string(obj, "incarnation", "generation");
 }
 
-std::string require_layout_id(const json& body) {
-  const std::string lid = get_optional_string(body, "layout_id");
-  if (lid.empty()) throw std::invalid_argument("layout_id is required");
-  return lid;
+std::string require_model_spec(const json& body) {
+  const std::string ms = get_optional_string(body, "model_spec");
+  if (ms.empty()) throw std::invalid_argument("model_spec is required");
+  if (ms.size() > kMaxModelSpecLen) {
+    throw std::invalid_argument("model_spec exceeds max length (256)");
+  }
+  return ms;
+}
+
+std::string get_optional_branch_id(const json& body) {
+  std::string bid = get_optional_string(body, "branch_id");
+  if (bid.size() > kMaxBranchIdLen) {
+    throw std::invalid_argument("branch_id exceeds max length (128)");
+  }
+  return bid;
 }
 
 std::vector<CandidateInput> parse_candidates(const json& j) {
@@ -132,12 +144,13 @@ std::vector<CandidateInput> parse_candidates(const json& j) {
 
 template <typename ReqT>
 void parse_query_common(const json& body, ReqT& q) {
-  q.layout_id = require_layout_id(body);
+  q.model_spec = require_model_spec(body);
   q.decision_id = get_optional_string(body, "decision_id");
   q.session_id = get_optional_string(body, "session_id");
   if (q.session_id.size() > kMaxSessionIdLen) {
     throw std::invalid_argument("session_id exceeds max length (256)");
   }
+  q.branch_id = get_optional_branch_id(body);
   q.include_ranges = get_optional_bool(body, "include_ranges", true);
   q.candidates = parse_candidates(body);
   q.block_size_override = get_optional_u32(body, "block_size", 0U);
@@ -183,6 +196,12 @@ std::vector<Digest32> parse_digests(const json& arr, const char* field_name) {
   return out;
 }
 
+json serialize_digests(const std::vector<Digest32>& hashes) {
+  json out = json::array();
+  for (const auto& h : hashes) out.push_back(h.to_hex());
+  return out;
+}
+
 PoolState parse_pool_state(const json& v) {
   if (!v.is_boolean() && v.is_number_integer()) {
     const int64_t n = v.get<int64_t>();
@@ -202,12 +221,15 @@ PoolState parse_pool_state(const json& v) {
 
 json serialize_session_view(const SessionView& sv) {
   if (!sv.found) {
-    return json{{"session_id", sv.session_id}, {"found", false}};
+    return json{{"session_id", sv.session_id},
+                {"branch_id", sv.branch_id},
+                {"found", false}};
   }
   return json{{"session_id", sv.session_id},
-              {"found", true},
               {"branch_id", sv.branch_id},
-              {"layout_id", sv.layout_id},
+              {"parent_branch_id", sv.parent_branch_id},
+              {"found", true},
+              {"model_spec", sv.model_spec},
               {"last_instance_name", sv.last_instance_name},
               {"last_inst_id", sv.last_inst_id},
               {"last_instance_live", sv.last_instance_live},
@@ -236,7 +258,7 @@ json serialize_query_result(const QueryResult& qr) {
                      {"fillable_prefix_tokens", c.fillable_prefix_tokens},
                      {"ranges", std::move(ranges)}});
   }
-  json out{{"decision_id", qr.decision_id}, {"layout_id", qr.layout_id},
+  json out{{"decision_id", qr.decision_id}, {"model_spec", qr.model_spec},
            {"directory_epoch", qr.directory_epoch}, {"block_size", qr.block_size},
            {"pool_prefix_tokens", qr.pool_prefix_tokens}, {"candidates", std::move(cands)}};
   if (qr.session.has_value()) {
@@ -278,32 +300,35 @@ void IndexHttpServer::register_routes() {
 
   srv.Get("/stats", [this](const httplib::Request&, httplib::Response& res) {
     const auto st = engine_.stats();
-    json per_layout = json::array();
-    for (const auto& lt : st.per_layout) {
-      per_layout.push_back({{"layout_id", lt.layout_id}, {"total_chunks", lt.total_chunks},
-                            {"inline_chunks", lt.inline_chunks},
-                            {"overflow_chunks", lt.overflow_chunks},
-                            {"clock_evictions", lt.clock_evictions}, {"gc_sweeps", lt.gc_sweeps},
-                            {"gc_pruned_inst_refs", lt.gc_pruned_inst_refs},
-                            {"gc_shrunk_overflows", lt.gc_shrunk_overflows},
-                            {"gc_evicted_rows", lt.gc_evicted_rows}});
+    json per_model = json::array();
+    for (const auto& mt : st.per_model) {
+      per_model.push_back({{"model_spec", mt.model_spec}, {"total_chunks", mt.total_chunks},
+                           {"inline_chunks", mt.inline_chunks},
+                           {"overflow_chunks", mt.overflow_chunks},
+                           {"clock_evictions", mt.clock_evictions}, {"gc_sweeps", mt.gc_sweeps},
+                           {"gc_pruned_inst_refs", mt.gc_pruned_inst_refs},
+                           {"gc_shrunk_overflows", mt.gc_shrunk_overflows},
+                           {"gc_evicted_rows", mt.gc_evicted_rows}});
     }
-    send_json(res, 200, {{"total_chunks", st.total_chunks}, {"inline_chunks", st.inline_chunks},
-                         {"overflow_chunks", st.overflow_chunks},
-                         {"live_instances", st.live_instances}, {"tombstones", st.tombstones},
-                         {"next_inst_id", st.next_inst_id},
-                         {"directory_epoch", st.directory_epoch},
-                         {"layout_count", st.layout_count},
-                         {"active_sessions", st.active_sessions},
-                         {"session_evictions", st.session_evictions},
-                         {"session_gc_sweeps", st.session_gc_sweeps},
-                         {"session_gc_evicted", st.session_gc_evicted},
-                         {"clock_evictions", st.clock_evictions}, {"gc_sweeps", st.gc_sweeps},
-                         {"gc_pruned_inst_refs", st.gc_pruned_inst_refs},
-                         {"gc_shrunk_overflows", st.gc_shrunk_overflows},
-                         {"gc_evicted_rows", st.gc_evicted_rows}, {"rss_bytes", st.rss_bytes},
-                         {"vm_size_bytes", st.vm_size_bytes},
-                         {"per_layout", std::move(per_layout)}});
+    send_json(res, 200,
+              {{"total_chunks", st.total_chunks}, {"inline_chunks", st.inline_chunks},
+               {"overflow_chunks", st.overflow_chunks}, {"live_instances", st.live_instances},
+               {"tombstones", st.tombstones}, {"next_inst_id", st.next_inst_id},
+               {"directory_epoch", st.directory_epoch}, {"model_count", st.model_count},
+               {"active_sessions", st.active_sessions},
+               {"session_evictions", st.session_evictions},
+               {"session_gc_sweeps", st.session_gc_sweeps},
+               {"session_gc_evicted", st.session_gc_evicted},
+               {"referenced_blocks", st.referenced_blocks},
+               {"zero_ref_queue_size", st.zero_ref_queue_size},
+               {"zero_ref_enqueued_total", st.zero_ref_enqueued_total},
+               {"zero_ref_drained_total", st.zero_ref_drained_total},
+               {"zero_ref_dropped_total", st.zero_ref_dropped_total},
+               {"clock_evictions", st.clock_evictions}, {"gc_sweeps", st.gc_sweeps},
+               {"gc_pruned_inst_refs", st.gc_pruned_inst_refs},
+               {"gc_shrunk_overflows", st.gc_shrunk_overflows},
+               {"gc_evicted_rows", st.gc_evicted_rows}, {"rss_bytes", st.rss_bytes},
+               {"vm_size_bytes", st.vm_size_bytes}, {"per_model", std::move(per_model)}});
   });
 
   post_json(srv, "/instances/register", [this](const json& body) {
@@ -325,17 +350,21 @@ void IndexHttpServer::register_routes() {
                 {"directory_epoch", r.directory_epoch}};
   });
 
-  post_json(srv, "/layouts/register", [this](const json& body) {
+  post_json(srv, "/models/register", [this](const json& body) {
     const std::string seed = get_optional_string(body, "hash_seed");
-    LayoutConfig cfg{require_layout_id(body), get_optional_string(body, "model_id"),
-                     get_optional_u32(body, "block_size", 128U, 1U),
-                     seed.empty() ? std::string("vllm-none-hash") : seed,
-                     get_optional_size(body, "num_shards", size_t{256}, 1U, kMaxShards),
-                     get_optional_size(body, "max_chunks", size_t{0})};
-    const auto& c = engine_.register_layout(cfg)->config();
-    return json{{"layout_id", c.layout_id}, {"model_id", c.model_id},
-                {"block_size", c.block_size}, {"hash_seed", c.hash_seed},
-                {"num_shards", c.num_shards}, {"max_chunks", c.max_chunks}};
+    const std::string kv_dtype = get_optional_string(body, "kv_dtype");
+    ModelSpecConfig cfg{require_model_spec(body),
+                        get_optional_string(body, "model_id"),
+                        kv_dtype,
+                        get_optional_u32(body, "block_size", 128U, 1U),
+                        seed.empty() ? std::string("vllm-none-hash") : seed,
+                        get_optional_size(body, "num_shards", size_t{256}, 1U, kMaxShards),
+                        get_optional_size(body, "max_chunks", size_t{0})};
+    const auto& c = engine_.register_model_spec(cfg)->config();
+    return json{{"model_spec", c.model_spec}, {"model_id", c.model_id},
+                {"kv_dtype", c.kv_dtype},     {"block_size", c.block_size},
+                {"hash_seed", c.hash_seed},   {"num_shards", c.num_shards},
+                {"max_chunks", c.max_chunks}};
   });
 
   post_json(srv, "/query", [this](const json& body) {
@@ -365,7 +394,7 @@ void IndexHttpServer::register_routes() {
   post_json(srv, "/batch_mark_ready", [this](const json& body) {
     uint32_t resolved_id = kEmptyInstId;
     const auto r = engine_.batch_mark_ready(
-        require_layout_id(body), get_instance_name(body), get_incarnation(body),
+        require_model_spec(body), get_instance_name(body), get_incarnation(body),
         get_optional_u32(body, "inst_id", kEmptyInstId),
         parse_digests(body.at("digests"), "digests"),
         static_cast<uint8_t>(get_optional_u32(body, "media", 0U, 0U, kMaxMediaMask)),
@@ -397,13 +426,14 @@ void IndexHttpServer::register_routes() {
       }
       items.push_back(psi);
     }
-    const auto r = engine_.batch_apply_pool_status(require_layout_id(body), items);
+    const auto r = engine_.batch_apply_pool_status(require_model_spec(body), items);
     return json{{"applied", r.applied}};
   });
 
+  // Target-state reserved endpoint for single-instance read-miss invalidation.
   post_json(srv, "/batch_invalidate_instance", [this](const json& body) {
     const auto r = engine_.batch_invalidate_instance(
-        require_layout_id(body), get_instance_name(body), get_incarnation(body),
+        require_model_spec(body), get_instance_name(body), get_incarnation(body),
         get_optional_u32(body, "inst_id", kEmptyInstId),
         parse_digests(body.at("digests"), "digests"));
     return json{{"updated", r.updated}, {"not_found", r.not_found}};
@@ -411,21 +441,23 @@ void IndexHttpServer::register_routes() {
 
   post_json(srv, "/batch_remove_pool", [this](const json& body) {
     const auto r = engine_.batch_remove_pool(
-        require_layout_id(body), parse_digests(body.at("digests"), "digests"),
+        require_model_spec(body), parse_digests(body.at("digests"), "digests"),
         get_optional_u32(body, "ttl_sec", 0U));
     return json{{"removed", r.removed}, {"not_found", r.not_found}};
   });
 
   post_json(srv, "/sessions/upsert", [this](const json& body) {
     const std::string sid = require_session_id(body);
-    std::string branch_id = get_optional_string(body, "branch_id");
-    std::string layout_id = get_optional_string(body, "layout_id");
+    std::string branch_id = get_optional_branch_id(body);
+    std::string parent_branch_id = get_optional_string(body, "parent_branch_id");
+    std::string model_spec = get_optional_string(body, "model_spec");
     std::string last_inst_name = get_optional_string(body, "last_instance_name");
 
     SessionTable::UpsertInput in;
     in.session_id = sid;
     in.branch_id = std::move(branch_id);
-    in.layout_id = std::move(layout_id);
+    in.parent_branch_id = std::move(parent_branch_id);
+    in.model_spec = std::move(model_spec);
     in.last_instance_name = std::move(last_inst_name);
     in.last_inst_id = get_optional_u32(body, "last_inst_id", kEmptyInstId);
     in.context_version = get_optional_u32(body, "context_version", 0U);
@@ -463,6 +495,8 @@ void IndexHttpServer::register_routes() {
 
     const auto r = engine_.upsert_session(std::move(in));
     return json{{"session_id", sid},
+                {"branch_id", r.branch_id},
+                {"parent_branch_id", r.parent_branch_id},
                 {"stored", r.stored},
                 {"created", r.created},
                 {"expired_immediately", r.expired_immediately},
@@ -470,23 +504,23 @@ void IndexHttpServer::register_routes() {
                 {"last_instance_live", r.last_instance_live},
                 {"expires_at_sec", r.expires_at_sec},
                 {"updated_at_sec", r.updated_at_sec},
+                {"prefix_len", r.prefix_len},
+                {"zero_ref_hashes", serialize_digests(r.zero_ref_hashes)},
                 {"directory_epoch", r.directory_epoch}};
   });
 
   post_json(srv, "/sessions/get", [this](const json& body) {
     const std::string sid = require_session_id(body);
-    const auto res = engine_.get_session(sid);
+    const std::string bid = get_optional_branch_id(body);
+    const auto res = engine_.get_session(sid, bid);
     if (!res.record.has_value()) {
-      throw NotFoundError("session not found: " + sid);
+      throw NotFoundError("session branch not found: " + sid);
     }
     const auto& rec = *res.record;
-    json hashes = json::array();
-    for (const auto& h : rec.prefix_hashes) {
-      hashes.push_back(h.to_hex());
-    }
     return json{{"session_id", rec.session_id},
                 {"branch_id", rec.branch_id},
-                {"layout_id", rec.layout_id},
+                {"parent_branch_id", rec.parent_branch_id},
+                {"model_spec", rec.model_spec},
                 {"last_instance_name", rec.last_instance_name},
                 {"last_inst_id", rec.last_inst_id},
                 {"last_instance_live", res.last_instance_live},
@@ -500,16 +534,46 @@ void IndexHttpServer::register_routes() {
                 {"frontier_hash",
                  rec.has_frontier ? rec.frontier_hash.to_hex() : std::string{}},
                 {"prefix_len", rec.prefix_hashes.size()},
-                {"prefix_hashes", std::move(hashes)},
+                {"prefix_hashes", serialize_digests(rec.prefix_hashes)},
                 {"directory_epoch", res.directory_epoch}};
   });
 
   post_json(srv, "/sessions/delete", [this](const json& body) {
     const std::string sid = require_session_id(body);
-    if (!engine_.delete_session(sid)) {
-      throw NotFoundError("session not found: " + sid);
+    const std::string bid = get_optional_branch_id(body);
+    const auto r = engine_.delete_session(sid, bid);
+    if (!r.deleted) {
+      throw NotFoundError("session branch not found: " + sid);
     }
-    return json{{"session_id", sid}, {"deleted", true}};
+    return json{{"session_id", sid},
+                {"branch_id", r.branch_id},
+                {"deleted", true},
+                {"zero_ref_hashes", serialize_digests(r.zero_ref_hashes)}};
+  });
+
+  post_json(srv, "/sessions/drain_zero_ref", [this](const json& body) {
+    const std::string ms = get_optional_string(body, "model_spec");
+    if (ms.size() > kMaxModelSpecLen) {
+      throw std::invalid_argument("model_spec exceeds max length (256)");
+    }
+    const size_t max_items = get_optional_size(body, "max_items", size_t{1024}, 1U, kMaxDrainBatch);
+    const auto r = engine_.drain_zero_ref(max_items, ms);
+    json items = json::array();
+    for (const auto& ev : r.items) {
+      items.push_back({{"model_spec", ev.model_spec},
+                       {"digest", ev.digest.to_hex()},
+                       {"released_at_sec", ev.released_at_sec}});
+    }
+    return json{{"items", std::move(items)},
+                {"remaining", r.remaining},
+                {"dropped_total", r.dropped_total}};
+  });
+
+  post_json(srv, "/blocks/ref_counts", [this](const json& body) {
+    const std::string ms = require_model_spec(body);
+    const auto digests = parse_digests(body.at("digests"), "digests");
+    const auto counts = engine_.get_block_ref_counts(ms, digests);
+    return json{{"model_spec", ms}, {"ref_counts", counts}};
   });
 }
 
