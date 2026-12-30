@@ -1379,18 +1379,23 @@ void test_session_table_and_http_api() {
     EXPECT_EQ(eng.stats().active_sessions, 160U);
 
     std::atomic<bool> stop_readers{false};
+    std::atomic<int> ready_readers{0};
     std::atomic<uint64_t> concurrent_reads{0};
     std::vector<std::thread> readers;
     for (int t = 0; t < 4; ++t) {
       readers.emplace_back([&, t]() {
+        ready_readers.fetch_add(1, std::memory_order_release);
         uint64_t iter = 0;
-        while (!stop_readers.load(std::memory_order_relaxed)) {
+        do {
           (void)eng.get_session(prefixed_id("hot-", (iter + static_cast<uint64_t>(t)) % 100),
                                 5010);
           concurrent_reads.fetch_add(1, std::memory_order_relaxed);
           ++iter;
-        }
+        } while (!stop_readers.load(std::memory_order_relaxed));
       });
+    }
+    while (ready_readers.load(std::memory_order_acquire) < 4) {
+      std::this_thread::yield();
     }
 
     for (int step = 0; step < 12; ++step) {
@@ -1974,6 +1979,52 @@ void test_block_ref_table_compact_merge_ttl_eviction_and_drain() {
     EXPECT_EQ(eng.stats().referenced_blocks, 4096U);
   }
 
+  // 1c) Expired (un-GC'd) session + merge_prefix=true + SAME model_spec must NOT merge stale blocks.
+  {
+    IndexEngine::Config cfg;
+    cfg.enable_background_gc = false;
+    IndexEngine eng(cfg);
+
+    const Digest32 old_a = make_digest(41000);
+    const Digest32 old_b = make_digest(41001);
+    const Digest32 fresh_c = make_digest(41002);
+
+    SessionTable::UpsertInput seed;
+    seed.session_id = "s-exp-same";
+    seed.model_spec = "same-m";
+    seed.ttl_sec = 10;
+    seed.prefix_hashes = {old_a, old_b};
+    auto r_seed = eng.upsert_session(std::move(seed), 100);
+    EXPECT_TRUE(r_seed.stored && r_seed.created);
+    EXPECT_EQ(eng.get_block_ref_counts("same-m", {old_a, old_b, fresh_c})[0], 1U);
+    EXPECT_EQ(eng.get_block_ref_counts("same-m", {old_a, old_b, fresh_c})[1], 1U);
+
+    // At t=120, s-exp-same is logically expired (expires_at=110) and un-GC'd.
+    // Upserting with merge_prefix=true and the SAME model_spec must treat old as empty,
+    // release [old_a, old_b], and store only [fresh_c].
+    SessionTable::UpsertInput reborn;
+    reborn.session_id = "s-exp-same";
+    reborn.model_spec = "same-m";
+    reborn.merge_prefix = true;
+    reborn.prefix_hashes = {fresh_c};
+    auto r_reborn = eng.upsert_session(std::move(reborn), 120);
+    EXPECT_TRUE(r_reborn.stored);
+    EXPECT_TRUE(r_reborn.created);
+    EXPECT_EQ(r_reborn.prefix_len, 1U);
+    EXPECT_EQ(r_reborn.zero_ref_hashes.size(), 2U);
+    EXPECT_EQ(r_reborn.zero_ref_model_spec, std::string("same-m"));
+
+    const auto got = eng.get_session("s-exp-same", 120);
+    EXPECT_TRUE(got.record.has_value());
+    EXPECT_EQ(got.record->prefix_hashes.size(), 1U);
+    EXPECT_TRUE(got.record->prefix_hashes[0] == fresh_c);
+    const auto rc = eng.get_block_ref_counts("same-m", {old_a, old_b, fresh_c});
+    EXPECT_EQ(rc[0], 0U);
+    EXPECT_EQ(rc[1], 0U);
+    EXPECT_EQ(rc[2], 1U);
+    EXPECT_EQ(eng.stats().referenced_blocks, 1U);
+  }
+
   // 2) Clock eviction releases victim refs + bounded zero-ref queue drops oldest without OOM.
   {
     IndexEngine::Config cfg;
@@ -2170,6 +2221,52 @@ void test_block_ref_table_http_and_concurrent_tsan() {
     EXPECT_TRUE(b_rc && b_rc->status == 400);
     auto b_dr = cli.Post("/sessions/drain_zero_ref", R"({"max_items":0})", "application/json");
     EXPECT_TRUE(b_dr && b_dr->status == 400);
+
+    // HTTP POST /sessions/upsert exceeding 4096 blocks (direct > 4096 and merge_prefix union > 4096)
+    // must return HTTP 400 with zero reference leak.
+    {
+      const uint64_t refs_before = eng.stats().referenced_blocks;
+      json over_hashes = json::array();
+      for (size_t i = 0; i < 4097; ++i) {
+        over_hashes.push_back(make_digest(50000 + i).to_hex());
+      }
+      auto r_over_direct = cli.Post(
+          "/sessions/upsert",
+          json{{"session_id", "s-http-over-direct"},
+               {"model_spec", "qwen3-bf16"},
+               {"prefix_hashes", over_hashes}}
+              .dump(),
+          "application/json");
+      EXPECT_TRUE(r_over_direct && r_over_direct->status == 400);
+      EXPECT_EQ(eng.stats().referenced_blocks, refs_before);
+
+      json base_hashes = json::array();
+      for (size_t i = 0; i < 4096; ++i) {
+        base_hashes.push_back(make_digest(60000 + i).to_hex());
+      }
+      auto r_base = cli.Post(
+          "/sessions/upsert",
+          json{{"session_id", "s-http-over-merge"},
+               {"model_spec", "qwen3-bf16"},
+               {"prefix_hashes", base_hashes}}
+              .dump(),
+          "application/json");
+      EXPECT_TRUE(r_base && r_base->status == 200);
+      EXPECT_EQ(eng.stats().referenced_blocks, refs_before + 4096U);
+
+      const Digest32 extra_block = make_digest(70000);
+      auto r_over_merge = cli.Post(
+          "/sessions/upsert",
+          json{{"session_id", "s-http-over-merge"},
+               {"model_spec", "qwen3-bf16"},
+               {"merge_prefix", true},
+               {"prefix_hashes", {extra_block.to_hex()}}}
+              .dump(),
+          "application/json");
+      EXPECT_TRUE(r_over_merge && r_over_merge->status == 400);
+      EXPECT_EQ(eng.stats().referenced_blocks, refs_before + 4096U);
+      EXPECT_EQ(eng.get_block_ref_counts("qwen3-bf16", {extra_block})[0], 0U);
+    }
 
     srv.stop();
     srv_thread.join();

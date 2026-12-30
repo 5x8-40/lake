@@ -202,7 +202,7 @@ flowchart TB
 **精确 diff、并行分叉兜底与 Hint 语义保障**：
 1. **单会话去重**：`SessionTable::upsert` 写入前对 `prefix_hashes` 保序去重，同一会话传入重复块哈希值只计 1 次引用，杜绝计数虚高。
 2. **覆盖/压缩精确 diff（`merge_prefix = false`，默认）**：计算 `added = new \ old`、`removed = old \ new`（多轮纯追加走 O(Δ) 快路径），仅对真正脱离该会话的块执行 `ref_count--`，仍在保留列表中的共享块（如 `块0`）引用计数保持平稳不抖动。
-3. **同 `session_id` 并行分叉兜底（`merge_prefix = true`）**：当旧记录存在且未逻辑过期、且 `model_spec` 一致时，将新传入 `prefix_hashes` 保序去重并入已有集合（校验并集 `<= 4096` 块，超限抛错返回 HTTP `400`），仅对新增块执行 `ref_count++`，绝不扣减旧分叉块引用；若旧记录不存在或已逻辑过期，先清理过期旧引用后视为空集写入；若旧记录存在、未过期且非空但请求切换了不同 `model_spec`，直接返回 HTTP `400` 禁止跨模型混并。
+3. **同 `session_id` 并行分叉兜底（`merge_prefix = true`）**：当旧记录存在且未逻辑过期、且 `model_spec` 一致时，仅对 `prefix_hashes` 执行保序去重并集追加（校验并集 `<= 4096` 块，超限抛错返回 HTTP `400`），仅对新增块执行 `ref_count++`，绝不扣减旧分叉块引用；其余标量字段（`last_instance_name`、`last_inst_id`、`state`、`eta_ms`、`reuse_prob`、`ttl_sec`）仍按全量 upsert 语义更新。若旧记录不存在或已逻辑过期，先清理过期旧引用后视为空集写入（绝不把过期旧块误并入新会话）；若旧记录存在、未过期且非空但请求切换了不同 `model_spec`，直接返回 HTTP `400` 禁止跨模型混并。
 4. **`zero_ref` 可回收 Hint 与消费端二次复核**：引用归零仅解除活跃会话保护，语义为**可回收提示（Hint）**；`POST /sessions/drain_zero_ref` 弹出前再次确认 `ref_count == 0` 并批内去重（若已被新会话重引用则自动抑制），控制面拿到 Hint 后可叠加公共前缀白名单（如无 `session_id` 流量共享的公共 System Prompt）或容量水位策略决定是否触发 Mooncake 主动删除。
 
 ---
@@ -401,7 +401,7 @@ sequenceDiagram
 | **池状态对账** | `POST /batch_apply_pool_status` | `model_spec, items[{digest, pool_state, media?, ttl_sec?}]` | `applied` |
 | **单实例失效（目标态预留接口）** | `POST /batch_invalidate_instance` | `model_spec, instance_name/inst_id, incarnation?, digests[]` | `updated, not_found`（只清该 `inst_id` 本地副本，保留 `pool_state`；**目标态预留接口**：当前 KVCM 控制面尚未接通单实例读池失败上报通路，现状依赖全池 `removed` 事件、低频对账与 TTL 兜底） |
 | **全池移除** | `POST /batch_remove_pool` | `model_spec, digests[], ttl_sec?` | `removed, not_found`（置 `pool_state=absent`、清全实例槽、递增 `revision`） |
-| **会话写入 / 压缩 / 并集** | `POST /sessions/upsert` | `session_id, model_spec?, last_instance_name?, last_inst_id?, state?, eta_ms?, reuse_prob?, ttl_sec?, merge_prefix?（默认 false）, prefix_hashes?`（携带非空 `prefix_hashes` 时必填非空 `model_spec`，否则 `400`；`merge_prefix=false` 覆盖并做精确引用 diff；`merge_prefix=true` 增量并入并集且校验同 `model_spec` 及并集 `<= 4096`，超限或跨模型返回 `400`） | `session_id, stored, created, expired_immediately, last_inst_id, last_instance_live, prefix_len, expires_at_sec, updated_at_sec, directory_epoch, zero_ref_hashes[], zero_ref_model_spec?`（`zero_ref_hashes` 为可回收 Hint，非空时附带 `zero_ref_model_spec`） |
+| **会话写入 / 压缩 / 并集** | `POST /sessions/upsert` | `session_id, model_spec?, last_instance_name?, last_inst_id?, state?, eta_ms?, reuse_prob?, ttl_sec?, merge_prefix?（默认 false）, prefix_hashes?`（携带非空 `prefix_hashes` 时必填非空 `model_spec`，否则 `400`；`merge_prefix=false` 覆盖并做精确引用 diff；`merge_prefix=true` 仅对 `prefix_hashes` 增量并入并集且校验同 `model_spec` 及并集 `<= 4096`，其余标量字段按全量 upsert 语义更新，超限或跨模型返回 `400`） | `session_id, stored, created, expired_immediately, last_inst_id, last_instance_live, prefix_len, expires_at_sec, updated_at_sec, directory_epoch, zero_ref_hashes[], zero_ref_model_spec?`（`zero_ref_hashes` 为可回收 Hint，非空时附带 `zero_ref_model_spec`） |
 | **会话查询** | `POST /sessions/get` | `session_id` | 命中返回 `200` 及完整 `SessionRecord`、`last_instance_live`、`directory_epoch`；不存在或已过期返回 `404` |
 | **会话删除** | `POST /sessions/delete` | `session_id` | 成功返回 `200 {session_id, deleted:true, zero_ref_hashes[], zero_ref_model_spec?}`；不存在或已过期返回 `404` |
 | **消费零引用 Hint 队列** | `POST /sessions/drain_zero_ref` | `max_items?（默认 1024，上限 65536）, model_spec?（可选过滤）` | `items[{model_spec, digest, released_at_sec}], remaining, dropped_total`（弹出后二次复核 `ref_count == 0` 并批内去重，作为可回收 Hint 交由控制面策略裁决） |
@@ -435,26 +435,40 @@ sequenceDiagram
 
 ## 8. 实测性能与构建方式
 
-### 8.1 Kunpeng 920 (`aarch64`) 块表 100 万块纯 CPU 实机基线
+### 8.1 Kunpeng 920 (`aarch64`) 100 万块 + 10 万单键会话纯 CPU 实机复测
 
-测试环境：昇腾服务器纯 CPU 容器（Kunpeng 920 5250，192 核 / 8 NUMA，HCE 3.0 `aarch64`，`g++ 12.3.1`，OpenSSL `3.0.12`，Release C++20 `-Wall -Wextra -Wpedantic -Werror` 构建，0 告警），真实 `vllm v0.30.0`（`POST /models/register` + `model_spec`）纯 CPU 哈希链对拍（默认 seed、`"0"`、`len=300`、`len=70000`）7/7 逐字节一致。
+测试环境：昇腾服务器纯 CPU 容器（Kunpeng 920 5250，192 核 / 8 NUMA，HCE 3.0 `aarch64`，`g++ 12.3.1`，OpenSSL `3.0.12`，Release C++20 `-Wall -Wextra -Wpedantic -Werror` 构建 0 告警，`ctest` 15/15 全通，耗时 `1.05 s`），真实 `vllm v0.30.0`（`POST /models/register` + `model_spec`）纯 CPU 哈希链对拍（默认 seed、`"0"`、`len=300`、`len=70000`）7/7 逐字节一致。
 
 **`ChunkTable` 100 万块基准**（1,000,032 块 × 256 分桶 × 8 候选实例 × 32 块/请求 / 4,096 token，32 HTTP 线程，`Errs = 0`，`ChunkRow == 32 B`）：
 
 | 指标 | 测试条件 | 实测结果（Kunpeng 920） |
 |---|---|---|
 | **100 万块建表耗时** | 单进程，全内联（`overflow=0`） | `0.45 s` |
-| **100 万块进程内存（RSS）** | 单进程总计 / 净增（`sizeof(ChunkRow) == 32 B`） | `88.96 MiB` 总计 / `86.41 MiB` 净增（`90.60 B/块`） |
-| **进程内 `query_by_hash` (len / ranges)** | 16c / 32c，32 块/请求 | 16c `941.9k` / `875.9k QPS`（P99 `0.033` / `0.030 ms`）；32c `1,080.6k` / `1,094.8k QPS`（P99 `0.066` / `0.067 ms`） |
-| **进程内 `query_tokens` (len / ranges)** | 32 并发，4,096 token | `403.2k` / `402.2k QPS`（P99 `0.094` / `0.093 ms`） |
-| **进程内 `batch_mark_ready (32)`** | 16 并发 / 32 并发 | `2,079.6k req/s`（P99 `0.021 ms`）/ `1,353.8k req/s`（`4,332 万块/秒`，P99 `0.066 ms`） |
-| **HTTP `POST /query_by_hash` (len)** | 8 并发 / 32 并发 | `50,232 QPS`（P99 `0.176 ms`）/ `189,462 QPS`（P99 `0.208 ms`） |
-| **HTTP `POST /query_by_hash` (ranges)** | 8 并发 / 32 并发 | `44,638 QPS`（P99 `0.215 ms`）/ `171,768 QPS`（P99 `0.223 ms`） |
-| **HTTP `POST /query` (len / ranges, 4,096 tok)** | 8 并发 / 32 并发 | 8c `11,578` / `11,444 QPS`（P99 `0.753` / `0.758 ms`）；32c `45,990` / `45,383 QPS`（P99 `0.756` / `0.766 ms`） |
-| **HTTP `POST /batch_mark_ready (32)`** | 8 并发 / 32 并发 | `63,774 req/s`（P99 `0.159 ms`）/ `237,753 req/s`（`761 万块/秒`，P99 `0.170 ms`） |
-| **动态扩缩 + 重启 ABA + 后台清理压测** | `--mode churn` | `406,518` 次查询，`45,600` 次过期写拦截，`0` ABA 违规，`4,096` 溢出块 100% 自动回缩内联 |
+| **100 万块进程内存（RSS）** | 单进程总计 / 净增（`sizeof(ChunkRow) == 32 B`） | `89.68 MiB` 总计 / `85.33 MiB` 净增（`89.47 B/块`） |
+| **进程内 `query_by_hash` (len / ranges)** | 16c / 32c，32 块/请求 | 16c `981.1k` / `884.4k QPS`（P99 `0.032` / `0.032 ms`）；32c `1,013.3k` / `1,079.2k QPS`（P99 `0.079` / `0.063 ms`） |
+| **进程内 `query_tokens` (len / ranges)** | 32 并发，4,096 token | `388.2k` / `381.8k QPS`（P99 `0.093` / `0.096 ms`） |
+| **进程内 `batch_mark_ready (32)`** | 16 并发 / 32 并发 | `1,690.9k req/s`（P99 `0.027 ms`）/ `1,612.7k req/s`（`5,161 万块/秒`，P99 `0.051 ms`） |
+| **HTTP `POST /query_by_hash` (len)** | 8 并发 / 32 并发 | `49,114 QPS`（P99 `0.180 ms`）/ `189,952 QPS`（P99 `0.207 ms`） |
+| **HTTP `POST /query_by_hash` (ranges)** | 8 并发 / 32 并发 | `43,797 QPS`（P99 `0.217 ms`）/ `173,660 QPS`（P99 `0.224 ms`） |
+| **HTTP `POST /query` (len / ranges, 4,096 tok)** | 8 并发 / 32 并发 | 8c `11,497` / `11,397 QPS`（P99 `0.756` / `0.770 ms`）；32c `45,832` / `44,696 QPS`（P99 `0.759` / `0.784 ms`） |
+| **HTTP `POST /batch_mark_ready (32)`** | 8 并发 / 32 并发 | `61,246 req/s`（P99 `0.151 ms`）/ `223,737 req/s`（`716 万块/秒`，P99 `0.185 ms`） |
+| **动态扩缩 + 重启 ABA + 后台清理压测** | `--mode churn` | `468,237` 次查询，`45,600` 次过期写拦截，`0` ABA 违规，`4,096` 溢出块 100% 自动回缩内联 |
 
-### 8.2 x86_64 验证环境全量单测、Sanitizer 与单键 `SessionTable` + `BlockRefTable` 基准（`g++ 13.3.0`，C++20）
+**单键 `SessionTable` + `BlockRefTable` 10 万活跃会话实机基准**（独立进程，`100,000` 条独立 `session_id` × 64 分桶，每会话持有 2 块共享前缀 + 2 块独享块，共 `200,002` 个活跃引用块，32 HTTP 线程，`Errs = 0`）：
+
+| 指标 | 测试条件 | 实测结果（Kunpeng 920） |
+|---|---|---|
+| **10 万会话建表与内存（RSS）** | 64 分桶，200,002 活跃引用块 | `fill = 0.15 s`，净增 RSS `46.33 MiB`（`485.83 B/会话`） |
+| **进程内 `session_get (O(1))`** | 8c / 16c / 32c | `4,868.7k`（P99 `0.002 ms`）/ `8,284.7k`（P99 `0.006 ms`）/ `6,378.2k QPS`（P99 `0.002 ms`） |
+| **进程内 `session_upsert (compact)`** | 8c / 16c / 32c | `1,939.2k`（P99 `0.016 ms`）/ `2,786.8k`（P99 `0.029 ms`）/ `1,795.3k QPS`（P99 `0.115 ms`） |
+| **进程内 `block_ref_counts (32)`** | 8c / 16c / 32c | `1,044.6k`（P99 `0.016 ms`）/ `1,425.9k`（P99 `0.024 ms`）/ `771.2k QPS`（P99 `0.087 ms`） |
+| **进程内 `query_by_hash+session (len)`** | 8c / 16c / 32c | `373.8k`（P99 `0.033 ms`）/ `726.1k`（P99 `0.035 ms`）/ `628.3k QPS`（P99 `0.112 ms`） |
+| **HTTP `POST /sessions/get`** | 8 并发 / 32 并发 | `108,689 QPS`（P99 `0.103 ms`）/ `404,958 QPS`（P99 `0.111 ms`） |
+| **HTTP `POST /sessions/upsert`** | 8 并发 / 32 并发 | `89,879 QPS`（P99 `0.121 ms`）/ `330,242 QPS`（P99 `0.142 ms`） |
+| **HTTP `POST /blocks/ref_counts (32)`** | 8 并发 / 32 并发 | `69,341 QPS`（P99 `0.145 ms`）/ `261,498 QPS`（P99 `0.160 ms`） |
+| **HTTP `POST /query_by_hash+session`** | 8 并发 / 32 并发 | `43,044 QPS`（P99 `0.221 ms`）/ `167,322 QPS`（P99 `0.239 ms`） |
+
+### 8.2 x86_64 验证环境全量单测、Sanitizer 与基准（`g++ 13.3.0`，C++20）
 
 - **三套构建门禁**：Release、ASan+UBSan、TSan 三套 `-std=c++20 -Wall -Wextra -Wpedantic -Werror` 构建 0 告警，`ctest` 15/15 全通（覆盖跨会话共享前缀保护、`merge_prefix=false` 精确 diff、`merge_prefix=true` 并集兜底及跨模型/超 4096 块 400 校验、TTL/Clock/GC 回收、重引用抑制与高并发 TSan 零数据竞争、零引用泄漏）。
 - **100 万块 `ChunkTable` 内存基线**：`fill = 0.24 s`，`RSS` 总计 `89.77 MiB` / 净增 `84.55 MiB`（`88.66 B/块`，`sizeof(ChunkRow) == 32 B`，全内联 `overflow = 0`）。

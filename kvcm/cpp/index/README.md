@@ -10,7 +10,7 @@
 | `include/kvcm_index/instance_directory.h`、`src/instance_directory.cpp` | `InstanceDirectory`（写锁复制只读快照原子替换、线程本地缓存、滑窗位图、下线实例黑名单过期清理与最大实例编号高水位持久化） |
 | `include/kvcm_index/chunk_table.h`、`src/chunk_table.cpp` | 32 B `ChunkRow`（4 槽内联 + `unique_ptr<vector<uint32_t>>` 溢出回缩）、256 分桶哈希表、Clock 淘汰、负缓存保护与后台轮转清理 |
 | `include/kvcm_index/block_ref_table.h`、`src/block_ref_table.cpp` | 同级独立 `BlockRefTable`（64 分桶 `(model_spec, chunk_hash) -> uint32_t ref_count`，冷块零内存、归零即删、有界零引用 Hint 队列与消费端二次复核） |
-| `include/kvcm_index/session_table.h`、`src/session_table.cpp` | 同级独立 `SessionTable`（64 分桶、纯单键 `session_id` 透明查找、核心 7 项 + D8 `state`/`eta_ms`/`reuse_prob`、支持 `merge_prefix=false` 覆盖精确 diff 与 `merge_prefix=true` 同 ID 并行分叉并集兜底、TTL 与 `ttl_sec=0` 零泄漏、Clock 淘汰与原子游标无写锁干净桶 GC） |
+| `include/kvcm_index/session_table.h`、`src/session_table.cpp` | 同级独立 `SessionTable`（64 分桶、纯单键 `session_id` 透明查找、核心 7 项 + D8 `state`/`eta_ms`/`reuse_prob`、支持 `merge_prefix=false` 覆盖精确 diff 与 `merge_prefix=true` 仅对 `prefix_hashes` 并集追加且标量字段全量 upsert 语义、TTL 与 `ttl_sec=0` 零泄漏、Clock 淘汰与原子游标无写锁干净桶 GC） |
 | `include/kvcm_index/hasher.h`、`src/hasher.cpp` | `VllmChainHasher`（vLLM 0.30.0 `pickle protocol 5` + OpenSSL EVP SHA-256） |
 | `include/kvcm_index/index_engine.h`、`src/index_engine.cpp` | `IndexEngine`（内置 `model_spec -> ChunkTable` 映射、块与会话联合查询引擎、批量写删、会话 CRUD、零引用 Hint 队列消费与统一后台 GC 调度） |
 | `include/kvcm_index/http_server.h`、`src/http_server.cpp`、`src/main.cpp` | 多线程 HTTP/1.1 JSON 接口（含 `/models/register` 继承启动 `model_defaults`、`/sessions/upsert` 支持 `merge_prefix` 且归零时返回 `zero_ref_model_spec`、`/sessions/drain_zero_ref` 返回 `{model_spec, digest, released_at_sec}`、`/blocks/ref_counts` 与目标态预留接口 `/batch_invalidate_instance`）及服务入口 |
@@ -79,7 +79,7 @@ ctest --test-dir /tmp/kvcm-index-tsan --output-on-failure
 
 ## 运行基准测试
 
-覆盖 100 万块内存占用（RSS）、1c–32c 读写吞吐与 P99 尾延迟、动态扩缩与实例重启 ABA 并发测试，以及单键 `SessionTable` + `BlockRefTable` 10 万活跃会话内存与并发读写/压缩 diff/引用查询测试（完整实测表见 [`../../design/D8c-shared-pool-index.md`](../../design/D8c-shared-pool-index.md) §8）：
+覆盖 100 万块内存占用（RSS）、1c–32c 读写吞吐与 P99 尾延迟、动态扩缩与实例重启 ABA 并发测试，以及单键 `SessionTable` + `BlockRefTable` 10 万活跃会话内存与并发读写/压缩 diff/引用查询测试。Kunpeng 920 (`aarch64`，`g++ 12.3.1`) 纯 CPU 实机复测结果：100 万块 `ChunkTable` 净增 RSS `85.33 MiB`（`89.47 B/块`）、32c HTTP `/query_by_hash` `189,952 QPS`（P99 `0.207 ms`）；10 万单键活跃会话 + `BlockRefTable`（200,002 活跃引用块）净增 RSS `46.33 MiB`（`485.83 B/会话`）、32c HTTP `/sessions/get` `404,958 QPS`（P99 `0.111 ms`）、`/sessions/upsert` `330,242 QPS`（P99 `0.142 ms`）、`/query_by_hash+session` `167,322 QPS`（P99 `0.239 ms`）（完整实测表见 [`../../design/D8c-shared-pool-index.md`](../../design/D8c-shared-pool-index.md) §8）：
 
 ```bash
 # 全量基准（块索引 + HTTP + 动态重启 ABA + 单键 SessionTable/BlockRefTable）

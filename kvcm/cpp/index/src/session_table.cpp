@@ -249,6 +249,10 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
       throw std::invalid_argument("merged prefix_hashes exceeds max entries (4096)");
     }
 
+    if (!newly_added.empty()) {
+      rec.prefix_hashes.reserve(rec.prefix_hashes.size() + newly_added.size());
+    }
+
     if (block_refs_ != nullptr && !newly_added.empty()) {
       static const std::vector<Digest32> kEmpty;
       (void)block_refs_->apply_diff(effective_model, newly_added, {}, kEmpty, now_sec);
