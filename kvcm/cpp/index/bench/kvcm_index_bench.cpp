@@ -258,7 +258,7 @@ void run_churn_aba_stress(size_t num_shards) {
 }
 
 void run_session_benchmark(const BenchConfig& cfg) {
-  std::cout << "\n=== [5] SessionTable + BranchRefTable Memory, Concurrent R/W & Joint Query Benchmark ===\n";
+  std::cout << "\n=== [5] SessionTable + BlockRefTable Memory, Concurrent R/W & Joint Query Benchmark ===\n";
   uint64_t rss_before = 0, vm_before = 0;
   read_process_memory_bytes(rss_before, vm_before);
 
@@ -269,7 +269,7 @@ void run_session_benchmark(const BenchConfig& cfg) {
   eng_cfg.sessions.num_shards = cfg.session_shards;
   eng_cfg.sessions.max_sessions = std::max<size_t>(cfg.num_sessions * 2, 1024);
   eng_cfg.sessions.default_ttl_sec = 3600;
-  eng_cfg.branch_refs.num_shards = cfg.session_shards;
+  eng_cfg.block_refs.num_shards = cfg.session_shards;
   IndexEngine eng(eng_cfg);
 
   eng.register_model_spec(ModelSpecConfig{"bench-s", "deepseek", "bf16", cfg.block_size,
@@ -289,22 +289,16 @@ void run_session_benchmark(const BenchConfig& cfg) {
     eng.batch_mark_ready("bench-s", prefixed_id("inst-", i), "inc-1", 0, query_digests);
   }
 
-  // Fill multi-branch sessions: each branch shares 2 common prefix blocks + 2 unique blocks
-  // so BranchRefTable measures real shared + delta block reference counts.
+  // Fill single-key sessions: each session shares 2 common prefix blocks + 2 unique blocks
+  // so BlockRefTable measures real shared + delta block reference counts.
   const Digest32 shared0 = query_digests[0];
   const Digest32 shared1 = query_digests[1];
   const auto t_fill0 = std::chrono::steady_clock::now();
   for (size_t i = 0; i < cfg.num_sessions; ++i) {
     SessionTable::UpsertInput in;
-    const std::string sid = prefixed_id("sess-", i / 2);
-    const std::string bid = (i % 2 == 0) ? "main" : "fork-1";
-    const std::string inst = prefixed_id("inst-", i % cfg.num_instances);
-    in.session_id = sid;
-    in.branch_id = bid;
-    if (i % 2 == 1) in.parent_branch_id = "main";
+    in.session_id = prefixed_id("sess-", i);
     in.model_spec = "bench-s";
-    in.last_instance_name = inst;
-    in.context_version = 1;
+    in.last_instance_name = prefixed_id("inst-", i % cfg.num_instances);
     in.state = SessionState::kActive;
     in.eta_ms = 50;
     in.reuse_prob = 0.8f;
@@ -325,11 +319,11 @@ void run_session_benchmark(const BenchConfig& cfg) {
           : 0.0;
 
   std::cout << std::fixed << std::setprecision(2)
-            << "  active_branches=" << st.active_sessions
+            << "  active_sessions=" << st.active_sessions
             << " referenced_blocks=" << st.referenced_blocks
             << " (shards=" << cfg.session_shards << ", fill=" << fill_sec << "s)"
             << " | RSS delta=" << delta_mib << " MiB"
-            << " | net bytes/branch=" << bytes_per_sess << " B/branch\n"
+            << " | net bytes/session=" << bytes_per_sess << " B/session\n"
             << std::left << std::setw(28) << "Workload"
             << std::right << std::setw(6) << "Conc"
             << std::setw(12) << "QPS"
@@ -375,27 +369,22 @@ void run_session_benchmark(const BenchConfig& cfg) {
     }
   };
 
-  const size_t pair_count = std::max<size_t>(1, cfg.num_sessions / 2);
   run_engine_case("session_get (O(1))", [&](int c, uint64_t iter) {
-    const size_t idx = (static_cast<size_t>(c) * 1009U + iter) % pair_count;
-    const std::string sid = prefixed_id("sess-", idx);
-    auto r = eng.get_session(sid, (iter & 1U) ? "fork-1" : "main");
+    const size_t idx = (static_cast<size_t>(c) * 1009U + iter) % cfg.num_sessions;
+    auto r = eng.get_session(prefixed_id("sess-", idx));
     (void)r.last_instance_live;
   });
 
   run_engine_case("session_upsert (compact)", [&](int c, uint64_t iter) {
-    const size_t idx = (static_cast<size_t>(c) * 1009U + iter) % pair_count;
-    const std::string sid = prefixed_id("sess-", idx);
+    const size_t idx = (static_cast<size_t>(c) * 1009U + iter) % cfg.num_sessions;
     SessionTable::UpsertInput in;
-    in.session_id = sid;
-    in.branch_id = "main";
+    in.session_id = prefixed_id("sess-", idx);
     in.model_spec = "bench-s";
     in.last_instance_name = "inst-0";
-    in.context_version = static_cast<uint32_t>(iter);
     in.state = SessionState::kActive;
     in.eta_ms = 50;
     in.reuse_prob = 0.8f;
-    in.prefix_hashes = {shared0, shared1, synth_digest(5000000 + idx * 4),
+    in.prefix_hashes = {shared0, shared1, synth_digest(5000000 + idx * 2),
                         synth_digest(8000000 + (idx * 2 + (iter & 1U)))};
     auto r = eng.upsert_session(std::move(in));
     (void)r.zero_ref_hashes.size();
@@ -407,7 +396,7 @@ void run_session_benchmark(const BenchConfig& cfg) {
   });
 
   run_engine_case("query_by_hash+session(len)", [&](int c, uint64_t iter) {
-    const size_t idx = (static_cast<size_t>(c) * 1009U + iter) % pair_count;
+    const size_t idx = (static_cast<size_t>(c) * 1009U + iter) % cfg.num_sessions;
     QueryByHashRequest qh;
     qh.decision_id = "d";
     qh.model_spec = "bench-s";
@@ -415,7 +404,6 @@ void run_session_benchmark(const BenchConfig& cfg) {
     qh.include_ranges = false;
     qh.seq_hashes = query_digests;
     qh.session_id = prefixed_id("sess-", idx);
-    qh.branch_id = "main";
     auto r = eng.query_by_hash(qh);
     (void)r.pool_prefix_tokens;
   });
@@ -440,14 +428,11 @@ void run_session_benchmark(const BenchConfig& cfg) {
   json hashes_json = json::array();
   for (const auto& d : query_digests) hashes_json.push_back(d.to_hex());
 
-  const std::string p_sess_get =
-      json{{"session_id", "sess-0"}, {"branch_id", "main"}}.dump();
+  const std::string p_sess_get = json{{"session_id", "sess-0"}}.dump();
   const std::string p_sess_upsert = json{
       {"session_id", "sess-0"},
-      {"branch_id", "main"},
       {"model_spec", "bench-s"},
       {"last_instance_name", "inst-0"},
-      {"context_version", 2},
       {"state", 1},
       {"eta_ms", 50},
       {"reuse_prob", 0.8},
@@ -462,13 +447,12 @@ void run_session_benchmark(const BenchConfig& cfg) {
       {"decision_id", "bs1"},
       {"model_spec", "bench-s"},
       {"session_id", "sess-0"},
-      {"branch_id", "main"},
       {"candidates", cands_json},
       {"include_ranges", false},
       {"seq_hashes", hashes_json},
   }.dump();
 
-  std::cout << "\n  [HTTP/1.1 Keep-Alive Session, BranchRef & Joint Query (threads="
+  std::cout << "\n  [HTTP/1.1 Keep-Alive Session, BlockRef & Joint Query (threads="
             << cfg.http_threads << ")]\n"
             << std::left << std::setw(28) << "Endpoint"
             << std::right << std::setw(6) << "Conc"
@@ -714,8 +698,8 @@ int main(int argc, char** argv) {
         std::vector<std::thread> ths;
         for (int c = 0; c < conc; ++c) {
           ths.emplace_back([&, c]() {
-            QueryByHashRequest qh{"d", "bench", cands, include_ranges, query_digests, 0, "", "", ""};
-            QueryByTokensRequest qt{"d", "bench", cands, include_ranges, query_tokens, 0, "", "", ""};
+            QueryByHashRequest qh{"d", "bench", cands, include_ranges, query_digests, 0, "", ""};
+            QueryByTokensRequest qt{"d", "bench", cands, include_ranges, query_tokens, 0, "", ""};
             auto& loc = samples[static_cast<size_t>(c)];
             loc.reserve(65536);
             while (!stop.load(std::memory_order_relaxed)) {

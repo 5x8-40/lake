@@ -45,10 +45,10 @@ void print_usage(const char* prog) {
       << "  --kv-dtype <str>            Default kv_dtype attribute (default: empty)\n"
       << "  --max-chunks <n>            Default max chunks per model_spec, 0=unbounded (default: 0)\n"
       << "  --session-shards <pow2>     SessionTable shards, pow2 in [1,4096] (default: 64)\n"
-      << "  --max-sessions <n>          SessionTable max (session,branch) entries >= 1 (default: 100000)\n"
+      << "  --max-sessions <n>          SessionTable max session_id entries >= 1 (default: 100000)\n"
       << "  --session-ttl <sec>         SessionTable default TTL seconds >= 1 (default: 3600)\n"
-      << "  --ref-shards <pow2>         BranchRefTable shards, pow2 in [1,4096] (default: 64)\n"
-      << "  --max-zero-ref-queue <n>    Bounded zero-ref event queue cap >= 1 (default: 65536)\n"
+      << "  --ref-shards <pow2>         BlockRefTable shards, pow2 in [1,4096] (default: 64)\n"
+      << "  --max-zero-ref-queue <n>    Bounded zero-ref hint queue cap >= 1 (default: 65536)\n"
       << "  --high-water-path <path>    High-water persistence file path for next_inst_id\n"
       << "  --tombstone-ttl <sec>       Tombstone TTL seconds, 0=disabled (default: 300)\n"
       << "  --gc-interval-ms <ms>       Background GC tick interval ms, 0=disabled (default: 50)\n"
@@ -114,13 +114,13 @@ int main(int argc, char** argv) {
             parse_u64_arg(arg, need_val(arg), 1, std::numeric_limits<uint32_t>::max()));
       } else if (arg == "--ref-shards") {
         const size_t s = static_cast<size_t>(
-            parse_u64_arg(arg, need_val(arg), 1, kvcm::index::kMaxBranchRefShards));
+            parse_u64_arg(arg, need_val(arg), 1, kvcm::index::kMaxBlockRefShards));
         if (!is_power_of_two(s)) {
           throw std::invalid_argument("--ref-shards must be a power of 2");
         }
-        eng_cfg.branch_refs.num_shards = s;
+        eng_cfg.block_refs.num_shards = s;
       } else if (arg == "--max-zero-ref-queue") {
-        eng_cfg.branch_refs.max_zero_ref_queue = static_cast<size_t>(
+        eng_cfg.block_refs.max_zero_ref_queue = static_cast<size_t>(
             parse_u64_arg(arg, need_val(arg), 1, std::numeric_limits<size_t>::max()));
       } else if (arg == "--high-water-path") {
         eng_cfg.directory.high_water_path = need_val(arg);

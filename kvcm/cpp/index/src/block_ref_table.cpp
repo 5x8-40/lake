@@ -1,4 +1,4 @@
-#include "kvcm_index/branch_ref_table.h"
+#include "kvcm_index/block_ref_table.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -19,22 +19,22 @@ struct RefOp {
 
 }  // namespace
 
-BranchRefTable::BranchRefTable() : BranchRefTable(Config{}) {}
+BlockRefTable::BlockRefTable() : BlockRefTable(Config{}) {}
 
-BranchRefTable::BranchRefTable(Config cfg) : cfg_(cfg) {
-  if (cfg_.num_shards == 0 || cfg_.num_shards > kMaxBranchRefShards ||
+BlockRefTable::BlockRefTable(Config cfg) : cfg_(cfg) {
+  if (cfg_.num_shards == 0 || cfg_.num_shards > kMaxBlockRefShards ||
       !is_power_of_two(cfg_.num_shards)) {
     throw std::invalid_argument(
-        "BranchRefTable num_shards must be a power of 2 in [1, 4096]");
+        "BlockRefTable num_shards must be a power of 2 in [1, 4096]");
   }
   if (cfg_.max_zero_ref_queue == 0) {
-    throw std::invalid_argument("BranchRefTable max_zero_ref_queue must be >= 1");
+    throw std::invalid_argument("BlockRefTable max_zero_ref_queue must be >= 1");
   }
   shard_mask_ = cfg_.num_shards - 1;
   shards_ = std::vector<Shard>(cfg_.num_shards);
 }
 
-uint32_t BranchRefTable::intern_model_spec(std::string_view model_spec) {
+uint32_t BlockRefTable::intern_model_spec(std::string_view model_spec) {
   {
     std::shared_lock<std::shared_mutex> rlock(model_intern_mu_);
     auto it = model_to_id_.find(model_spec);
@@ -50,7 +50,7 @@ uint32_t BranchRefTable::intern_model_spec(std::string_view model_spec) {
   return id;
 }
 
-std::optional<uint32_t> BranchRefTable::find_model_id(
+std::optional<uint32_t> BlockRefTable::find_model_id(
     std::string_view model_spec) const {
   std::shared_lock<std::shared_mutex> rlock(model_intern_mu_);
   auto it = model_to_id_.find(model_spec);
@@ -58,9 +58,9 @@ std::optional<uint32_t> BranchRefTable::find_model_id(
   return it->second;
 }
 
-void BranchRefTable::enqueue_zero_refs(std::string_view model_spec,
-                                       const std::vector<Digest32>& zero_hashes,
-                                       uint32_t now_sec) {
+void BlockRefTable::enqueue_zero_refs(std::string_view model_spec,
+                                      const std::vector<Digest32>& zero_hashes,
+                                      uint32_t now_sec) {
   if (zero_hashes.empty()) return;
   const uint32_t ts = (now_sec > 0) ? now_sec : monotonic_now_sec();
   std::lock_guard<std::mutex> qlock(queue_mu_);
@@ -78,7 +78,7 @@ void BranchRefTable::enqueue_zero_refs(std::string_view model_spec,
   }
 }
 
-std::vector<Digest32> BranchRefTable::apply_diff(
+std::vector<Digest32> BlockRefTable::apply_diff(
     std::string_view add_model_spec, const std::vector<Digest32>& added,
     std::string_view remove_model_spec, const std::vector<Digest32>& removed,
     uint32_t now_sec) {
@@ -145,14 +145,14 @@ std::vector<Digest32> BranchRefTable::apply_diff(
   return zero_hashes;
 }
 
-std::vector<Digest32> BranchRefTable::release_refs(
+std::vector<Digest32> BlockRefTable::release_refs(
     std::string_view model_spec, const std::vector<Digest32>& hashes,
     uint32_t now_sec) {
   static const std::vector<Digest32> kEmpty;
   return apply_diff({}, kEmpty, model_spec, hashes, now_sec);
 }
 
-std::vector<uint32_t> BranchRefTable::get_ref_counts(
+std::vector<uint32_t> BlockRefTable::get_ref_counts(
     std::string_view model_spec, const std::vector<Digest32>& digests) const {
   std::vector<uint32_t> out(digests.size(), 0U);
   if (digests.empty()) return out;
@@ -185,8 +185,8 @@ std::vector<uint32_t> BranchRefTable::get_ref_counts(
   return out;
 }
 
-uint32_t BranchRefTable::get_ref_count(std::string_view model_spec,
-                                       const Digest32& digest) const {
+uint32_t BlockRefTable::get_ref_count(std::string_view model_spec,
+                                      const Digest32& digest) const {
   const auto mid_opt = find_model_id(model_spec);
   if (!mid_opt.has_value()) return 0U;
   const uint32_t mid = *mid_opt;
@@ -196,7 +196,7 @@ uint32_t BranchRefTable::get_ref_count(std::string_view model_spec,
   return (it == shard.map.end()) ? 0U : it->second;
 }
 
-BranchRefTable::DrainResult BranchRefTable::drain_zero_ref(
+BlockRefTable::DrainResult BlockRefTable::drain_zero_ref(
     size_t max_items, std::string_view model_spec_filter) {
   DrainResult out;
   if (max_items == 0) {
@@ -253,8 +253,8 @@ BranchRefTable::DrainResult BranchRefTable::drain_zero_ref(
   return out;
 }
 
-BranchRefStats BranchRefTable::stats() const {
-  BranchRefStats st;
+BlockRefStats BlockRefTable::stats() const {
+  BlockRefStats st;
   for (const auto& shard : shards_) {
     std::shared_lock<std::shared_mutex> rlock(shard.mu);
     st.referenced_blocks += shard.map.size();

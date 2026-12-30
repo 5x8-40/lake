@@ -181,8 +181,8 @@ IndexEngine::IndexEngine() : IndexEngine(Config{}) {}
 IndexEngine::IndexEngine(Config cfg)
     : cfg_(std::move(cfg)),
       directory_(cfg_.directory),
-      branch_refs_(cfg_.branch_refs),
-      sessions_(cfg_.sessions, &branch_refs_) {
+      block_refs_(cfg_.block_refs),
+      sessions_(cfg_.sessions, &block_refs_) {
   if (cfg_.enable_background_gc && cfg_.gc_interval_ms > 0) {
     gc_thread_ = std::thread([this]() { gc_loop(); });
   }
@@ -304,7 +304,7 @@ QueryResult IndexEngine::query_by_hash(const QueryByHashRequest& req,
   }
   auto res = eval.finish();
   if (!req.session_id.empty()) {
-    res.session = sessions_.get_view(req.session_id, req.branch_id, snap, effective_now);
+    res.session = sessions_.get_view(req.session_id, snap, effective_now);
   }
   return res;
 }
@@ -329,7 +329,7 @@ QueryResult IndexEngine::query_by_tokens(const QueryByTokensRequest& req,
   auto finalize = [&]() {
     auto res = eval.finish();
     if (!req.session_id.empty()) {
-      res.session = sessions_.get_view(req.session_id, req.branch_id, snap, effective_now);
+      res.session = sessions_.get_view(req.session_id, snap, effective_now);
     }
     return res;
   };
@@ -443,8 +443,6 @@ IndexEngine::SessionUpsertResult IndexEngine::upsert_session(
   return SessionUpsertResult{r.stored,
                              r.created,
                              r.expired_immediately,
-                             std::move(r.branch_id),
-                             std::move(r.parent_branch_id),
                              r.last_inst_id,
                              live,
                              r.expires_at_sec,
@@ -456,31 +454,29 @@ IndexEngine::SessionUpsertResult IndexEngine::upsert_session(
 }
 
 IndexEngine::SessionGetResult IndexEngine::get_session(std::string_view session_id,
-                                                       std::string_view branch_id,
                                                        uint32_t now_sec) const {
   const auto& snap = directory_.borrow_tls_snapshot();
   const uint32_t effective_now = (now_sec > 0) ? now_sec : monotonic_now_sec();
-  auto rec = sessions_.get(session_id, branch_id, effective_now);
+  auto rec = sessions_.get(session_id, effective_now);
   const bool live = rec.has_value() && rec->last_inst_id != kEmptyInstId &&
                     snap.is_live(rec->last_inst_id);
   return SessionGetResult{std::move(rec), live, snap.directory_epoch};
 }
 
 SessionTable::EraseResult IndexEngine::delete_session(std::string_view session_id,
-                                                      std::string_view branch_id,
                                                       uint32_t now_sec) {
   const uint32_t effective_now = (now_sec > 0) ? now_sec : monotonic_now_sec();
-  return sessions_.erase(session_id, branch_id, effective_now);
+  return sessions_.erase(session_id, effective_now);
 }
 
-BranchRefTable::DrainResult IndexEngine::drain_zero_ref(
+BlockRefTable::DrainResult IndexEngine::drain_zero_ref(
     size_t max_items, std::string_view model_spec_filter) {
-  return branch_refs_.drain_zero_ref(max_items, model_spec_filter);
+  return block_refs_.drain_zero_ref(max_items, model_spec_filter);
 }
 
 std::vector<uint32_t> IndexEngine::get_block_ref_counts(
     std::string_view model_spec, const std::vector<Digest32>& digests) const {
-  return branch_refs_.get_ref_counts(model_spec, digests);
+  return block_refs_.get_ref_counts(model_spec, digests);
 }
 
 ChunkTable::GcStepResult IndexEngine::run_gc_step(size_t batch_size, uint32_t now_sec) {
@@ -525,7 +521,7 @@ EngineStats IndexEngine::stats() const {
   out.session_gc_sweeps = ss.gc_sweeps;
   out.session_gc_evicted = ss.gc_evicted_sessions;
 
-  const auto br = branch_refs_.stats();
+  const auto br = block_refs_.stats();
   out.referenced_blocks = br.referenced_blocks;
   out.zero_ref_queue_size = br.zero_ref_queue_size;
   out.zero_ref_enqueued_total = br.zero_ref_enqueued_total;

@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "ankerl/unordered_dense.h"
-#include "kvcm_index/branch_ref_table.h"
+#include "kvcm_index/block_ref_table.h"
 #include "kvcm_index/chunk_table.h"
 #include "kvcm_index/instance_directory.h"
 #include "kvcm_index/session_table.h"
@@ -30,7 +30,6 @@ struct QueryByHashRequest {
   uint32_t block_size_override = 0;
   std::string hash_seed_override;
   std::string session_id;
-  std::string branch_id;  // optional; empty -> kDefaultBranchId ("main") when session_id set
 };
 
 struct QueryByTokensRequest {
@@ -42,12 +41,11 @@ struct QueryByTokensRequest {
   uint32_t block_size_override = 0;
   std::string hash_seed_override;
   std::string session_id;
-  std::string branch_id;  // optional; empty -> kDefaultBranchId ("main") when session_id set
 };
 
 // Unified KVT management-plane index engine holding InstanceDirectory,
-// per-model_spec ChunkTables, the peer SessionTable (keyed by (session_id, branch_id)),
-// and the peer BranchRefTable (block-level active branch reference-count projection).
+// per-model_spec ChunkTables, the peer SessionTable (single-key session_id),
+// and the peer BlockRefTable (block-level active-session reference-count projection).
 class IndexEngine {
  public:
   struct ModelDefaults {
@@ -63,7 +61,7 @@ class IndexEngine {
     InstanceDirectory::Config directory;
     ModelDefaults model_defaults;
     SessionTable::Config sessions;
-    BranchRefTable::Config branch_refs;
+    BlockRefTable::Config block_refs;
     bool enable_background_gc = true;
     uint32_t gc_interval_ms = 50;
     size_t gc_batch_size = 64;
@@ -73,8 +71,6 @@ class IndexEngine {
     bool stored = false;
     bool created = false;
     bool expired_immediately = false;
-    std::string branch_id;
-    std::string parent_branch_id;
     uint32_t last_inst_id = kEmptyInstId;
     bool last_instance_live = false;
     uint32_t expires_at_sec = 0;
@@ -139,14 +135,12 @@ class IndexEngine {
   SessionUpsertResult upsert_session(SessionTable::UpsertInput input,
                                      uint32_t now_sec = 0);
   SessionGetResult get_session(std::string_view session_id,
-                               std::string_view branch_id = {},
                                uint32_t now_sec = 0) const;
   SessionTable::EraseResult delete_session(std::string_view session_id,
-                                           std::string_view branch_id = {},
                                            uint32_t now_sec = 0);
 
-  BranchRefTable::DrainResult drain_zero_ref(size_t max_items = 1024,
-                                             std::string_view model_spec_filter = {});
+  BlockRefTable::DrainResult drain_zero_ref(size_t max_items = 1024,
+                                            std::string_view model_spec_filter = {});
   std::vector<uint32_t> get_block_ref_counts(std::string_view model_spec,
                                              const std::vector<Digest32>& digests) const;
 
@@ -158,8 +152,8 @@ class IndexEngine {
   const InstanceDirectory& directory() const noexcept { return directory_; }
   SessionTable& sessions() noexcept { return sessions_; }
   const SessionTable& sessions() const noexcept { return sessions_; }
-  BranchRefTable& branch_refs() noexcept { return branch_refs_; }
-  const BranchRefTable& branch_refs() const noexcept { return branch_refs_; }
+  BlockRefTable& block_refs() noexcept { return block_refs_; }
+  const BlockRefTable& block_refs() const noexcept { return block_refs_; }
 
  private:
   std::shared_ptr<ChunkTable> get_or_create_model_spec(std::string_view model_spec);
@@ -168,7 +162,7 @@ class IndexEngine {
 
   Config cfg_;
   InstanceDirectory directory_;
-  BranchRefTable branch_refs_;  // must outlive sessions_
+  BlockRefTable block_refs_;  // must outlive sessions_
   SessionTable sessions_;
   mutable std::shared_mutex models_mu_;
   ankerl::unordered_dense::map<std::string, std::shared_ptr<ChunkTable>, StringViewHash,

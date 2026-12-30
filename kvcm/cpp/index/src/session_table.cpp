@@ -18,12 +18,6 @@ void validate_upsert_input(const SessionTable::UpsertInput& in) {
   if (in.session_id.size() > kMaxSessionIdLen) {
     throw std::invalid_argument("session_id exceeds max length (256)");
   }
-  if (in.branch_id.size() > kMaxBranchIdLen) {
-    throw std::invalid_argument("branch_id exceeds max length (128)");
-  }
-  if (in.parent_branch_id.size() > kMaxBranchIdLen) {
-    throw std::invalid_argument("parent_branch_id exceeds max length (128)");
-  }
   if (in.model_spec.size() > kMaxModelSpecLen) {
     throw std::invalid_argument("model_spec exceeds max length (256)");
   }
@@ -103,12 +97,37 @@ void compute_digest_diff(const std::vector<Digest32>& old_h,
   }
 }
 
+// Compute order-preserving additions from `incoming` that are not already in `existing`.
+std::vector<Digest32> compute_merge_additions(const std::vector<Digest32>& existing,
+                                              const std::vector<Digest32>& incoming) {
+  std::vector<Digest32> newly_added;
+  if (incoming.empty()) return newly_added;
+  if (existing.empty()) return incoming;
+
+  if (existing.size() <= 16U) {
+    for (const auto& d : incoming) {
+      if (std::find(existing.begin(), existing.end(), d) == existing.end()) {
+        newly_added.push_back(d);
+      }
+    }
+    return newly_added;
+  }
+  ankerl::unordered_dense::set<Digest32, Digest32Hash> existing_set(existing.begin(),
+                                                                    existing.end());
+  for (const auto& d : incoming) {
+    if (!existing_set.contains(d)) {
+      newly_added.push_back(d);
+    }
+  }
+  return newly_added;
+}
+
 }  // namespace
 
 SessionTable::SessionTable() : SessionTable(Config{}, nullptr) {}
 
-SessionTable::SessionTable(Config cfg, BranchRefTable* branch_refs)
-    : cfg_(cfg), branch_refs_(branch_refs) {
+SessionTable::SessionTable(Config cfg, BlockRefTable* block_refs)
+    : cfg_(cfg), block_refs_(block_refs) {
   if (cfg_.num_shards == 0 || cfg_.num_shards > kMaxSessionShards ||
       !is_power_of_two(cfg_.num_shards)) {
     throw std::invalid_argument(
@@ -128,15 +147,15 @@ SessionTable::SessionTable(Config cfg, BranchRefTable* branch_refs)
 void SessionTable::evict_clock_locked(Shard& shard, uint32_t now_sec) {
   if (shard.map.empty()) return;
 
-  auto erase_victim = [&](const SessionBranchKey& victim_key) {
+  auto erase_victim = [&](const std::string& victim_key) {
     auto it = shard.map.find(victim_key);
     if (it == shard.map.end()) return;
     std::string old_model = std::move(it->second.record.model_spec);
     std::vector<Digest32> old_hashes = std::move(it->second.record.prefix_hashes);
     shard.map.erase(it);
     ++shard.clock_evictions;
-    if (branch_refs_ != nullptr && !old_hashes.empty()) {
-      branch_refs_->release_refs(old_model, old_hashes, now_sec);
+    if (block_refs_ != nullptr && !old_hashes.empty()) {
+      block_refs_->release_refs(old_model, old_hashes, now_sec);
     }
   };
 
@@ -150,12 +169,12 @@ void SessionTable::evict_clock_locked(Shard& shard, uint32_t now_sec) {
 
     if (is_expired(kv.second.record, now_sec) ||
         kv.second.record.state == SessionState::kClosed) {
-      const SessionBranchKey victim = kv.first;
+      const std::string victim = kv.first;
       erase_victim(victim);
       return;
     }
     if (kv.second.referenced.load() == 0) {
-      const SessionBranchKey victim = kv.first;
+      const std::string victim = kv.first;
       erase_victim(victim);
       return;
     }
@@ -166,7 +185,7 @@ void SessionTable::evict_clock_locked(Shard& shard, uint32_t now_sec) {
   if (!shard.map.empty()) {
     const auto& vals = shard.map.values();
     const size_t idx = (shard.clock_hand < vals.size()) ? shard.clock_hand : 0;
-    const SessionBranchKey victim = vals[idx].first;
+    const std::string victim = vals[idx].first;
     erase_victim(victim);
   }
 }
@@ -175,36 +194,29 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
   validate_upsert_input(input);
   if (now_sec == 0) now_sec = monotonic_now_sec();
 
-  if (input.branch_id.empty()) {
-    input.branch_id.assign(kDefaultBranchId.data(), kDefaultBranchId.size());
-  }
   dedup_digests_preserve_order(input.prefix_hashes);
 
   const uint32_t effective_ttl = input.ttl_sec.value_or(cfg_.default_ttl_sec);
-  auto& shard = shards_[shard_for(input.session_id, input.branch_id)];
+  auto& shard = shards_[shard_for(input.session_id)];
   std::unique_lock<std::shared_mutex> lock(shard.mu);
-
-  const SessionBranchKeyRef key_ref{input.session_id, input.branch_id};
 
   // Explicit ttl_sec == 0 expires immediately, releases held refs, and retains nothing.
   if (effective_ttl == 0) {
     std::vector<Digest32> zero_refs;
     std::string zero_ref_model;
-    auto it = shard.map.find(key_ref);
+    auto it = shard.map.find(input.session_id);
     if (it != shard.map.end()) {
       std::string old_model = std::move(it->second.record.model_spec);
       std::vector<Digest32> old_hashes = std::move(it->second.record.prefix_hashes);
       shard.map.erase(it);
-      if (branch_refs_ != nullptr && !old_hashes.empty()) {
-        zero_refs = branch_refs_->release_refs(old_model, old_hashes, now_sec);
+      if (block_refs_ != nullptr && !old_hashes.empty()) {
+        zero_refs = block_refs_->release_refs(old_model, old_hashes, now_sec);
         if (!zero_refs.empty()) zero_ref_model = std::move(old_model);
       }
     }
     return UpsertResult{false,
                         false,
                         true,
-                        input.branch_id,
-                        input.parent_branch_id,
                         input.last_inst_id,
                         now_sec,
                         now_sec,
@@ -214,7 +226,59 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
   }
 
   const uint32_t expires_at = saturating_add_u32(now_sec, effective_ttl);
-  auto it = shard.map.find(key_ref);
+  auto it = shard.map.find(input.session_id);
+  const bool has_live_old = (it != shard.map.end()) && !is_expired(it->second.record, now_sec);
+
+  // Parallel-fork fallback mode (`merge_prefix = true`) on a live existing session:
+  // union incoming prefix_hashes without decrementing any previously held block refs.
+  if (input.merge_prefix && has_live_old) {
+    auto& entry = it->second;
+    auto& rec = entry.record;
+    if (!rec.prefix_hashes.empty() && !input.model_spec.empty() &&
+        rec.model_spec != input.model_spec) {
+      throw std::invalid_argument(
+          "merge_prefix cannot switch model_spec on an active session with non-empty prefix_hashes");
+    }
+    const std::string effective_model =
+        (!rec.prefix_hashes.empty() && input.model_spec.empty()) ? rec.model_spec
+                                                                 : input.model_spec;
+
+    const std::vector<Digest32> newly_added =
+        compute_merge_additions(rec.prefix_hashes, input.prefix_hashes);
+    if (rec.prefix_hashes.size() + newly_added.size() > kMaxSessionPrefixHashes) {
+      throw std::invalid_argument("merged prefix_hashes exceeds max entries (4096)");
+    }
+
+    if (block_refs_ != nullptr && !newly_added.empty()) {
+      static const std::vector<Digest32> kEmpty;
+      (void)block_refs_->apply_diff(effective_model, newly_added, {}, kEmpty, now_sec);
+    }
+
+    rec.model_spec = effective_model;
+    rec.last_instance_name = std::move(input.last_instance_name);
+    rec.last_inst_id = input.last_inst_id;
+    rec.state = input.state;
+    rec.eta_ms = input.eta_ms;
+    rec.reuse_prob = input.reuse_prob;
+    rec.ttl_sec = effective_ttl;
+    rec.expires_at_sec = expires_at;
+    rec.updated_at_sec = now_sec;
+    if (!newly_added.empty()) {
+      rec.prefix_hashes.insert(rec.prefix_hashes.end(), newly_added.begin(), newly_added.end());
+    }
+    entry.referenced.mark();
+
+    return UpsertResult{true,
+                        false,
+                        false,
+                        rec.last_inst_id,
+                        expires_at,
+                        now_sec,
+                        rec.prefix_hashes.size(),
+                        {},
+                        {}};
+  }
+
   bool created = false;
   std::string old_model;
   std::vector<Digest32> old_hashes;
@@ -223,8 +287,7 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
     if (shard.map.size() >= max_per_shard_) {
       evict_clock_locked(shard, now_sec);
     }
-    auto [ins_it, ok] =
-        shard.map.emplace(SessionBranchKey{input.session_id, input.branch_id}, Entry{});
+    auto [ins_it, ok] = shard.map.emplace(input.session_id, Entry{});
     (void)ok;
     it = ins_it;
     created = true;
@@ -238,15 +301,15 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
 
   std::vector<Digest32> zero_refs;
   std::string zero_ref_model;
-  if (branch_refs_ != nullptr && (!old_hashes.empty() || !input.prefix_hashes.empty())) {
+  if (block_refs_ != nullptr && (!old_hashes.empty() || !input.prefix_hashes.empty())) {
     if (old_model == input.model_spec) {
       std::vector<Digest32> added;
       std::vector<Digest32> removed;
       compute_digest_diff(old_hashes, input.prefix_hashes, added, removed);
-      zero_refs = branch_refs_->apply_diff(input.model_spec, added, old_model, removed, now_sec);
+      zero_refs = block_refs_->apply_diff(input.model_spec, added, old_model, removed, now_sec);
     } else {
-      zero_refs = branch_refs_->apply_diff(input.model_spec, input.prefix_hashes, old_model,
-                                           old_hashes, now_sec);
+      zero_refs = block_refs_->apply_diff(input.model_spec, input.prefix_hashes, old_model,
+                                          old_hashes, now_sec);
     }
     if (!zero_refs.empty()) {
       zero_ref_model = std::move(old_model);
@@ -256,12 +319,9 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
   auto& entry = it->second;
   auto& rec = entry.record;
   rec.session_id = std::move(input.session_id);
-  rec.branch_id = std::move(input.branch_id);
-  rec.parent_branch_id = std::move(input.parent_branch_id);
   rec.model_spec = std::move(input.model_spec);
   rec.last_instance_name = std::move(input.last_instance_name);
   rec.last_inst_id = input.last_inst_id;
-  rec.context_version = input.context_version;
   rec.state = input.state;
   rec.eta_ms = input.eta_ms;
   rec.reuse_prob = input.reuse_prob;
@@ -269,23 +329,11 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
   rec.expires_at_sec = expires_at;
   rec.updated_at_sec = now_sec;
   rec.prefix_hashes = std::move(input.prefix_hashes);
-  if (input.frontier_hash.has_value()) {
-    rec.frontier_hash = *input.frontier_hash;
-    rec.has_frontier = true;
-  } else if (!rec.prefix_hashes.empty()) {
-    rec.frontier_hash = rec.prefix_hashes.back();
-    rec.has_frontier = true;
-  } else {
-    rec.frontier_hash = Digest32{};
-    rec.has_frontier = false;
-  }
   entry.referenced.mark();
 
   return UpsertResult{true,
                       created,
                       false,
-                      rec.branch_id,
-                      rec.parent_branch_id,
                       rec.last_inst_id,
                       expires_at,
                       now_sec,
@@ -295,16 +343,13 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
 }
 
 std::optional<SessionRecord> SessionTable::get(std::string_view session_id,
-                                               std::string_view branch_id,
                                                uint32_t now_sec) const {
   if (session_id.empty() || session_id.size() > kMaxSessionIdLen) return std::nullopt;
-  if (branch_id.size() > kMaxBranchIdLen) return std::nullopt;
-  const std::string_view eff_branch = normalize_branch_id(branch_id);
   if (now_sec == 0) now_sec = monotonic_now_sec();
 
-  const auto& shard = shards_[shard_for(session_id, eff_branch)];
+  const auto& shard = shards_[shard_for(session_id)];
   std::shared_lock<std::shared_mutex> lock(shard.mu);
-  const auto it = shard.map.find(SessionBranchKeyRef{session_id, eff_branch});
+  const auto it = shard.map.find(session_id);
   if (it == shard.map.end()) return std::nullopt;
   if (is_expired(it->second.record, now_sec)) return std::nullopt;
   it->second.referenced.mark();
@@ -312,66 +357,57 @@ std::optional<SessionRecord> SessionTable::get(std::string_view session_id,
 }
 
 SessionView SessionTable::get_view(std::string_view session_id,
-                                   std::string_view branch_id,
                                    const InstanceDirectory::Snapshot& snap,
                                    uint32_t now_sec) const {
   SessionView view;
   view.session_id.assign(session_id.data(), session_id.size());
-  const std::string_view eff_branch = normalize_branch_id(branch_id);
-  view.branch_id.assign(eff_branch.data(), eff_branch.size());
+  view.directory_epoch = snap.directory_epoch;
   if (session_id.empty() || session_id.size() > kMaxSessionIdLen) return view;
-  if (branch_id.size() > kMaxBranchIdLen) return view;
   if (now_sec == 0) now_sec = monotonic_now_sec();
 
-  const auto& shard = shards_[shard_for(session_id, eff_branch)];
+  const auto& shard = shards_[shard_for(session_id)];
   std::shared_lock<std::shared_mutex> lock(shard.mu);
-  const auto it = shard.map.find(SessionBranchKeyRef{session_id, eff_branch});
+  const auto it = shard.map.find(session_id);
   if (it == shard.map.end()) return view;
   const auto& rec = it->second.record;
   if (is_expired(rec, now_sec)) return view;
   it->second.referenced.mark();
 
   view.found = true;
-  view.branch_id = rec.branch_id;
-  view.parent_branch_id = rec.parent_branch_id;
   view.model_spec = rec.model_spec;
   view.last_instance_name = rec.last_instance_name;
   view.last_inst_id = rec.last_inst_id;
   view.last_instance_live =
       (rec.last_inst_id != kEmptyInstId) && snap.is_live(rec.last_inst_id);
-  view.context_version = rec.context_version;
   view.state = rec.state;
   view.eta_ms = rec.eta_ms;
   view.reuse_prob = rec.reuse_prob;
   view.ttl_sec = rec.ttl_sec;
   view.expires_at_sec = rec.expires_at_sec;
   view.updated_at_sec = rec.updated_at_sec;
-  view.frontier_hash = rec.frontier_hash;
-  view.has_frontier = rec.has_frontier;
   view.prefix_len = rec.prefix_hashes.size();
   return view;
 }
 
 SessionTable::EraseResult SessionTable::erase(std::string_view session_id,
-                                              std::string_view branch_id,
                                               uint32_t now_sec) {
-  const std::string_view eff_branch = normalize_branch_id(branch_id);
   EraseResult out;
-  out.branch_id.assign(eff_branch.data(), eff_branch.size());
   if (session_id.empty() || session_id.size() > kMaxSessionIdLen) return out;
-  if (branch_id.size() > kMaxBranchIdLen) return out;
   if (now_sec == 0) now_sec = monotonic_now_sec();
 
-  auto& shard = shards_[shard_for(session_id, eff_branch)];
+  auto& shard = shards_[shard_for(session_id)];
   std::unique_lock<std::shared_mutex> lock(shard.mu);
-  auto it = shard.map.find(SessionBranchKeyRef{session_id, eff_branch});
+  auto it = shard.map.find(session_id);
   if (it == shard.map.end()) return out;
   const bool was_live = !is_expired(it->second.record, now_sec);
   std::string old_model = std::move(it->second.record.model_spec);
   std::vector<Digest32> old_hashes = std::move(it->second.record.prefix_hashes);
   shard.map.erase(it);
-  if (branch_refs_ != nullptr && !old_hashes.empty()) {
-    out.zero_ref_hashes = branch_refs_->release_refs(old_model, old_hashes, now_sec);
+  if (block_refs_ != nullptr && !old_hashes.empty()) {
+    out.zero_ref_hashes = block_refs_->release_refs(old_model, old_hashes, now_sec);
+    if (!out.zero_ref_hashes.empty()) {
+      out.zero_ref_model_spec = std::move(old_model);
+    }
   }
   out.deleted = was_live;
   return out;
@@ -388,7 +424,7 @@ SessionTable::GcStepResult SessionTable::gc_sweep_one_shard(size_t batch_size,
   auto& shard = shards_[sid];
 
   // Phase 1: shared_lock scan with atomic cursor/sweeps; clean shards take zero unique_lock.
-  std::vector<SessionBranchKey> expired_keys;
+  std::vector<std::string> expired_keys;
   {
     std::shared_lock<std::shared_mutex> rlock(shard.mu);
     const auto& vals = shard.map.values();
@@ -427,8 +463,8 @@ SessionTable::GcStepResult SessionTable::gc_sweep_one_shard(size_t batch_size,
       shard.map.erase(it);
       ++res.evicted_sessions;
       ++shard.gc_evicted_sessions;
-      if (branch_refs_ != nullptr && !old_hashes.empty()) {
-        const auto zero = branch_refs_->release_refs(old_model, old_hashes, now_sec);
+      if (block_refs_ != nullptr && !old_hashes.empty()) {
+        const auto zero = block_refs_->release_refs(old_model, old_hashes, now_sec);
         res.zero_ref_blocks += zero.size();
       }
     }

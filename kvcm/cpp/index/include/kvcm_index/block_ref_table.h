@@ -15,17 +15,21 @@
 
 namespace kvcm::index {
 
-// Peer sharded block-level branch reference-count projection table.
-// Maps (model_spec, chunk_hash) -> active branch ref_count (> 0).
+// Peer sharded block-level active-session reference-count projection table.
+// Maps (model_spec, chunk_hash) -> active session ref_count (> 0).
 // Entries are erased immediately when ref_count reaches 0 so unreferenced cold
 // chunks consume zero memory, and ChunkRow remains strictly 32 bytes.
 //
+// Zero-ref events act as reclaimable hints (lifting active-session protection)
+// so the control plane can combine them with public-prefix protection or pool
+// eviction policy before deciding whether to actively delete blocks in Mooncake.
+//
 // Global lock hierarchy (strict DAG, deadlock-free):
 //   1. SessionTable::Shard::mu (at most one shard)
-//   2. BranchRefTable::model_intern_mu_ (leaf lookup/intern, released before shard locks)
-//   3. BranchRefTable::Shard::mu (one shard at a time, ascending shard_id order)
-//   4. BranchRefTable::queue_mu_ (leaf bounded zero-ref queue, never nests shard locks)
-class BranchRefTable {
+//   2. BlockRefTable::model_intern_mu_ (leaf lookup/intern, released before shard locks)
+//   3. BlockRefTable::Shard::mu (one shard at a time, ascending shard_id order)
+//   4. BlockRefTable::queue_mu_ (leaf bounded zero-ref hint queue, never nests shard locks)
+class BlockRefTable {
  public:
   struct Config {
     size_t num_shards = 64;
@@ -38,18 +42,18 @@ class BranchRefTable {
     uint64_t dropped_total = 0;
   };
 
-  BranchRefTable();
-  explicit BranchRefTable(Config cfg);
+  BlockRefTable();
+  explicit BlockRefTable(Config cfg);
 
-  BranchRefTable(const BranchRefTable&) = delete;
-  BranchRefTable& operator=(const BranchRefTable&) = delete;
+  BlockRefTable(const BlockRefTable&) = delete;
+  BlockRefTable& operator=(const BlockRefTable&) = delete;
 
   const Config& config() const noexcept { return cfg_; }
 
   // Increment ref_count for all unique hashes in `added` (under `add_model_spec`)
   // and decrement ref_count for all unique hashes in `removed` (under `remove_model_spec`).
   // Any block whose ref_count reaches 0 is erased immediately, appended to the
-  // bounded zero-ref queue, and returned in the vector.
+  // bounded zero-ref hint queue, and returned in the vector.
   // Callers must pass deduplicated `added` / `removed` vectors (and when
   // `add_model_spec == remove_model_spec`, disjoint sets so unchanged blocks never dip to 0).
   std::vector<Digest32> apply_diff(std::string_view add_model_spec,
@@ -58,24 +62,25 @@ class BranchRefTable {
                                    const std::vector<Digest32>& removed,
                                    uint32_t now_sec = 0);
 
-  // Release all unique hashes held by a deleted / expired / evicted branch.
+  // Release all unique hashes held by a deleted / expired / evicted session.
   std::vector<Digest32> release_refs(std::string_view model_spec,
                                      const std::vector<Digest32>& hashes,
                                      uint32_t now_sec = 0);
 
-  // Query current active branch ref_count for a batch of block hashes (0 if absent).
+  // Query current active-session ref_count for a batch of block hashes (0 if absent).
   std::vector<uint32_t> get_ref_counts(std::string_view model_spec,
                                        const std::vector<Digest32>& digests) const;
 
   // Query single block ref_count (0 if absent).
   uint32_t get_ref_count(std::string_view model_spec, const Digest32& digest) const;
 
-  // Drain up to `max_items` zero-ref events (optionally filtered by `model_spec`).
-  // Re-verifies current ref_count == 0 before returning and deduplicates within the batch.
+  // Drain up to `max_items` zero-ref reclaimable hint events (optionally filtered by
+  // `model_spec`). Re-verifies current ref_count == 0 before returning and deduplicates
+  // within the batch.
   DrainResult drain_zero_ref(size_t max_items = 1024,
                              std::string_view model_spec_filter = {});
 
-  BranchRefStats stats() const;
+  BlockRefStats stats() const;
 
  private:
   struct alignas(8) ModelDigestKey {

@@ -118,14 +118,6 @@ std::string require_model_spec(const json& body) {
   return ms;
 }
 
-std::string get_optional_branch_id(const json& body) {
-  std::string bid = get_optional_string(body, "branch_id");
-  if (bid.size() > kMaxBranchIdLen) {
-    throw std::invalid_argument("branch_id exceeds max length (128)");
-  }
-  return bid;
-}
-
 std::vector<CandidateInput> parse_candidates(const json& j) {
   std::vector<CandidateInput> out;
   if (!j.contains("candidates") || j["candidates"].is_null()) return out;
@@ -150,7 +142,6 @@ void parse_query_common(const json& body, ReqT& q) {
   if (q.session_id.size() > kMaxSessionIdLen) {
     throw std::invalid_argument("session_id exceeds max length (256)");
   }
-  q.branch_id = get_optional_branch_id(body);
   q.include_ranges = get_optional_bool(body, "include_ranges", true);
   q.candidates = parse_candidates(body);
   q.block_size_override = get_optional_u32(body, "block_size", 0U);
@@ -222,26 +213,23 @@ PoolState parse_pool_state(const json& v) {
 json serialize_session_view(const SessionView& sv) {
   if (!sv.found) {
     return json{{"session_id", sv.session_id},
-                {"branch_id", sv.branch_id},
-                {"found", false}};
+                {"found", false},
+                {"directory_epoch", sv.directory_epoch}};
   }
   return json{{"session_id", sv.session_id},
-              {"branch_id", sv.branch_id},
-              {"parent_branch_id", sv.parent_branch_id},
               {"found", true},
               {"model_spec", sv.model_spec},
               {"last_instance_name", sv.last_instance_name},
               {"last_inst_id", sv.last_inst_id},
               {"last_instance_live", sv.last_instance_live},
-              {"context_version", sv.context_version},
+              {"prefix_len", sv.prefix_len},
               {"state", static_cast<uint32_t>(sv.state)},
               {"eta_ms", sv.eta_ms},
               {"reuse_prob", sv.reuse_prob},
-              {"ttl_sec", sv.ttl_sec},
-              {"expires_at_sec", sv.expires_at_sec},
               {"updated_at_sec", sv.updated_at_sec},
-              {"frontier_hash", sv.has_frontier ? sv.frontier_hash.to_hex() : std::string{}},
-              {"prefix_len", sv.prefix_len}};
+              {"expires_at_sec", sv.expires_at_sec},
+              {"ttl_sec", sv.ttl_sec},
+              {"directory_epoch", sv.directory_epoch}};
 }
 
 json serialize_query_result(const QueryResult& qr) {
@@ -450,39 +438,22 @@ void IndexHttpServer::register_routes() {
 
   post_json(srv, "/sessions/upsert", [this](const json& body) {
     const std::string sid = require_session_id(body);
-    std::string branch_id = get_optional_branch_id(body);
-    std::string parent_branch_id = get_optional_string(body, "parent_branch_id");
     std::string model_spec = get_optional_string(body, "model_spec");
     std::string last_inst_name = get_optional_string(body, "last_instance_name");
 
     SessionTable::UpsertInput in;
     in.session_id = sid;
-    in.branch_id = std::move(branch_id);
-    in.parent_branch_id = std::move(parent_branch_id);
     in.model_spec = std::move(model_spec);
     in.last_instance_name = std::move(last_inst_name);
     in.last_inst_id = get_optional_u32(body, "last_inst_id", kEmptyInstId);
-    in.context_version = get_optional_u32(body, "context_version", 0U);
     in.state = static_cast<SessionState>(get_optional_u32(
         body, "state", static_cast<uint32_t>(SessionState::kActive), 0U, kMaxSessionState));
     in.eta_ms = get_optional_u32(body, "eta_ms", 0U);
     in.reuse_prob = get_optional_prob(body, "reuse_prob", 0.0f);
+    in.merge_prefix = get_optional_bool(body, "merge_prefix", false);
     if (body.contains("ttl_sec") && !body["ttl_sec"].is_null()) {
       in.ttl_sec = static_cast<uint32_t>(parse_strict_unsigned(
           body["ttl_sec"], "ttl_sec", 0U, std::numeric_limits<uint32_t>::max()));
-    }
-    if (body.contains("frontier_hash") && !body["frontier_hash"].is_null()) {
-      if (!body["frontier_hash"].is_string()) {
-        throw std::invalid_argument("frontier_hash must be a 64-hex string");
-      }
-      const auto& fh_str = body["frontier_hash"].get_ref<const std::string&>();
-      if (!fh_str.empty()) {
-        auto d = Digest32::from_hex(fh_str);
-        if (!d.has_value()) {
-          throw std::invalid_argument("invalid 64-hex frontier_hash");
-        }
-        in.frontier_hash = *d;
-      }
     }
     if (body.contains("prefix_hashes") && !body["prefix_hashes"].is_null()) {
       const auto& ph = body["prefix_hashes"];
@@ -497,8 +468,6 @@ void IndexHttpServer::register_routes() {
 
     const auto r = engine_.upsert_session(std::move(in));
     json resp{{"session_id", sid},
-              {"branch_id", r.branch_id},
-              {"parent_branch_id", r.parent_branch_id},
               {"stored", r.stored},
               {"created", r.created},
               {"expired_immediately", r.expired_immediately},
@@ -517,28 +486,22 @@ void IndexHttpServer::register_routes() {
 
   post_json(srv, "/sessions/get", [this](const json& body) {
     const std::string sid = require_session_id(body);
-    const std::string bid = get_optional_branch_id(body);
-    const auto res = engine_.get_session(sid, bid);
+    const auto res = engine_.get_session(sid);
     if (!res.record.has_value()) {
-      throw NotFoundError("session branch not found: " + sid);
+      throw NotFoundError("session not found: " + sid);
     }
     const auto& rec = *res.record;
     return json{{"session_id", rec.session_id},
-                {"branch_id", rec.branch_id},
-                {"parent_branch_id", rec.parent_branch_id},
                 {"model_spec", rec.model_spec},
                 {"last_instance_name", rec.last_instance_name},
                 {"last_inst_id", rec.last_inst_id},
                 {"last_instance_live", res.last_instance_live},
-                {"context_version", rec.context_version},
                 {"state", static_cast<uint32_t>(rec.state)},
                 {"eta_ms", rec.eta_ms},
                 {"reuse_prob", rec.reuse_prob},
                 {"ttl_sec", rec.ttl_sec},
                 {"expires_at_sec", rec.expires_at_sec},
                 {"updated_at_sec", rec.updated_at_sec},
-                {"frontier_hash",
-                 rec.has_frontier ? rec.frontier_hash.to_hex() : std::string{}},
                 {"prefix_len", rec.prefix_hashes.size()},
                 {"prefix_hashes", serialize_digests(rec.prefix_hashes)},
                 {"directory_epoch", res.directory_epoch}};
@@ -546,15 +509,17 @@ void IndexHttpServer::register_routes() {
 
   post_json(srv, "/sessions/delete", [this](const json& body) {
     const std::string sid = require_session_id(body);
-    const std::string bid = get_optional_branch_id(body);
-    const auto r = engine_.delete_session(sid, bid);
+    const auto r = engine_.delete_session(sid);
     if (!r.deleted) {
-      throw NotFoundError("session branch not found: " + sid);
+      throw NotFoundError("session not found: " + sid);
     }
-    return json{{"session_id", sid},
-                {"branch_id", r.branch_id},
-                {"deleted", true},
-                {"zero_ref_hashes", serialize_digests(r.zero_ref_hashes)}};
+    json resp{{"session_id", sid},
+              {"deleted", true},
+              {"zero_ref_hashes", serialize_digests(r.zero_ref_hashes)}};
+    if (!r.zero_ref_hashes.empty()) {
+      resp["zero_ref_model_spec"] = r.zero_ref_model_spec;
+    }
+    return resp;
   });
 
   post_json(srv, "/sessions/drain_zero_ref", [this](const json& body) {

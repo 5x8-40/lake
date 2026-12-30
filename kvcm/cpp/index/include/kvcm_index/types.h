@@ -20,15 +20,13 @@ constexpr uint32_t kEmptyInstId = 0;
 constexpr size_t kInlineInstSlots = 4;
 constexpr size_t kMaxShards = 65536;
 constexpr size_t kMaxSessionShards = 4096;
-constexpr size_t kMaxBranchRefShards = 4096;
+constexpr size_t kMaxBlockRefShards = 4096;
 constexpr size_t kDefaultZeroRefQueueCap = 65536;
 constexpr size_t kMaxSessionIdLen = 256;
-constexpr size_t kMaxBranchIdLen = 128;
 constexpr size_t kMaxModelSpecLen = 256;
 constexpr size_t kMaxKvDtypeLen = 64;
 constexpr size_t kMaxInstanceNameLen = 256;
 constexpr size_t kMaxSessionPrefixHashes = 4096;
-constexpr std::string_view kDefaultBranchId = "main";
 
 struct StringViewHash {
   using is_transparent = void;
@@ -198,42 +196,33 @@ struct CandidateQueryResult {
 
 struct SessionRecord {
   std::string session_id;
-  std::string branch_id;
-  std::string parent_branch_id;
   std::string model_spec;
   std::string last_instance_name;
   uint32_t last_inst_id = kEmptyInstId;
-  uint32_t context_version = 0;
   SessionState state = SessionState::kActive;
   uint32_t eta_ms = 0;
   float reuse_prob = 0.0f;
   uint32_t ttl_sec = 0;
   uint32_t expires_at_sec = 0;
   uint32_t updated_at_sec = 0;
-  Digest32 frontier_hash{};
-  bool has_frontier = false;
   std::vector<Digest32> prefix_hashes;
 };
 
 struct SessionView {
   bool found = false;
   std::string session_id;
-  std::string branch_id;
-  std::string parent_branch_id;
   std::string model_spec;
   std::string last_instance_name;
   uint32_t last_inst_id = kEmptyInstId;
   bool last_instance_live = false;
-  uint32_t context_version = 0;
   SessionState state = SessionState::kObserving;
   uint32_t eta_ms = 0;
   float reuse_prob = 0.0f;
   uint32_t ttl_sec = 0;
   uint32_t expires_at_sec = 0;
   uint32_t updated_at_sec = 0;
-  Digest32 frontier_hash{};
-  bool has_frontier = false;
   size_t prefix_len = 0;
+  uint64_t directory_epoch = 0;
 };
 
 struct ZeroRefEvent {
@@ -242,7 +231,7 @@ struct ZeroRefEvent {
   uint32_t released_at_sec = 0;
 };
 
-struct BranchRefStats {
+struct BlockRefStats {
   uint64_t referenced_blocks = 0;
   uint64_t zero_ref_queue_size = 0;
   uint64_t zero_ref_enqueued_total = 0;
