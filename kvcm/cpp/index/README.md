@@ -79,7 +79,7 @@ ctest --test-dir /tmp/kvcm-index-tsan --output-on-failure
 
 ## 运行基准测试
 
-覆盖 100 万块内存占用（RSS）、1c–32c 读写吞吐与 P99 尾延迟、动态扩缩与实例重启 ABA 并发测试，以及 `SessionTable` + `BranchRefTable` 10 万活跃分支内存与并发读写/压缩 diff/引用查询测试：
+覆盖 100 万块内存占用（RSS）、1c–32c 读写吞吐与 P99 尾延迟、动态扩缩与实例重启 ABA 并发测试，以及 `SessionTable` + `BranchRefTable` 10 万活跃分支内存与并发读写/压缩 diff/引用查询测试。在 Kunpeng 920（`aarch64`，`g++ 12.3.1` `-Werror` 0 告警，15/15 单测与 `vllm v0.30.0` `POST /models/register` 7/7 逐字节对拍全通）实测：100 万块 `ChunkTable` 净增 RSS `86.41 MiB`（`90.60 B/块`，32c HTTP `/query_by_hash` `189.5k QPS`）；10 万多分支 + `200,002` 活跃引用块净增 RSS `60.57 MiB`（`635.13 B/分支`，32c HTTP `/sessions/get` `424.5k QPS`、`/sessions/upsert` `326.6k QPS`、`/blocks/ref_counts (32)` `281.4k QPS`、`/query_by_hash+session` `168.4k QPS`），完整实测表见 [`../../design/D8c-shared-pool-index.md`](../../design/D8c-shared-pool-index.md) §8：
 
 ```bash
 # 全量基准（块索引 + HTTP + 动态重启 ABA + 多分支 SessionTable/BranchRefTable）

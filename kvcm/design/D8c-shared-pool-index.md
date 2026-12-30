@@ -431,42 +431,43 @@ sequenceDiagram
 
 ## 8. 实测性能与构建方式
 
-### 8.1 Kunpeng 920 (`aarch64`) 块表 100 万块纯 CPU 实机基线
+### 8.1 Kunpeng 920 (`aarch64`) 纯 CPU 实机全量实测
 
-测试环境：昇腾服务器纯 CPU 容器（Kunpeng 920 5250，192 核 / 8 NUMA，HCE 3.0 `aarch64`，`g++ 12.3.1`，OpenSSL `3.0.12`，Release C++20 `-Wall -Wextra -Wpedantic -Werror` 构建；`ChunkRow == 32 B` 布局未变，实测基于提交 `b085ad2`；多分支 `SessionTable` + `BranchRefTable` 的 Kunpeng 920 实机复测数据将于实机回归完成后回填）。真实 `vllm v0.30.0` 纯 CPU 哈希链对拍（默认 seed、`"0"`、`len=300`、`len=70000`）7/7 逐字节一致。
+测试环境：昇腾服务器纯 CPU 容器（Kunpeng 920 5250，192 核 / 8 NUMA，HCE 3.0 `aarch64`，`g++ 12.3.1`，OpenSSL `3.0.12`，Release C++20 `-Wall -Wextra -Wpedantic -Werror` 构建，0 告警），`ctest` 15/15 全通（`1.04 s`）；通过 `POST /models/register` 与 `model_spec` 接口执行真实 `vllm v0.30.0` 纯 CPU 哈希链对拍（默认 seed、`"0"`、`len=300`、`len=70000`）7/7 逐字节一致。
 
-**`ChunkTable` 100 万块基准**（1,000,032 块 × 256 分桶 × 8 候选实例 × 32 块/请求 / 4,096 token，32 HTTP 线程，`Errs = 0`）：
+**一、`ChunkTable` 100 万块基准**（1,000,032 块 × 256 分桶 × 8 候选实例 × 32 块/请求 / 4,096 token，32 HTTP 线程，`Errs = 0`）：
 
 | 指标 | 测试条件 | 实测结果（Kunpeng 920） |
 |---|---|---|
 | **100 万块建表耗时** | 单进程，全内联（`overflow=0`） | `0.45 s` |
-| **100 万块进程内存（RSS）** | 单进程总计 / 净增（`sizeof(ChunkRow) == 32 B`） | `88.89 MiB` 总计 / `86.34–86.47 MiB` 净增（`90.53–90.67 B/块`） |
-| **进程内 `query_by_hash` (len / ranges)** | 16c / 32c，32 块/请求 | 16c `763.5k` / `679.8k QPS`（P99 `0.036` / `0.038 ms`）；32c `668.1k` / `626.8k QPS`（P99 `0.110` / `0.122 ms`） |
-| **进程内 `query_tokens` (len / ranges)** | 32 并发，4,096 token | `380.5k` / `391.6k QPS`，P99 `0.100` / `0.097 ms` |
-| **进程内 `batch_mark_ready (32)`** | 16 并发 / 32 并发 | `1,657.2k req/s`（P99 `0.027 ms`）/ `1,566.5k req/s`（5,013 万块/秒，P99 `0.072 ms`） |
-| **HTTP `POST /query_by_hash` (len)** | 8 并发 / 32 并发 | `49,958 QPS`（P99 `0.184 ms`）/ `192,025 QPS`（P99 `0.201 ms`） |
-| **HTTP `POST /query_by_hash` (ranges)** | 8 并发 / 32 并发 | `44,577 QPS`（P99 `0.213 ms`）/ `175,104 QPS`（P99 `0.219 ms`） |
-| **HTTP `POST /query` (len / ranges, 4,096 tok)** | 8 并发 / 32 并发 | 8c `11,914` / `11,635 QPS`（P99 `0.724` / `0.742 ms`）；32c `47,115` / `46,396 QPS`（P99 `0.738` / `0.751 ms`） |
-| **HTTP `POST /batch_mark_ready (32)`** | 8 并发 / 32 并发 | `63,237 req/s`（P99 `0.167 ms`）/ `234,382 req/s`（750 万块/秒，P99 `0.176 ms`） |
-| **动态扩缩 + 重启 ABA + 后台清理压测** | `--mode churn` | `542,809` 次查询，`45,600` 次过期写拦截，`0` ABA 违规，`4,096` 溢出块 100% 自动回缩内联 |
+| **100 万块进程内存（RSS）** | 单进程总计 / 净增（`sizeof(ChunkRow) == 32 B`） | `88.96 MiB` 总计 / `86.41 MiB` 净增（`90.60 B/块`） |
+| **进程内 `query_by_hash` (len / ranges)** | 16c / 32c，32 块/请求 | 16c `941.9k` / `875.9k QPS`（P99 `0.033` / `0.030 ms`）；32c `1,080.6k` / `1,094.8k QPS`（P99 `0.066` / `0.067 ms`） |
+| **进程内 `query_tokens` (len / ranges)** | 32 并发，4,096 token | `403.2k` / `402.2k QPS`（P99 `0.094` / `0.093 ms`） |
+| **进程内 `batch_mark_ready (32)`** | 16 并发 / 32 并发 | `2,079.6k req/s`（P99 `0.021 ms`）/ `1,353.8k req/s`（`4,332 万块/秒`，P99 `0.066 ms`） |
+| **HTTP `POST /query_by_hash` (len)** | 8 并发 / 32 并发 | `50,232 QPS`（P99 `0.176 ms`）/ `189,462 QPS`（P99 `0.208 ms`） |
+| **HTTP `POST /query_by_hash` (ranges)** | 8 并发 / 32 并发 | `44,638 QPS`（P99 `0.215 ms`）/ `171,768 QPS`（P99 `0.223 ms`） |
+| **HTTP `POST /query` (len / ranges, 4,096 tok)** | 8 并发 / 32 并发 | 8c `11,578` / `11,444 QPS`（P99 `0.753` / `0.758 ms`）；32c `45,990` / `45,383 QPS`（P99 `0.756` / `0.766 ms`） |
+| **HTTP `POST /batch_mark_ready (32)`** | 8 并发 / 32 并发 | `63,774 req/s`（P99 `0.159 ms`）/ `237,753 req/s`（`761 万块/秒`，P99 `0.170 ms`） |
+| **动态扩缩 + 重启 ABA + 后台清理压测** | `--mode churn` | `406,518` 次查询，`45,600` 次过期写拦截，`0` ABA 违规，`4,096` 溢出块 100% 自动回缩内联 |
 
-### 8.2 x86_64 验证环境全量单测、Sanitizer 与多分支引用基准（`g++ 13.3.0`，C++20）
+**二、`SessionTable` + `BranchRefTable` 10 万多分支基准**（独立 `--mode session` 进程，100,000 活跃分支 × 64 分桶，每分支持有 2 块共享前缀 + 2 块独享块，共 `200,002` 活跃引用块，32 HTTP 线程，`Errs = 0`）：
 
-- **三套构建门禁**：Release、ASan+UBSan、TSan 三套 `-std=c++20 -Wall -Wextra -Wpedantic -Werror` 构建 0 告警，`ctest` 15/15 全通（覆盖多分支 `fork`、去重、`compact` 精确 diff 零引用回收、`delete`/TTL/Clock 淘汰/GC 回收、重引用抑制、高并发 TSan 零数据竞争与零引用泄漏）。
-- **`ChunkTable` 100 万块 RSS 验证**：`1,000,032` 块全内联（`sizeof(ChunkRow) == 32 B`），建表 `0.26 s`，总 RSS `89.80 MiB` / 净增 `84.63 MiB`（`88.74 B/块`）。
-- **`SessionTable` + `BranchRefTable` 10 万活跃分支实测**（`100,000` 个多分支记录 × 64 分桶，每分支持有 2 块共享前缀 + 2 块独享块，共 `200,002` 个活跃引用块，8 HTTP 线程，`Errs = 0`）：
-
-| 指标 | 测试条件 | 实测结果（x86_64） |
+| 指标 | 测试条件 | 实测结果（Kunpeng 920） |
 |---|---|---|
-| **10 万分支 + 20 万引用块建表与 RSS** | 64 分桶，每分支 4 块 | `0.12 s`，净增 RSS `58.82 MiB`（`616.82 B/分支`，含引用计数表） |
-| **进程内 `session_get`** | 1c / 4c / 8c | `3.46M` / `5.14M` / `5.69M QPS`（P99 `<= 0.001 ms`） |
-| **进程内 `session_upsert (compact diff)`** | 1c / 4c / 8c | `2.24M`（P99 `0.001 ms`） / `815.3k`（P99 `0.019 ms`） / `371.5k QPS`（P99 `0.100 ms`） |
-| **进程内 `block_ref_counts (32 块)`** | 1c / 4c / 8c | `1.29M`（P99 `0.001 ms`） / `613.6k`（P99 `0.018 ms`） / `628.4k QPS`（P99 `0.018 ms`） |
-| **进程内 `query_by_hash+session (32 块)`** | 1c / 4c / 8c | `360.4k` / `380.8k` / `380.5k QPS`（P99 `0.003`–`0.019 ms`） |
-| **HTTP `POST /sessions/get`** | 4c / 8c | `81,129 QPS`（P99 `0.060 ms`） / `79,258 QPS`（P99 `0.198 ms`） |
-| **HTTP `POST /sessions/upsert`** | 4c / 8c | `74,956 QPS`（P99 `0.091 ms`） / `78,403 QPS`（P99 `0.203 ms`） |
-| **HTTP `POST /blocks/ref_counts (32 块)`** | 4c / 8c | `62,475 QPS`（P99 `0.129 ms`） / `64,733 QPS`（P99 `0.219 ms`） |
-| **HTTP `POST /query_by_hash+session (32 块)`** | 4c / 8c | `38,661 QPS`（P99 `0.115 ms`） / `38,306 QPS`（P99 `0.384 ms`） |
+| **10 万分支 + 20 万引用块建表与 RSS** | 64 分桶，每分支 4 块 | `0.20 s`，净增 RSS `60.57 MiB`（`635.13 B/分支`，含引用计数表） |
+| **进程内 `session_get`** | 16 并发 / 32 并发 | `8.62M QPS`（P99 `0.002 ms`）/ `7.15M QPS`（P99 `0.003 ms`） |
+| **进程内 `session_upsert (compact diff)`** | 16 并发 / 32 并发 | `2.31M QPS`（P99 `0.033 ms`）/ `611.6k QPS`（P99 `0.212 ms`） |
+| **进程内 `block_ref_counts (32 块)`** | 16 并发 / 32 并发 | `1.27M QPS`（P99 `0.023 ms`）/ `1.08M QPS`（P99 `0.060 ms`） |
+| **进程内 `query_by_hash+session (32 块)`** | 16 并发 / 32 并发 | `733.2k QPS`（P99 `0.039 ms`）/ `583.8k QPS`（P99 `0.130 ms`） |
+| **HTTP `POST /sessions/get`** | 8 并发 / 32 并发 | `111,321 QPS`（P99 `0.099 ms`）/ `424,498 QPS`（P99 `0.103 ms`） |
+| **HTTP `POST /sessions/upsert`** | 8 并发 / 32 并发 | `95,280 QPS`（P99 `0.104 ms`）/ `326,588 QPS`（P99 `0.146 ms`） |
+| **HTTP `POST /blocks/ref_counts (32 块)`** | 8 并发 / 32 并发 | `74,847 QPS`（P99 `0.141 ms`）/ `281,404 QPS`（P99 `0.142 ms`） |
+| **HTTP `POST /query_by_hash+session (32 块)`** | 8 并发 / 32 并发 | `44,737 QPS`（P99 `0.196 ms`）/ `168,366 QPS`（P99 `0.227 ms`） |
+
+### 8.2 x86_64 CI 环境与 Sanitizer 验证（`g++ 13.3.0`，C++20）
+
+- **三套构建门禁**：Release、ASan+UBSan、TSan 三套 `-std=c++20 -Wall -Wextra -Wpedantic -Werror` 构建 0 告警，`ctest` 15/15 全通（零泄漏、零 UB、零数据竞争）。
+- **内存基线验证**：`ChunkTable` 100 万块净增 RSS `84.63 MiB`（`88.74 B/块`）；`SessionTable` + `BranchRefTable` 10 万活跃分支（含 `200,002` 活跃引用块）净增 RSS `58.82 MiB`（`616.82 B/分支`）。
 
 ### 8.3 构建与压测
 
