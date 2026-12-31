@@ -73,7 +73,6 @@ add_library(kvcm_index_core STATIC
   src/hbm_table.cpp
   src/block_ref_table.cpp
   src/session_table.cpp
-  src/telemetry_table.cpp
   src/hotness_sketch.cpp
   src/zmq_subscriber.cpp
   src/index_engine.cpp
@@ -149,6 +148,22 @@ endfunction()
 
 kvcm_apply_flags(kvcm_index_core)
 
+# Independent Cluster-Management InstanceLoadTable library (strictly decoupled from
+# kvcm_index_core and kvcm_index_server: no link or header dependency on the index).
+add_library(kvcm_cluster_load STATIC
+  cluster_load/src/instance_load_table.cpp
+)
+target_include_directories(kvcm_cluster_load
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cluster_load/include>
+)
+target_include_directories(kvcm_cluster_load SYSTEM
+  PUBLIC
+    $<BUILD_INTERFACE:${KVCM_TP_UNORDERED_DENSE}>
+)
+target_link_libraries(kvcm_cluster_load PUBLIC Threads::Threads)
+kvcm_apply_flags(kvcm_cluster_load)
+
 add_executable(kvcm_index_server src/main.cpp)
 target_link_libraries(kvcm_index_server PRIVATE kvcm_index_core)
 kvcm_apply_flags(kvcm_index_server)
@@ -159,8 +174,22 @@ if(KVCM_BUILD_TESTS)
   target_link_libraries(kvcm_index_tests PRIVATE kvcm_index_core)
   kvcm_apply_flags(kvcm_index_tests)
   add_test(NAME kvcm_index_tests COMMAND kvcm_index_tests)
+
+  add_executable(kvcm_instance_load_tests cluster_load/tests/test_instance_load_table.cpp)
+  target_link_libraries(kvcm_instance_load_tests PRIVATE kvcm_cluster_load)
+  kvcm_apply_flags(kvcm_instance_load_tests)
+  add_test(NAME kvcm_instance_load_tests COMMAND kvcm_instance_load_tests)
+
+  add_executable(kvcm_router_composition_tests tests/test_router_composition.cpp)
+  target_link_libraries(kvcm_router_composition_tests PRIVATE kvcm_index_core kvcm_cluster_load)
+  kvcm_apply_flags(kvcm_router_composition_tests)
+  add_test(NAME kvcm_router_composition_tests COMMAND kvcm_router_composition_tests)
+
   if(ENABLE_TSAN)
     set_tests_properties(kvcm_index_tests PROPERTIES
+      ENVIRONMENT "TSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan.supp"
+    )
+    set_tests_properties(kvcm_router_composition_tests PROPERTIES
       ENVIRONMENT "TSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan.supp"
     )
   endif()

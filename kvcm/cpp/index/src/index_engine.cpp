@@ -47,14 +47,13 @@ class QueryEvaluator {
   QueryEvaluator(const std::string& service_boot_id, const std::string& decision_id,
                  const std::string& model_spec,
                  uint64_t model_hash, uint32_t block_size,
-                 bool include_fetch_segments, bool include_telemetry,
+                 bool include_fetch_segments,
                  bool include_hotness, bool record_hotness,
                  const std::vector<CandidateInput>& candidates,
                  const InstanceDirectory::Snapshot& snap,
                  const ChunkTable* pool_table, const HbmTable* hbm_table,
-                 const InstanceTelemetryTable& telemetry_table,
                  const HotnessSketch& hotness_sketch,
-                 uint32_t now_sec, uint64_t now_ms)
+                 uint32_t now_sec)
       : model_hash_(model_hash),
         block_size_(block_size),
         include_fetch_segments_(include_fetch_segments),
@@ -82,9 +81,6 @@ class QueryEvaluator {
       heap_hbm_spec_.resize(n, 0);
     }
 
-    std::shared_ptr<const InstanceTelemetryTable::Snapshot> tel_snap;
-    if (include_telemetry) tel_snap = telemetry_table.snapshot();
-
     for (size_t i = 0; i < n; ++i) {
       auto& out = result_.candidates[i];
       out.instance_name = candidates[i].instance_name;
@@ -102,10 +98,6 @@ class QueryEvaluator {
         states_[i].active_spec_hbm = true;
         states_[i].active_local_dram = true;
         states_[i].active_fillable = true;
-        if (tel_snap != nullptr) {
-          InstanceTelemetryView tv = telemetry_table.lookup(*tel_snap, inst_id, now_ms);
-          if (tv.found) out.telemetry = tv;
-        }
       }
     }
   }
@@ -361,7 +353,6 @@ IndexEngine::IndexEngine(Config cfg)
       directory_(cfg_.directory),
       block_refs_(cfg_.block_refs),
       sessions_(cfg_.sessions, &block_refs_),
-      telemetry_(cfg_.telemetry),
       hotness_(cfg_.hotness) {
   HbmEventSink sink;
   sink.on_stored = [this](const std::string& ms, const std::string& inst,
@@ -521,7 +512,6 @@ QueryResult IndexEngine::query_by_hash(const QueryByHashRequest& req,
   const auto& snap = directory_.borrow_tls_snapshot();
   auto mt = find_model_tables(req.model_spec);
   const uint32_t effective_now = now_sec ? now_sec : monotonic_now_sec();
-  const uint64_t now_ms = monotonic_now_ms();
   const uint32_t block_size =
       mt.pool ? mt.pool->config().block_size
               : (req.block_size_override ? req.block_size_override
@@ -529,10 +519,10 @@ QueryResult IndexEngine::query_by_hash(const QueryByHashRequest& req,
   const uint64_t mh = mt.pool ? mt.model_hash : hash_model_spec(req.model_spec);
 
   QueryEvaluator eval(directory_.service_boot_id(), req.decision_id, req.model_spec, mh, block_size,
-                      req.include_fetch_segments, req.include_telemetry,
+                      req.include_fetch_segments,
                       req.include_hotness, req.record_hotness, req.candidates, snap,
-                      mt.pool.get(), mt.hbm.get(), telemetry_, hotness_,
-                      effective_now, now_ms);
+                      mt.pool.get(), mt.hbm.get(), hotness_,
+                      effective_now);
   for (uint32_t i = 0; i < static_cast<uint32_t>(req.seq_hashes.size()); ++i) {
     if (!eval.process_block(i, req.seq_hashes[i])) break;
   }
@@ -548,7 +538,6 @@ QueryResult IndexEngine::query_by_tokens(const QueryByTokensRequest& req,
   const auto& snap = directory_.borrow_tls_snapshot();
   auto mt = find_model_tables(req.model_spec);
   const uint32_t effective_now = now_sec ? now_sec : monotonic_now_sec();
-  const uint64_t now_ms = monotonic_now_ms();
   const uint32_t block_size =
       mt.pool ? mt.pool->config().block_size
               : (req.block_size_override ? req.block_size_override
@@ -561,10 +550,10 @@ QueryResult IndexEngine::query_by_tokens(const QueryByTokensRequest& req,
   const uint64_t mh = mt.pool ? mt.model_hash : hash_model_spec(req.model_spec);
 
   QueryEvaluator eval(directory_.service_boot_id(), req.decision_id, req.model_spec, mh, block_size,
-                      req.include_fetch_segments, req.include_telemetry,
+                      req.include_fetch_segments,
                       req.include_hotness, req.record_hotness, req.candidates, snap,
-                      mt.pool.get(), mt.hbm.get(), telemetry_, hotness_,
-                      effective_now, now_ms);
+                      mt.pool.get(), mt.hbm.get(), hotness_,
+                      effective_now);
   auto finalize = [&]() {
     auto res = eval.finish();
     if (!req.session_id.empty()) {
@@ -736,41 +725,6 @@ HbmTable::BatchWriteResult IndexEngine::apply_hbm_speculative(
                                    (now_sec > 0) ? now_sec : monotonic_now_sec());
 }
 
-TelemetryUpdateResult IndexEngine::update_telemetry(
-    const std::vector<TelemetryUpdateItem>& items, uint64_t now_ms) {
-  TelemetryUpdateResult out;
-  if (items.empty()) return out;
-  const uint64_t effective_ms = (now_ms > 0) ? now_ms : monotonic_now_ms();
-  const auto& snap = directory_.borrow_tls_snapshot();
-
-  std::vector<InstanceTelemetryRecord> records;
-  records.reserve(items.size());
-  for (const auto& item : items) {
-    const uint32_t inst_id =
-        resolve_write_inst_id(snap, item.instance_name, item.incarnation, item.inst_id);
-    if (inst_id == kEmptyInstId) {
-      ++out.skipped_unknown;
-      continue;
-    }
-    InstanceTelemetryRecord rec;
-    rec.inst_id = inst_id;
-    rec.waiting_prefill_tokens = item.waiting_prefill_tokens;
-    rec.running_prefill_tokens = item.running_prefill_tokens;
-    rec.running_requests = item.running_requests;
-    rec.waiting_requests = item.waiting_requests;
-    rec.estimated_queue_ms = item.estimated_queue_ms;
-    rec.hbm_kv_usage_ratio = item.hbm_kv_usage_ratio;
-    rec.num_gpu_blocks = item.num_gpu_blocks;
-    rec.dram_pool_usage_ratio = item.dram_pool_usage_ratio;
-    rec.nic_egress_util = item.nic_egress_util;
-    rec.inflight_pull_bytes = item.inflight_pull_bytes;
-    rec.updated_at_ms = (item.updated_at_ms > 0) ? item.updated_at_ms : effective_ms;
-    records.push_back(std::move(rec));
-  }
-  out.applied = telemetry_.batch_update(records, effective_ms);
-  return out;
-}
-
 bool IndexEngine::add_zmq_subscription(ZmqSubscriptionSpec spec) {
   if (!zmq_subscriber_) return false;
   auto mt = find_model_tables(spec.model_spec);
@@ -849,7 +803,6 @@ ChunkTable::GcStepResult IndexEngine::run_gc_step(size_t batch_size, uint32_t no
   const uint32_t effective_now = (now_sec > 0) ? now_sec : monotonic_now_sec();
   sessions_.gc_sweep_one_shard(batch_size, effective_now);
   directory_.prune_expired_blacklist(effective_now);
-  telemetry_.prune_dead(directory_.borrow_tls_snapshot());
   hotness_.maybe_decay(effective_now);
 
   auto tables = list_model_tables();
@@ -909,7 +862,6 @@ EngineStats IndexEngine::stats() const {
   const auto br = block_refs_.stats();
   out.referenced_blocks = br.referenced_blocks;
 
-  out.telemetry_instances = telemetry_.size();
   out.hotness_sketch_bytes = hotness_.size_bytes();
   out.hotness_decays = hotness_.decays();
 

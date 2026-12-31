@@ -523,7 +523,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  std::cout << "=== KVCM C++ Shared-Pool Index Benchmark (3-Tier + Telemetry + Hotness + ZMQ) ===\n"
+  std::cout << "=== KVCM C++ Shared-Pool Index Benchmark (3-Tier + Hotness + ZMQ) ===\n"
             << "chunks=" << cfg.num_chunks
             << " hbm_chunks=" << cfg.num_hbm_chunks
             << " shards=" << cfg.num_shards
@@ -560,20 +560,9 @@ int main(int argc, char** argv) {
 
   eng.register_model_spec(ModelSpecConfig{"bench", "deepseek", "bf16", cfg.block_size,
                                           "vllm-none-hash", cfg.num_shards, 0, 0});
-  std::vector<TelemetryUpdateItem> tel_items;
   for (size_t i = 0; i < cfg.num_instances; ++i) {
-    const std::string name = prefixed_id("inst-", i);
-    eng.register_instance(name, "inc-1");
-    TelemetryUpdateItem ti;
-    ti.instance_name = name;
-    ti.incarnation = "inc-1";
-    ti.waiting_prefill_tokens = static_cast<uint32_t>(i * 1024);
-    ti.estimated_queue_ms = static_cast<uint32_t>(i * 8);
-    ti.hbm_kv_usage_ratio = 0.45f;
-    ti.nic_egress_util = 0.30f;
-    tel_items.push_back(std::move(ti));
+    eng.register_instance(prefixed_id("inst-", i), "inc-1");
   }
-  eng.update_telemetry(tel_items);
 
   std::vector<int64_t> query_tokens(cfg.blocks_per_req * cfg.block_size);
   for (size_t i = 0; i < query_tokens.size(); ++i) {
@@ -651,8 +640,7 @@ int main(int argc, char** argv) {
 
   std::cout << std::fixed << std::setprecision(2);
   std::cout << "\n=== [1] Memory Cost Bill (RSS Breakdown) ===\n"
-            << "  HotnessSketch fixed=" << sketch_mib << " MiB"
-            << " | Telemetry instances=" << st.telemetry_instances << "\n"
+            << "  HotnessSketch fixed=" << sketch_mib << " MiB\n"
             << "  ChunkTable: rows=" << st.total_chunks << " (fill=" << fill_sec << "s)"
             << " | RSS delta=" << chunk_delta_mib << " MiB"
             << " | net=" << bytes_per_chunk << " B/row\n"
@@ -682,7 +670,7 @@ int main(int argc, char** argv) {
               << std::setw(10) << "P99(ms)" << "\n";
 
     auto bench_direct = [&](const std::string& label, bool by_tokens, bool segs,
-                            bool tel_and_hot) {
+                            bool with_hotness) {
       for (int conc : cfg.concurrencies) {
         std::atomic<bool> stop{false};
         std::atomic<uint64_t> ops{0};
@@ -696,9 +684,8 @@ int main(int argc, char** argv) {
             qh.model_spec = "bench";
             qh.candidates = cands;
             qh.include_fetch_segments = segs;
-            qh.include_telemetry = tel_and_hot;
-            qh.include_hotness = tel_and_hot;
-            qh.record_hotness = tel_and_hot;
+            qh.include_hotness = with_hotness;
+            qh.record_hotness = with_hotness;
             qh.seq_hashes = query_digests;
 
             QueryByTokensRequest qt;
@@ -706,9 +693,8 @@ int main(int argc, char** argv) {
             qt.model_spec = "bench";
             qt.candidates = cands;
             qt.include_fetch_segments = segs;
-            qt.include_telemetry = tel_and_hot;
-            qt.include_hotness = tel_and_hot;
-            qt.record_hotness = tel_and_hot;
+            qt.include_hotness = with_hotness;
+            qt.record_hotness = with_hotness;
             qt.token_ids = query_tokens;
 
             auto& loc = samples[static_cast<size_t>(c)];
@@ -744,9 +730,9 @@ int main(int argc, char** argv) {
       }
     };
 
-    bench_direct("query_by_hash (3tier+tel+hot)", false, false, true);
+    bench_direct("query_by_hash (3tier+hot)", false, false, true);
     bench_direct("query_by_hash (3tier+segs)", false, true, true);
-    bench_direct("query_tokens (3tier+tel+hot)", true, false, true);
+    bench_direct("query_tokens (3tier+hot)", true, false, true);
   }
 
   if (cfg.mode == "all" || cfg.mode == "http") {
@@ -767,7 +753,6 @@ int main(int argc, char** argv) {
         {"model_spec", "bench"},
         {"candidates", cands_json},
         {"include_fetch_segments", false},
-        {"include_telemetry", true},
         {"include_hotness", true},
         {"seq_hashes", hashes_json},
     }.dump();
@@ -776,7 +761,6 @@ int main(int argc, char** argv) {
         {"model_spec", "bench"},
         {"candidates", cands_json},
         {"include_fetch_segments", true},
-        {"include_telemetry", true},
         {"include_hotness", true},
         {"seq_hashes", hashes_json},
     }.dump();
@@ -803,7 +787,7 @@ int main(int argc, char** argv) {
       const std::string* payload;
     };
     const HttpCase cases[] = {
-        {"/query_by_hash (3tier+tel)", "/query_by_hash", &p_hash_full},
+        {"/query_by_hash (3tier+hot)", "/query_by_hash", &p_hash_full},
         {"/query_by_hash (3tier+segs)", "/query_by_hash", &p_hash_segs},
         {"/hbm/events (32 stored)", "/hbm/events", &p_hbm_ev},
     };

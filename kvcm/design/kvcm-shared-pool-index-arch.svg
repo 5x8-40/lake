@@ -1,155 +1,262 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 960" width="1400" height="960">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1520 1100" width="1520" height="1100">
   <defs>
     <style>
-      text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Inter", system-ui, sans-serif; }
-      .t-title { font-size: 22px; font-weight: 700; fill: #0f172a; }
-      .t-head  { font-size: 16px; font-weight: 600; fill: #0f172a; }
-      .t-body  { font-size: 13px; font-weight: 400; fill: #334155; }
-      .t-muted { font-size: 13px; font-weight: 500; fill: #475569; }
-      .t-badge { font-size: 13px; font-weight: 600; fill: #1e40af; }
-      .t-warn  { font-size: 13px; font-weight: 600; fill: #9a3412; }
+      text {
+        font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      }
+      .t-h1 { font-size: 22px; font-weight: 700; fill: #1e1e1e; }
+      .t-h2 { font-size: 15px; font-weight: 700; }
+      .t-body { font-size: 12.5px; font-weight: 400; fill: #1e1e1e; }
+      .t-muted { font-size: 12.5px; font-weight: 400; fill: #57606a; }
+      .t-lbl { font-size: 12.5px; font-weight: 600; }
     </style>
-    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+
+    <marker id="arr-dark" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1e1e1e"/>
     </marker>
-    <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0d9488"/>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0550ae"/>
     </marker>
-    <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2f9e44"/>
     </marker>
-    <marker id="arrow-slate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    <marker id="arr-amber-dot" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#9a6700"/>
+    </marker>
+    <marker id="arr-gold-dash" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#cf222e"/>
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6639ba"/>
     </marker>
   </defs>
 
-  <!-- Canvas Background -->
-  <rect x="0" y="0" width="1400" height="960" fill="#ffffff"/>
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1520" height="1100" fill="#ffffff"/>
 
-  <!-- Header -->
-  <text x="40" y="42" class="t-title">KVCM C++ 共享池管理面索引架构（三层位置视图 + 遥测热度 + 原生 ZMQ 订阅）</text>
-  <text x="40" y="66" class="t-muted">纯内存单实例服务 · 每次启动生成随机 service_boot_id · L0 HBM 与 L1/L2 共享池双路隔离 · 面向预测 TTFT 路由与缺段补拉</text>
+  <!-- Header（对齐 kvcm-arch.svg 原词：kv-token 索引 Conductor / kvcm 管理面） -->
+  <text x="760" y="34" text-anchor="middle" class="t-h1">kv-token 索引 Conductor（共享池统一索引）结构总览</text>
+  <text x="760" y="55" text-anchor="middle" class="t-muted">kvcm 管理面 · 三层块位置视图（L0 HBM + L1/L2 共享池）· HBM 与共享池分表存储，互不影响 · 零反向索引</text>
 
-  <!-- ==================== ROW 1: UPSTREAM & CALLERS ==================== -->
-  <!-- Box 1A: Inference Engines -->
-  <rect x="40" y="88" width="415" height="122" rx="10" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
-  <text x="58" y="115" class="t-head">推理引擎（vLLM / SGLang）</text>
-  <text x="58" y="140" class="t-body">• ZMQ PUB 推送 HBM 块增删与清空事件（msgpack 3 帧）</text>
-  <text x="58" y="162" class="t-body">• 定期上报节点排队 token、预估排队时延、HBM 与网卡占用</text>
-  <text x="58" y="184" class="t-body">• 支持 32 字节 SHA-256 与 64 位整数哈希值双路接入</text>
+  <!-- ==================== 顶部：调度器 / Router + 独立解耦的实例负载表 ==================== -->
+  <rect x="310" y="70" width="610" height="62" rx="4" fill="#ddf4ff" stroke="#80ccff" stroke-width="1.6"/>
+  <text x="615" y="95" text-anchor="middle" class="t-h2" fill="#0550ae">调度器 / Router（含 KVCM Connector）</text>
+  <text x="615" y="117" text-anchor="middle" class="t-body">单次查三层前缀与缺段来源 · 路由预占在途块（2s 超时）· 上报请求占块租约</text>
 
-  <!-- Box 1B: Scheduler / Router -->
-  <rect x="485" y="88" width="445" height="122" rx="10" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.5"/>
-  <text x="503" y="115" class="t-head">调度器 / Router（含 KVCM Connector）</text>
-  <text x="503" y="140" class="t-body">• 单次 POST /query 或 /query_by_hash 查全三层与遥测热度</text>
-  <text x="503" y="162" class="t-body">• 派发请求前写 /hbm/speculative（2 秒在途防踩踏）</text>
-  <text x="503" y="184" class="t-body">• 同步会话状态（/sessions/upsert）与按需查引用计数</text>
+  <!-- 集群管理侧独立解耦：实例负载表 -->
+  <line x1="924" y1="101" x2="1074" y2="101" stroke="#9a6700" stroke-width="1.5" stroke-dasharray="5 4" marker-start="url(#arr-amber-dot)" marker-end="url(#arr-amber-dot)"/>
+  <text x="999" y="92" text-anchor="middle" class="t-lbl" fill="#9a6700">选路另查负载</text>
 
-  <!-- Box 1C: Mooncake / Secondary Media -->
-  <rect x="960" y="88" width="400" height="122" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
-  <text x="978" y="115" class="t-head">Mooncake 共享池与二级介质（3FS / NoF）</text>
-  <text x="978" y="140" class="t-body">• 本地 DRAM 写就绪：POST /batch_mark_ready</text>
-  <text x="978" y="162" class="t-body">• 池淘汰与对账：/batch_remove_pool 与状态更新</text>
-  <text x="978" y="184" class="t-body">• 二级共享介质标记：3FS、NoF、Mooncake 冷层提示</text>
+  <rect x="1078" y="70" width="382" height="62" rx="4" fill="#fff8e1" stroke="#d4a72c" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="1269" y="95" text-anchor="middle" class="t-h2" fill="#9a6700">实例负载表（归属集群管理，见另图）</text>
+  <text x="1269" y="117" text-anchor="middle" class="t-muted">归属「集群管理」（引擎 / 存储状态感知），不在本索引内展开</text>
 
-  <!-- Arrows Row 1 -> Row 2 -->
-  <line x1="245" y1="210" x2="245" y2="262" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
-  <text x="255" y="242" class="t-badge">ZMQ SUB / 遥测 HTTP</text>
+  <!-- Router <-> kv-token 索引 Conductor -->
+  <line x1="550" y1="132" x2="550" y2="181" stroke="#0550ae" stroke-width="1.7" marker-end="url(#arr-blue)"/>
+  <text x="538" y="162" text-anchor="end" class="t-lbl" fill="#0550ae">HTTP POST /query* · 路由预占在途块 · 请求占块上报</text>
 
-  <line x1="707" y1="210" x2="707" y2="262" stroke="#0d9488" stroke-width="2" marker-start="url(#arrow-teal)" marker-end="url(#arrow-teal)"/>
-  <text x="717" y="242" class="t-muted">HTTP/1.1 长连接（查询 / 推测 / 会话）</text>
+  <line x1="680" y1="186" x2="680" y2="137" stroke="#2f9e44" stroke-width="1.7" marker-end="url(#arr-green)"/>
+  <text x="692" y="162" text-anchor="start" class="t-lbl" fill="#2f9e44">一次返回：三层前缀 + fetch_segments 缺段来源 + 热点前缀计数 + 占块亲和</text>
 
-  <line x1="1155" y1="210" x2="1155" y2="262" stroke="#d97706" stroke-width="2" marker-end="url(#arrow-amber)"/>
-  <text x="1165" y="242" class="t-warn">共享池 &amp; 二级介质上报</text>
+  <!-- ==================== kv-token 索引 Conductor 绿色主容器 ==================== -->
+  <rect x="28" y="186" width="1464" height="584" rx="6" fill="#f6ffed" stroke="#82c991" stroke-width="1.6"/>
+  <text x="52" y="211" class="t-h2" fill="#2f9e44">kv-token 索引 Conductor（kvcm_index_server）</text>
+  <text x="1468" y="211" text-anchor="end" class="t-lbl" fill="#2f9e44">C++20 纯内存单实例</text>
 
-  <!-- ==================== ROW 2: CORE INDEX PROCESS ==================== -->
-  <rect x="40" y="266" width="1320" height="476" rx="12" fill="#f8fafc" stroke="#64748b" stroke-width="1.8"/>
-  <text x="60" y="296" class="t-head">KVCM C++ 共享池管理面索引引擎（kvcm_index_server · 256 分片无锁读 · 后台定时渐进清理）</text>
+  <!-- 内嵌统一 HTTP/1.1 入口条（绿框内部最上方） -->
+  <rect x="60" y="224" width="1400" height="36" rx="4" fill="#ffffff" stroke="#82c991" stroke-width="1.5"/>
+  <text x="760" y="247" text-anchor="middle" class="t-body">统一 HTTP/1.1 入口与 /query 联合汇聚（进程内嵌）：/query* · /hbm/* · /batch_* · /sessions/* · /blocks/ref_counts · /instances/* · /models/register</text>
 
-  <!-- Left Column: Directory + ZMQ Subscriber -->
-  <rect x="60" y="316" width="390" height="196" rx="10" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
-  <text x="78" y="344" class="t-head">实例目录（InstanceDirectory）</text>
-  <text x="78" y="370" class="t-body">• 写时复制快照 + 线程本地缓存（热路径零锁）</text>
-  <text x="78" y="392" class="t-body">• 双单调编号彻底解耦：</text>
-  <text x="92" y="414" class="t-body">- inst_id：绑定 DRAM 共享池表</text>
-  <text x="92" y="436" class="t-body">- hbm_slot_id：绑定 HBM 表（清空即换号）</text>
-  <text x="78" y="458" class="t-body">• 网络短时抖动退注后可原号直接重连</text>
-  <text x="78" y="480" class="t-body">• 仅被新进程顶替的旧号进 300 秒短期黑名单</text>
-  <text x="78" y="502" class="t-body">• 随机 service_boot_id 标识进程重启，零磁盘文件</text>
+  <!-- 入口条 -> 内部各模块分发实线 -->
+  <line x1="247" y1="260" x2="247" y2="288" stroke="#2f9e44" stroke-width="1.5" marker-end="url(#arr-green)"/>
+  <text x="255" y="279" text-anchor="start" class="t-lbl" fill="#2f9e44">/models/register</text>
 
-  <rect x="60" y="530" width="390" height="192" rx="10" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
-  <text x="78" y="558" class="t-head">原生 ZMQ 订阅器（libzmq ≥ 4.3.4）</text>
-  <text x="78" y="584" class="t-body">• 单后台轮询线程独占套接字，支持动态增删订阅</text>
-  <text x="78" y="606" class="t-body">• 复用 nlohmann::json::from_msgpack（零新子模块）</text>
-  <text x="78" y="628" class="t-body">• 兼容数组/字典双格式 + GPU 介质过滤</text>
-  <text x="78" y="650" class="t-body">• 双键桥接 LRU：64 位整数键实时转 32 字节链式哈希值</text>
-  <text x="78" y="672" class="t-body">• 序号跳变统计 + publisher_id 变更自动 O(1) 清 HBM</text>
-  <text x="78" y="694" class="t-body">• 单线程实测解码入表：209 万块/秒（7.64 微秒/批）</text>
+  <polyline points="550,264 550,380 372,380 372,442" fill="none" stroke="#0550ae" stroke-width="1.5" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
+  <text x="558" y="320" text-anchor="start" class="t-lbl" fill="#0550ae">/query 读 HBM</text>
+  <text x="558" y="340" text-anchor="start" class="t-lbl" fill="#0550ae">路由预占（2s）</text>
 
-  <!-- Center Column: L0 HbmTable + L1/L2 ChunkTable + Isolation Guard -->
-  <rect x="476" y="316" width="468" height="170" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
-  <text x="494" y="344" class="t-head">L0：HbmTable（每模型独立分片表 · 单行 32 字节）</text>
-  <text x="494" y="370" class="t-body">• 键 32 字节哈希值 + 值 32 字节 HbmRow = 64 字节紧凑槽</text>
-  <text x="494" y="392" class="t-body">• 确认态：内联 4 个 hbm_slot_id，超过 4 副本自动溢出并回缩</text>
-  <text x="494" y="414" class="t-body">• 推测态：单槽位 + 16 位秒级到期（默认 2 秒），防并发踩踏</text>
-  <text x="494" y="436" class="t-body">• AllBlocksCleared / 快照重建：换 hbm_slot_id 即 O(1) 清空</text>
-  <text x="494" y="458" class="t-body">• 实测内存：10 万块 7.23 MiB（75.8 字节/行）</text>
+  <line x1="740" y1="264" x2="740" y2="442" stroke="#2f9e44" stroke-width="1.5" marker-start="url(#arr-green)" marker-end="url(#arr-green)"/>
+  <text x="748" y="320" text-anchor="start" class="t-lbl" fill="#2f9e44">/query</text>
+  <text x="748" y="340" text-anchor="start" class="t-lbl" fill="#2f9e44">读共享池</text>
 
-  <!-- Isolation Guard Bar -->
-  <rect x="476" y="498" width="468" height="36" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="1.2"/>
-  <text x="492" y="521" class="t-warn">双路隔离：HBM 通道只改 HbmTable · Mooncake 只改 ChunkTable</text>
+  <line x1="910" y1="264" x2="910" y2="442" stroke="#0550ae" stroke-width="1.5" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
+  <text x="918" y="320" text-anchor="start" class="t-lbl" fill="#0550ae">占块租约</text>
+  <text x="918" y="340" text-anchor="start" class="t-lbl" fill="#0550ae">读写亲和</text>
 
-  <rect x="476" y="546" width="468" height="176" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.6"/>
-  <text x="494" y="574" class="t-head">L1/L2：ChunkTable（每模型独立分片表 · 单行 32 字节）</text>
-  <text x="494" y="600" class="t-body">• 键 32 字节哈希值 + 值 32 字节 ChunkRow = 64 字节紧凑槽</text>
-  <text x="494" y="622" class="t-body">• L1 本地 DRAM：内联 4 个 inst_id，超 4 副本自动溢出与回缩</text>
-  <text x="494" y="644" class="t-body">• 共享池状态：present / absent / unknown + TTL 与 Clock 淘汰</text>
-  <text x="494" y="666" class="t-body">• L2 二级介质位图：3FS（bit0）、冷层（bit1）、NoF（bit2）</text>
-  <text x="494" y="688" class="t-body">• 实测内存：100 万块 81.84 MiB（85.8 字节/行）</text>
+  <line x1="1267" y1="260" x2="1267" y2="288" stroke="#2f9e44" stroke-width="1.5" marker-end="url(#arr-green)"/>
+  <text x="1275" y="279" text-anchor="start" class="t-lbl" fill="#2f9e44">/instances/*</text>
 
-  <!-- Right Column: Session/BlockRef + Telemetry + Hotness -->
-  <rect x="970" y="316" width="370" height="148" rx="10" fill="#ffffff" stroke="#0d9488" stroke-width="1.5"/>
-  <text x="988" y="344" class="t-head">会话表 &amp; 块引用计数表</text>
-  <text x="988" y="370" class="t-body">• SessionTable：64 分片，单键 session_id</text>
-  <text x="988" y="392" class="t-body">• 支持 7 态生命周期、TTL 与合并/覆盖双语义</text>
-  <text x="988" y="414" class="t-body">• BlockRefTable：纯事实活跃引用计数，无事件队列</text>
-  <text x="988" y="436" class="t-body">• 实测：10 万会话 40.4 MiB；查询 643 万次/秒</text>
+  <!-- 分区标 1 -->
+  <text x="60" y="284" class="t-lbl" fill="#9a6700">【2 个轻量元数据】</text>
 
-  <rect x="970" y="478" width="370" height="114" rx="10" fill="#ffffff" stroke="#0f766e" stroke-width="1.5"/>
-  <text x="988" y="506" class="t-head">节点实时遥测表（&lt; 64 KiB）</text>
-  <text x="988" y="532" class="t-body">• 无锁写时复制快照，按 inst_id 瞬时读取</text>
-  <text x="988" y="554" class="t-body">• 排队 token、排队时延、HBM 占用、网卡出口利用率</text>
-  <text x="988" y="576" class="t-body">• 超过 5 秒未更新自动标记 stale，后台清理离线节点</text>
+  <!-- Row 1A: 模型规格映射 -->
+  <rect x="60" y="292" width="374" height="74" rx="4" fill="#fff8e1" stroke="#d4a72c" stroke-width="1.5"/>
+  <text x="247" y="314" text-anchor="middle" class="t-h2" fill="#9a6700">模型规格映射（models_）</text>
+  <text x="247" y="335" text-anchor="middle" class="t-body">按模型路由双表并存哈希种子（异构 TP 共用）</text>
+  <text x="247" y="355" text-anchor="middle" class="t-muted">Key: model_spec -&gt; Val: 双表 + hash_seed</text>
 
-  <rect x="970" y="606" width="370" height="116" rx="10" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
-  <text x="988" y="634" class="t-head">前缀热度草图（固定 8 MiB）</text>
-  <text x="988" y="660" class="t-body">• 4 行 4 位饱和计数器（0..15），原子无锁自增</text>
-  <text x="988" y="682" class="t-body">• 后台每 300 秒右移半衰，与 ChunkTable 零内存耦合</text>
-  <text x="988" y="704" class="t-body">• 输出最高/平均热度与当前 DRAM 副本数，辅助热复制</text>
+  <!-- Row 1B: 实例目录 -->
+  <rect x="1075" y="292" width="385" height="74" rx="4" fill="#fff8e1" stroke="#d4a72c" stroke-width="1.5"/>
+  <text x="1267" y="314" text-anchor="middle" class="t-h2" fill="#9a6700">实例目录（InstanceDirectory）</text>
+  <text x="1267" y="335" text-anchor="middle" class="t-body">独立维护 HBM 与共享池编号，O(1) 判活</text>
+  <text x="1267" y="355" text-anchor="middle" class="t-muted">Key: inst_name -&gt; (inst_id, hbm_slot_id) + 黑名单</text>
 
-  <!-- Internal Horizontal Connecting Arrows -->
-  <line x1="450" y1="400" x2="474" y2="400" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow-slate)"/>
-  <line x1="450" y1="620" x2="474" y2="448" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
-  <line x1="944" y1="535" x2="968" y2="535" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow-slate)"/>
+  <!-- ==================== 元数据辅助连线（全虚线：圆点虚线 vs 短横虚线，上下独立错开） ==================== -->
+  <!-- 1. models_：深琥珀【圆点虚线】#9a6700，y=398，仅连 HbmTable 与 ChunkTable -->
+  <line x1="336" y1="366" x2="336" y2="398" stroke="#9a6700" stroke-width="1.9" stroke-dasharray="2 4.5" stroke-linecap="round"/>
+  <polyline points="292,442 292,398 508,398 508,442" fill="none" stroke="#9a6700" stroke-width="1.9" stroke-dasharray="2 4.5" stroke-linecap="round" marker-start="url(#arr-amber-dot)" marker-end="url(#arr-amber-dot)"/>
+  <text x="328" y="391" text-anchor="end" class="t-lbl" fill="#9a6700">按模型路由 + hash_seed</text>
 
-  <!-- ==================== ROW 3: QUERY OUTPUT & MEASURED COST ==================== -->
-  <!-- Arrow from Core to Bottom -->
-  <line x1="440" y1="742" x2="440" y2="778" stroke="#0d9488" stroke-width="2" marker-end="url(#arrow-teal)"/>
-  <line x1="1030" y1="742" x2="1030" y2="778" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)"/>
+  <!-- 2. InstanceDirectory：金橙【短横虚线】#d97706，独立更低轨道 y=422，3 个短垂分支 -->
+  <polyline points="1116,366 1116,422 182,422" fill="none" stroke="#d97706" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <line x1="182" y1="422" x2="182" y2="442" stroke="#d97706" stroke-width="1.5" stroke-dasharray="7 5" marker-end="url(#arr-gold-dash)"/>
+  <text x="190" y="439" text-anchor="start" class="t-lbl" fill="#d97706">hbm_slot_id</text>
 
-  <!-- Box 3A: Query Output Contract -->
-  <rect x="40" y="782" width="760" height="148" rx="10" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.5"/>
-  <text x="58" y="810" class="t-head">单次查询返回契约（/query 与 /query_by_hash 一次返回路由与补拉全部事实）</text>
-  <text x="58" y="836" class="t-body">• 三层前缀：hbm_prefix（L0 确认）· speculative_hbm_prefix（L0 在途）· local_dram_prefix（L1 本地）</text>
-  <text x="58" y="858" class="t-body">• 全局可复用：pool_prefix_tokens（L1 共享池）· fillable_prefix_tokens（L0+L1+L2 无需重算总前缀）</text>
-  <text x="58" y="880" class="t-body">• 缺段补拉 fetch_segments：按连续块合并，标注 local_dram / remote_dram / 3fs / nof / local_disk / missing</text>
-  <text x="58" y="902" class="t-body">• 随路附带：candidates[].telemetry（排队与网卡）· prefix_hotness（落池热度与副本）· session（会话亲和）</text>
+  <line x1="654" y1="422" x2="654" y2="442" stroke="#d97706" stroke-width="1.5" stroke-dasharray="7 5" marker-end="url(#arr-gold-dash)"/>
+  <text x="662" y="439" text-anchor="start" class="t-lbl" fill="#d97706">inst_id</text>
 
-  <!-- Box 3B: Measured Cost Bill -->
-  <rect x="824" y="782" width="536" height="148" rx="10" fill="#f8fafc" stroke="#475569" stroke-width="1.5"/>
-  <text x="842" y="810" class="t-head">实测成本账单（100 万池块 + 10 万 HBM + 10 万会话）</text>
-  <text x="842" y="836" class="t-body">• 常驻内存：x86 137.5 MiB / 鲲鹏 920 156 MiB（热度恒定 8 MiB）</text>
-  <text x="842" y="858" class="t-body">• 进程内三层查询：鲲鹏 16c 39.8 万 QPS（P99 0.065 ms）</text>
-  <text x="842" y="880" class="t-body">• HTTP 三层查询：鲲鹏 32c 11.1 万 QPS（P99 0.345 ms）· 零错误</text>
-  <text x="842" y="902" class="t-body">• 外部依赖：系统 libzmq ≥ 4.3.4 与 OpenSSL，单进程纯内存运行</text>
+  <line x1="1116" y1="422" x2="1116" y2="442" stroke="#d97706" stroke-width="1.5" stroke-dasharray="7 5" marker-end="url(#arr-gold-dash)"/>
+  <text x="1124" y="439" text-anchor="start" class="t-lbl" fill="#d97706">在线状态</text>
+
+  <!-- 分区标 2 -->
+  <text x="60" y="439" class="t-lbl" fill="#2f9e44">【核心索引表】</text>
+
+  <!-- ==================== Row 2: 核心索引表 ==================== -->
+  <!-- Col 1: L0 HBM 块位置表 + 原生 ZMQ 订阅器 -->
+  <rect x="60" y="448" width="346" height="184" rx="4" fill="#eef6ff" stroke="#0550ae" stroke-width="1.6"/>
+  <text x="233" y="471" text-anchor="middle" class="t-h2" fill="#0550ae">L0 · HBM 块位置表（HbmTable）</text>
+  <text x="233" y="492" text-anchor="middle" class="t-body">功能：查引擎 HBM 已有块与在途写入预占</text>
+  <rect x="76" y="503" width="314" height="96" rx="3" fill="#ffffff" stroke="#80ccff" stroke-width="1.2"/>
+  <text x="88" y="524" class="t-body">Key ：chunk_hash（32 B）</text>
+  <text x="88" y="546" class="t-body">Val ：已有 HBM 槽（4 项内联 + 溢出回缩）</text>
+  <text x="88" y="568" class="t-muted">      + 在途写入预占（2s 超时防并发踩踏）</text>
+  <text x="88" y="589" class="t-muted">      换 hbm_slot_id 即 O(1) 清空旧视图</text>
+  <text x="233" y="620" text-anchor="middle" class="t-lbl" fill="#0550ae">32 B/行 · 256 分桶 · 仅写 HBM 表</text>
+
+  <!-- ZMQ -> HbmTable -->
+  <line x1="233" y1="652" x2="233" y2="636" stroke="#0550ae" stroke-width="1.6" marker-end="url(#arr-blue)"/>
+  <text x="243" y="648" text-anchor="start" class="t-lbl" fill="#0550ae">仅写 HBM 表</text>
+
+  <rect x="60" y="652" width="346" height="62" rx="4" fill="#ffffff" stroke="#0550ae" stroke-width="1.5"/>
+  <text x="233" y="673" text-anchor="middle" class="t-h2" fill="#0550ae">原生 ZMQ 订阅器（libzmq ≥ 4.3.4）</text>
+  <text x="233" y="693" text-anchor="middle" class="t-body">单线程解码 msgpack · 64 位整数 ↔ SHA-256 桥接</text>
+  <text x="233" y="709" text-anchor="middle" class="t-muted">先判发布者重启并换号，再统计同代次序号跳变</text>
+
+  <!-- 分表分隔虚线 -->
+  <line x1="436" y1="448" x2="436" y2="714" stroke="#d4a72c" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <rect x="409" y="542" width="54" height="60" rx="4" fill="#fff8e1" stroke="#d4a72c" stroke-width="1.2"/>
+  <text x="436" y="561" text-anchor="middle" class="t-lbl" fill="#9a6700">分表</text>
+  <text x="436" y="578" text-anchor="middle" class="t-lbl" fill="#9a6700">存储</text>
+  <text x="436" y="595" text-anchor="middle" class="t-lbl" fill="#9a6700">互不扰</text>
+
+  <!-- Col 2: L1/L2 共享池块位置表 + 热点前缀计数表 -->
+  <rect x="466" y="448" width="370" height="184" rx="4" fill="#edf9f0" stroke="#2f9e44" stroke-width="1.6"/>
+  <text x="651" y="471" text-anchor="middle" class="t-h2" fill="#2f9e44">L1/L2 · 共享池块位置表（ChunkTable）</text>
+  <text x="651" y="492" text-anchor="middle" class="t-body">功能：查本机/共享 DRAM 状态与 L2 二级介质</text>
+  <rect x="482" y="503" width="338" height="96" rx="3" fill="#ffffff" stroke="#82c991" stroke-width="1.2"/>
+  <text x="494" y="524" class="t-body">Key ：chunk_hash（32 B）</text>
+  <text x="494" y="546" class="t-body">Val ：L1 本机 DRAM（4 项内联 + 溢出）</text>
+  <text x="494" y="568" class="t-muted">      + 共享池状态/TTL + L2（3FS/NoF/本地盘）</text>
+  <text x="494" y="589" class="t-muted">      输出缺段拉取来源 fetch_segments</text>
+  <text x="651" y="620" text-anchor="middle" class="t-lbl" fill="#2f9e44">32 B/行 · 256 分桶 · 过期保护存活 L2</text>
+
+  <!-- ChunkTable <-> 热点前缀计数表 -->
+  <line x1="590" y1="632" x2="590" y2="648" stroke="#6639ba" stroke-width="1.5" marker-end="url(#arr-purple)"/>
+  <text x="582" y="646" text-anchor="end" class="t-lbl" fill="#6639ba">落池读 +1</text>
+
+  <line x1="712" y1="652" x2="712" y2="636" stroke="#2f9e44" stroke-width="1.5" marker-end="url(#arr-green)"/>
+  <text x="720" y="646" text-anchor="start" class="t-lbl" fill="#2f9e44">返回热点计数</text>
+
+  <rect x="466" y="652" width="370" height="62" rx="4" fill="#f7f0ff" stroke="#bf8aff" stroke-width="1.5"/>
+  <text x="651" y="673" text-anchor="middle" class="t-h2" fill="#6639ba">热点前缀计数表（HotnessSketch）</text>
+  <text x="651" y="693" text-anchor="middle" class="t-body">固定 8 MiB · 统计落池高频前缀 · 300s 周期半衰</text>
+  <text x="651" y="709" text-anchor="middle" class="t-muted">随 /query 返回热点计数，辅助热点多副本复制</text>
+
+  <!-- Col 3: 请求占块租约表（SessionTable） -->
+  <rect x="866" y="448" width="286" height="266" rx="4" fill="#eef6ff" stroke="#0550ae" stroke-width="1.6"/>
+  <text x="1009" y="474" text-anchor="middle" class="t-h2" fill="#0550ae">请求占块租约表（SessionTable）</text>
+  <text x="1009" y="496" text-anchor="middle" class="t-body">功能：活跃请求占块记录，引用计数防误删</text>
+  <rect x="882" y="510" width="254" height="162" rx="3" fill="#ffffff" stroke="#80ccff" stroke-width="1.2"/>
+  <text x="894" y="534" class="t-body">Key ：session_id（请求 / 租约键）</text>
+  <text x="894" y="560" class="t-body">Val ：model_spec + 占块哈希列表</text>
+  <text x="894" y="586" class="t-muted">      + 亲和实例 + 租约状态与超时</text>
+  <text x="894" y="612" class="t-muted">      + ETA 与复用标记</text>
+  <text x="894" y="642" class="t-muted">      支持覆盖更新与增量并集</text>
+  <text x="1009" y="697" text-anchor="middle" class="t-lbl" fill="#0550ae">64 分桶 · 活跃请求亲和与占块租约</text>
+
+  <!-- SessionTable -> BlockRefTable -->
+  <line x1="1152" y1="581" x2="1200" y2="581" stroke="#cf222e" stroke-width="1.6" marker-end="url(#arr-red)"/>
+  <text x="1176" y="572" text-anchor="middle" class="t-lbl" fill="#cf222e">差集</text>
+  <text x="1176" y="599" text-anchor="middle" class="t-lbl" fill="#cf222e">并集</text>
+
+  <!-- Col 4: 块引用计数表（BlockRefTable） -->
+  <rect x="1206" y="448" width="254" height="266" rx="4" fill="#fff5f5" stroke="#cf222e" stroke-width="1.6"/>
+  <text x="1333" y="474" text-anchor="middle" class="t-h2" fill="#cf222e">块引用计数表（BlockRefTable）</text>
+  <text x="1333" y="496" text-anchor="middle" class="t-body">功能：统计活跃占块引用数，按需直查</text>
+  <rect x="1222" y="510" width="222" height="162" rx="3" fill="#ffffff" stroke="#f5a3a3" stroke-width="1.2"/>
+  <text x="1234" y="534" class="t-body">Key ：(model_spec, hash)</text>
+  <text x="1234" y="560" class="t-body">Val ：ref_count（&gt;= 1）</text>
+  <text x="1234" y="588" class="t-muted">      归零即删（冷块占 0 B）</text>
+  <text x="1234" y="614" class="t-muted">      无异步事件队列</text>
+  <text x="1234" y="640" class="t-muted">      供控制面回收前按需核验</text>
+  <text x="1333" y="697" text-anchor="middle" class="t-lbl" fill="#cf222e">64 分桶 · 纯事实活跃引用计数</text>
+
+  <!-- ==================== ZMQ 蓝线（先画于 GC 框底层，笔直从底层穿过直达原生 ZMQ 订阅器） ==================== -->
+  <line x1="233" y1="1016" x2="233" y2="719" stroke="#0550ae" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+  <text x="245" y="896" text-anchor="start" class="t-lbl" fill="#0550ae">ZMQ PUB (msgpack)</text>
+  <text x="245" y="916" text-anchor="start" class="t-lbl" fill="#0550ae">仅写 L0 HBM 表</text>
+
+  <!-- ==================== 全宽 GC 细条（绘制在 ZMQ 蓝线上方）+ 左右镜像对称红虚线 ==================== -->
+  <rect x="60" y="730" width="1400" height="30" rx="4" fill="#fff6f5" stroke="#f5a3a3" stroke-width="1.5" stroke-dasharray="7 6"/>
+  <text x="760" y="750" text-anchor="middle" class="t-lbl" fill="#cf222e">后台周期清理（GC）：清理死副本与 HBM 溢出回缩 · 热点计数 300s 半衰 · 清理过期占块租约释放引用 · 回收过期黑名单 · 保护存活 L2 位图</text>
+
+  <!-- 左镜像红虚线：GC 最左端 -> 绿框最左内缘 x=44 -> HbmTable 左侧中点 y=540 -->
+  <polyline points="60,745 44,745 44,540 55,540" fill="none" stroke="#cf222e" stroke-width="1.4" stroke-dasharray="5 5" marker-end="url(#arr-red)"/>
+
+  <!-- 中间短虚线：GC -> ChunkTable/HotnessSketch & SessionTable -->
+  <line x1="651" y1="730" x2="651" y2="718" stroke="#cf222e" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#arr-red)"/>
+  <line x1="1009" y1="730" x2="1009" y2="718" stroke="#cf222e" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#arr-red)"/>
+
+  <!-- 右镜像红虚线：GC 最右端 -> 绿框最右内缘 x=1476 -> InstanceDirectory 右侧中点 y=329 -->
+  <polyline points="1460,745 1476,745 1476,329 1465,329" fill="none" stroke="#cf222e" stroke-width="1.4" stroke-dasharray="5 5" marker-end="url(#arr-red)"/>
+
+  <!-- ==================== 下层自然垂直阶梯（对齐 kvcm-arch.svg 命名与对称坐标） ==================== -->
+
+  <!-- kvcm 控制面 -> 索引向上 HTTP 连线 -->
+  <line x1="806" y1="814" x2="806" y2="775" stroke="#2f9e44" stroke-width="1.7" marker-end="url(#arr-green)"/>
+  <text x="816" y="798" text-anchor="start" class="t-lbl" fill="#2f9e44">HTTP batch_mark_ready（仅写共享池表）</text>
+
+  <line x1="1333" y1="814" x2="1333" y2="775" stroke="#cf222e" stroke-width="1.7" marker-end="url(#arr-red)"/>
+  <text x="1323" y="798" text-anchor="end" class="t-lbl" fill="#cf222e">HTTP 按需查 /blocks/ref_counts</text>
+
+  <!-- kvcm 控制面 -->
+  <rect x="760" y="814" width="700" height="60" rx="4" fill="#ddf4ff" stroke="#80ccff" stroke-width="1.6"/>
+  <text x="1110" y="839" text-anchor="middle" class="t-h2" fill="#0550ae">kvcm 控制面（生命周期 / 多副本 / 冷热与碎片编排）</text>
+  <text x="1110" y="861" text-anchor="middle" class="t-body">按实例 TP 展开分片编排 · 上报本机 DRAM 就绪 · 回收前按需查活跃占块引用计数</text>
+
+  <!-- kvcm 控制面 -> Mooncake Master 向下指令（x2 = 1110） -->
+  <line x1="1110" y1="874" x2="1110" y2="911" stroke="#0550ae" stroke-width="1.7" marker-end="url(#arr-blue)"/>
+  <text x="1122" y="898" text-anchor="start" class="t-lbl" fill="#0550ae">复制 / 核验 / 保活 / 策略释放</text>
+
+  <!-- Mooncake Master -> 共享池表 向上 HTTP 连线（x1 = 636） -->
+  <line x1="636" y1="916" x2="636" y2="775" stroke="#6639ba" stroke-width="1.8" marker-end="url(#arr-purple)"/>
+  <text x="626" y="842" text-anchor="end" class="t-lbl" fill="#6639ba">HTTP removed 淘汰 / 对账 / L2 标记</text>
+  <text x="626" y="862" text-anchor="end" class="t-lbl" fill="#6639ba">仅写 L1/L2 共享池表</text>
+
+  <!-- Mooncake Master · 3FS / NoF -->
+  <rect x="580" y="916" width="880" height="64" rx="4" fill="#f3e8ff" stroke="#bf8aff" stroke-width="1.6"/>
+  <text x="1020" y="943" text-anchor="middle" class="t-h2" fill="#6639ba">Mooncake Master · 3FS / NoF</text>
+  <text x="1020" y="966" text-anchor="middle" class="t-body">共享池物理分片真值（key → 副本 → segment）· 淘汰事件发布 · 二级共享介质（3FS / NoF）</text>
+
+  <!-- 推理引擎 <-> Mooncake Master 拐角双向箭头（底边落点 x_mid = (636 + 1110) / 2 = 873 严格对称） -->
+  <polyline points="465,1049 873,1049 873,985" fill="none" stroke="#1e1e1e" stroke-width="1.7" marker-start="url(#arr-dark)" marker-end="url(#arr-dark)"/>
+  <text x="669" y="1039" text-anchor="middle" class="t-lbl" fill="#1e1e1e">put/get · 派 copy 任务 · 跨机 RDMA 读写</text>
+
+  <!-- 推理引擎（明显低于 Mooncake Master） -->
+  <rect x="60" y="1016" width="400" height="66" rx="4" fill="#fff8e1" stroke="#d4a72c" stroke-width="1.6"/>
+  <text x="260" y="1043" text-anchor="middle" class="t-h2" fill="#9a6700">推理引擎（vLLM / SGLang）</text>
+  <text x="260" y="1066" text-anchor="middle" class="t-body">本地 HBM（APC）+ 本机 DRAM · ZMQ 推送 HBM 变动</text>
 </svg>

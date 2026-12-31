@@ -20,7 +20,6 @@
 #include "kvcm_index/hotness_sketch.h"
 #include "kvcm_index/instance_directory.h"
 #include "kvcm_index/session_table.h"
-#include "kvcm_index/telemetry_table.h"
 #include "kvcm_index/types.h"
 #include "kvcm_index/zmq_subscriber.h"
 
@@ -31,7 +30,6 @@ struct QueryByHashRequest {
   std::string model_spec;
   std::vector<CandidateInput> candidates;
   bool include_fetch_segments = true;
-  bool include_telemetry = true;
   bool include_hotness = false;
   bool record_hotness = true;
   std::vector<Digest32> seq_hashes;
@@ -45,7 +43,6 @@ struct QueryByTokensRequest {
   std::string model_spec;
   std::vector<CandidateInput> candidates;
   bool include_fetch_segments = true;
-  bool include_telemetry = true;
   bool include_hotness = false;
   bool record_hotness = true;
   std::vector<int64_t> token_ids;
@@ -72,35 +69,13 @@ struct HbmEventsResult {
   uint64_t directory_epoch = 0;
 };
 
-struct TelemetryUpdateItem {
-  std::string instance_name;
-  std::string incarnation;
-  uint32_t inst_id = kEmptyInstId;
-  uint32_t waiting_prefill_tokens = 0;
-  uint32_t running_prefill_tokens = 0;
-  uint32_t running_requests = 0;
-  uint32_t waiting_requests = 0;
-  uint32_t estimated_queue_ms = 0;
-  float hbm_kv_usage_ratio = 0.0f;
-  uint32_t num_gpu_blocks = 0;
-  float dram_pool_usage_ratio = 0.0f;
-  float nic_egress_util = 0.0f;
-  uint64_t inflight_pull_bytes = 0;
-  uint64_t updated_at_ms = 0;
-};
-
-struct TelemetryUpdateResult {
-  size_t applied = 0;
-  size_t skipped_unknown = 0;
-};
-
-// Unified KVCM management-plane index engine holding:
+// Unified KVCM management-plane kv-token index Conductor holding:
 // - InstanceDirectory (separate DRAM inst_id & HBM hbm_slot_id monotonic lifecycles)
 // - per-model_spec ChunkTable (L1 DRAM + L2 3FS/NoF/local_disk) and HbmTable (L0 HBM + speculative)
 // - SessionTable (single-key session_id) + BlockRefTable (factual active-session block ref counts)
-// - InstanceTelemetryTable (lock-free COW per-instance queue/HBM/NIC metrics)
 // - HotnessSketch (fixed-memory TinyLFU frequency sketch for hot-prefix replication gating)
 // - ZmqKvEventSubscriber (native libzmq SUB ingestion for vLLM/SGLang KV Events)
+// Note: per-instance runtime load/queue/RDMA metrics live in the decoupled cluster_load module.
 class IndexEngine {
  public:
   struct ModelDefaults {
@@ -118,7 +93,6 @@ class IndexEngine {
     ModelDefaults model_defaults;
     SessionTable::Config sessions;
     BlockRefTable::Config block_refs;
-    InstanceTelemetryTable::Config telemetry;
     HotnessSketch::Config hotness;
     bool enable_background_gc = true;
     uint32_t gc_interval_ms = 50;
@@ -212,10 +186,6 @@ class IndexEngine {
                                                    bool cancel = false,
                                                    uint32_t now_sec = 0);
 
-  // Per-instance dynamic telemetry updates.
-  TelemetryUpdateResult update_telemetry(const std::vector<TelemetryUpdateItem>& items,
-                                         uint64_t now_ms = 0);
-
   // Native ZMQ KV Event subscription control.
   bool add_zmq_subscription(ZmqSubscriptionSpec spec);
   bool remove_zmq_subscription(const std::string& endpoint);
@@ -242,8 +212,6 @@ class IndexEngine {
   const SessionTable& sessions() const noexcept { return sessions_; }
   BlockRefTable& block_refs() noexcept { return block_refs_; }
   const BlockRefTable& block_refs() const noexcept { return block_refs_; }
-  InstanceTelemetryTable& telemetry() noexcept { return telemetry_; }
-  const InstanceTelemetryTable& telemetry() const noexcept { return telemetry_; }
   HotnessSketch& hotness() noexcept { return hotness_; }
   const HotnessSketch& hotness() const noexcept { return hotness_; }
 
@@ -257,7 +225,6 @@ class IndexEngine {
   InstanceDirectory directory_;
   BlockRefTable block_refs_;  // must outlive sessions_
   SessionTable sessions_;
-  InstanceTelemetryTable telemetry_;
   HotnessSketch hotness_;
   mutable std::shared_mutex models_mu_;
   ankerl::unordered_dense::map<std::string, ModelTables, StringViewHash, std::equal_to<>>

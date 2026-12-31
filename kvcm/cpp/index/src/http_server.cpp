@@ -97,11 +97,6 @@ uint32_t get_optional_u32(const json& obj, const char* key, uint32_t default_val
   return static_cast<uint32_t>(parse_strict_unsigned(obj[key], key, min_val, max_val));
 }
 
-uint64_t get_optional_u64(const json& obj, const char* key, uint64_t default_val) {
-  if (!obj.contains(key) || obj[key].is_null()) return default_val;
-  return parse_strict_unsigned(obj[key], key, 0ULL, std::numeric_limits<uint64_t>::max());
-}
-
 size_t get_optional_size(const json& obj, const char* key, size_t default_val,
                          size_t min_val = 0,
                          size_t max_val = std::numeric_limits<size_t>::max()) {
@@ -166,7 +161,6 @@ void parse_query_common(const json& body, ReqT& q) {
   }
   q.include_fetch_segments =
       get_optional_bool(body, "include_fetch_segments", true, "include_ranges");
-  q.include_telemetry = get_optional_bool(body, "include_telemetry", true);
   q.include_hotness = get_optional_bool(body, "include_hotness", false);
   q.record_hotness = get_optional_bool(body, "record_hotness", true);
   q.candidates = parse_candidates(body);
@@ -245,21 +239,6 @@ json serialize_session_view(const SessionView& sv) {
               {"directory_epoch", sv.directory_epoch}};
 }
 
-json serialize_telemetry_view(const InstanceTelemetryView& tv) {
-  return json{{"waiting_prefill_tokens", tv.waiting_prefill_tokens},
-              {"running_prefill_tokens", tv.running_prefill_tokens},
-              {"running_requests", tv.running_requests},
-              {"waiting_requests", tv.waiting_requests},
-              {"estimated_queue_ms", tv.estimated_queue_ms},
-              {"hbm_kv_usage_ratio", tv.hbm_kv_usage_ratio},
-              {"num_gpu_blocks", tv.num_gpu_blocks},
-              {"dram_pool_usage_ratio", tv.dram_pool_usage_ratio},
-              {"nic_egress_util", tv.nic_egress_util},
-              {"inflight_pull_bytes", tv.inflight_pull_bytes},
-              {"updated_at_ms", tv.updated_at_ms},
-              {"stale", tv.stale}};
-}
-
 json serialize_query_result(const QueryResult& qr) {
   json cands = json::array();
   for (const auto& c : qr.candidates) {
@@ -276,9 +255,6 @@ json serialize_query_result(const QueryResult& qr) {
                   {"local_dram_prefix_tokens", c.local_dram_prefix_tokens},
                   {"fillable_prefix_tokens", c.fillable_prefix_tokens},
                   {"fetch_segments", std::move(segs)}};
-    if (c.telemetry.has_value() && c.telemetry->found) {
-      cand_obj["telemetry"] = serialize_telemetry_view(*c.telemetry);
-    }
     cands.push_back(std::move(cand_obj));
   }
   json out{{"decision_id", qr.decision_id},
@@ -387,7 +363,6 @@ void IndexHttpServer::register_routes() {
                {"session_gc_sweeps", st.session_gc_sweeps},
                {"session_gc_evicted", st.session_gc_evicted},
                {"referenced_blocks", st.referenced_blocks},
-               {"telemetry_instances", st.telemetry_instances},
                {"hotness_sketch_bytes", st.hotness_sketch_bytes},
                {"hotness_decays", st.hotness_decays},
                {"zmq_subscriptions", st.zmq_subscriptions},
@@ -434,38 +409,6 @@ void IndexHttpServer::register_routes() {
                 {"inst_id", r.inst_id},
                 {"hbm_slot_id", r.hbm_slot_id},
                 {"directory_epoch", r.directory_epoch}};
-  });
-
-  post_json(srv, "/instances/telemetry", [this](const json& body) {
-    std::vector<TelemetryUpdateItem> items;
-    auto parse_one = [](const json& obj) -> TelemetryUpdateItem {
-      if (!obj.is_object()) throw std::invalid_argument("telemetry item must be an object");
-      TelemetryUpdateItem it;
-      it.instance_name = get_instance_name(obj);
-      it.incarnation = get_incarnation(obj);
-      it.inst_id = get_optional_u32(obj, "inst_id", kEmptyInstId);
-      it.waiting_prefill_tokens = get_optional_u32(obj, "waiting_prefill_tokens", 0U);
-      it.running_prefill_tokens = get_optional_u32(obj, "running_prefill_tokens", 0U);
-      it.running_requests = get_optional_u32(obj, "running_requests", 0U);
-      it.waiting_requests = get_optional_u32(obj, "waiting_requests", 0U);
-      it.estimated_queue_ms = get_optional_u32(obj, "estimated_queue_ms", 0U);
-      it.hbm_kv_usage_ratio = get_optional_float(obj, "hbm_kv_usage_ratio", 0.0f, 0.0, 1.0);
-      it.num_gpu_blocks = get_optional_u32(obj, "num_gpu_blocks", 0U);
-      it.dram_pool_usage_ratio = get_optional_float(obj, "dram_pool_usage_ratio", 0.0f, 0.0, 1.0);
-      it.nic_egress_util = get_optional_float(obj, "nic_egress_util", 0.0f, 0.0, 1.0);
-      it.inflight_pull_bytes = get_optional_u64(obj, "inflight_pull_bytes", 0ULL);
-      it.updated_at_ms = get_optional_u64(obj, "updated_at_ms", 0ULL);
-      return it;
-    };
-    if (body.contains("items")) {
-      if (!body["items"].is_array()) throw std::invalid_argument("items must be an array");
-      items.reserve(body["items"].size());
-      for (const auto& elem : body["items"]) items.push_back(parse_one(elem));
-    } else {
-      items.push_back(parse_one(body));
-    }
-    const auto r = engine_.update_telemetry(items);
-    return json{{"applied", r.applied}, {"skipped_unknown", r.skipped_unknown}};
   });
 
   post_json(srv, "/models/register", [this](const json& body) {

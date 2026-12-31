@@ -79,7 +79,6 @@ void print_usage(const char* prog) {
       << "  --session-ttl <sec>           SessionTable default TTL seconds >= 1 (default: 3600)\n"
       << "  --ref-shards <pow2>           BlockRefTable shards, pow2 in [1,4096] (default: 64)\n"
       << "  --replaced-blacklist-ttl <s > Superseded incarnation blacklist TTL sec, 0=disabled (default: 300)\n"
-      << "  --telemetry-stale-ms <ms>     Telemetry staleness threshold ms (default: 5000)\n"
       << "  --hotness-bytes <bytes>       Fixed HotnessSketch byte budget >= 64 (default: 8388608)\n"
       << "  --hotness-halflife <sec>      HotnessSketch half-life decay interval sec, 0=disabled (default: 300)\n"
       << "  --zmq-sub <ep|model|inst[|t]> Add static ZMQ KV Event subscription (repeatable)\n"
@@ -158,9 +157,6 @@ int main(int argc, char** argv) {
       } else if (arg == "--replaced-blacklist-ttl") {
         eng_cfg.directory.replaced_blacklist_ttl_sec = static_cast<uint32_t>(
             parse_u64_arg(arg, need_val(arg), 0, std::numeric_limits<uint32_t>::max()));
-      } else if (arg == "--telemetry-stale-ms") {
-        eng_cfg.telemetry.stale_ttl_ms = parse_u64_arg(
-            arg, need_val(arg), 0, std::numeric_limits<uint64_t>::max());
       } else if (arg == "--hotness-bytes") {
         eng_cfg.hotness.size_bytes = static_cast<size_t>(
             parse_u64_arg(arg, need_val(arg), 64, std::numeric_limits<size_t>::max()));

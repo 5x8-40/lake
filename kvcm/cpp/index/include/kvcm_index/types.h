@@ -28,7 +28,6 @@ constexpr size_t kMaxInstanceNameLen = 256;
 constexpr size_t kMaxSessionPrefixHashes = 4096;
 constexpr uint32_t kDefaultSpeculativeTtlSec = 2;
 constexpr uint32_t kMaxSpeculativeTtlSec = 300;
-constexpr uint64_t kDefaultTelemetryStaleMs = 5000;
 constexpr size_t kDefaultHotnessSketchBytes = 8 * 1024 * 1024;  // 8 MiB fixed
 constexpr uint32_t kDefaultHotnessHalflifeSec = 300;
 
@@ -209,38 +208,6 @@ struct FetchSegment {
   uint8_t media = kMediaNone;
 };
 
-struct InstanceTelemetryRecord {
-  uint32_t inst_id = kEmptyInstId;
-  std::string instance_name;
-  uint32_t waiting_prefill_tokens = 0;
-  uint32_t running_prefill_tokens = 0;
-  uint32_t running_requests = 0;
-  uint32_t waiting_requests = 0;
-  uint32_t estimated_queue_ms = 0;
-  float hbm_kv_usage_ratio = 0.0f;
-  uint32_t num_gpu_blocks = 0;
-  float dram_pool_usage_ratio = 0.0f;
-  float nic_egress_util = 0.0f;
-  uint64_t inflight_pull_bytes = 0;
-  uint64_t updated_at_ms = 0;
-};
-
-struct InstanceTelemetryView {
-  bool found = false;
-  bool stale = false;
-  uint32_t waiting_prefill_tokens = 0;
-  uint32_t running_prefill_tokens = 0;
-  uint32_t running_requests = 0;
-  uint32_t waiting_requests = 0;
-  uint32_t estimated_queue_ms = 0;
-  float hbm_kv_usage_ratio = 0.0f;
-  uint32_t num_gpu_blocks = 0;
-  float dram_pool_usage_ratio = 0.0f;
-  float nic_egress_util = 0.0f;
-  uint64_t inflight_pull_bytes = 0;
-  uint64_t updated_at_ms = 0;
-};
-
 struct PrefixHotnessView {
   uint8_t max_score = 0;   // 0..15 decayed frequency
   float avg_score = 0.0f;
@@ -257,7 +224,6 @@ struct CandidateQueryResult {
   uint64_t local_dram_prefix_tokens = 0;
   uint64_t fillable_prefix_tokens = 0;
   std::vector<FetchSegment> fetch_segments;
-  std::optional<InstanceTelemetryView> telemetry;
 };
 
 struct SessionRecord {
@@ -376,7 +342,6 @@ struct EngineStats {
   uint64_t session_gc_sweeps = 0;
   uint64_t session_gc_evicted = 0;
   uint64_t referenced_blocks = 0;
-  uint64_t telemetry_instances = 0;
   uint64_t hotness_sketch_bytes = 0;
   uint64_t hotness_decays = 0;
   uint64_t zmq_subscriptions = 0;

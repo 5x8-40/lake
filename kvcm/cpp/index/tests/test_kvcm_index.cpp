@@ -20,7 +20,6 @@
 #include "kvcm_index/hotness_sketch.h"
 #include "kvcm_index/http_server.h"
 #include "kvcm_index/index_engine.h"
-#include "kvcm_index/telemetry_table.h"
 #include "kvcm_index/zmq_subscriber.h"
 #include "nlohmann/json.hpp"
 
@@ -393,6 +392,30 @@ void test_hbm_table_dual_channel_isolation_and_speculative() {
   EXPECT_EQ(qr_exp.candidates[0].hbm_prefix_tokens, 256U);
   EXPECT_EQ(qr_exp.candidates[0].speculative_hbm_prefix_tokens, 256U);
 
+  // Speculative -> confirmed promotion via HBM stored event clears speculative bit cleanly.
+  eng.apply_hbm_speculative("qwen-3tier", "gpu-a", "inc-1", {d[2]}, 2, false, 1003);
+  EXPECT_EQ(eng.query_by_hash(q, 1003).candidates[0].speculative_hbm_prefix_tokens, 384U);
+  EXPECT_TRUE(eng.find_hbm_table("qwen-3tier")->stats().speculative_chunks >= 1U);
+  {
+    HbmEventsInput ev_promote;
+    ev_promote.model_spec = "qwen-3tier";
+    ev_promote.instance_name = "gpu-a";
+    ev_promote.incarnation = "inc-1";
+    ev_promote.stored = {d[2]};
+    eng.apply_hbm_events(ev_promote, 1003);
+  }
+  EXPECT_EQ(eng.query_by_hash(q, 1003).candidates[0].hbm_prefix_tokens, 384U);
+  EXPECT_EQ(eng.find_hbm_table("qwen-3tier")->stats().speculative_chunks, 0U);
+  // Remove d[2] back so subsequent dual-channel assertions see d[0..1] confirmed on gpu-a.
+  {
+    HbmEventsInput ev_rm;
+    ev_rm.model_spec = "qwen-3tier";
+    ev_rm.instance_name = "gpu-a";
+    ev_rm.incarnation = "inc-1";
+    ev_rm.removed = {d[2]};
+    eng.apply_hbm_events(ev_rm, 1003);
+  }
+
   // Strict Dual-Channel Isolation check #1:
   // Mooncake batch_remove_pool(d[0]) defaults to clear_media=kMediaNone, leaves HbmTable UNTOUCHED!
   eng.batch_remove_pool("qwen-3tier", {d[0]}, 0, 1003);
@@ -478,12 +501,11 @@ void test_hbm_table_dual_channel_isolation_and_speculative() {
   EXPECT_TRUE(eng.stats().hbm_gc_shrunk_overflows >= 1U);
 }
 
-void test_telemetry_and_hotness_sketch() {
+void test_hotness_sketch_and_replication_signal() {
   IndexEngine::Config cfg;
   cfg.enable_background_gc = false;
-  cfg.telemetry.stale_ttl_ms = 15;
   cfg.hotness.size_bytes = 65536;
-  cfg.hotness.halflife_sec = 60;
+  cfg.hotness.halflife_sec = 300;
   IndexEngine eng(cfg);
 
   eng.register_instance("p0", "inc-1");
@@ -492,61 +514,31 @@ void test_telemetry_and_hotness_sketch() {
   const Digest32 d1 = make_digest(5501);
   eng.batch_mark_ready("qwen", "p0", "inc-1", 0, {d0, d1});
 
-  // Update telemetry for p0 (timestamp=1ms -> will be stale after 25ms) and p1 (fresh).
-  std::this_thread::sleep_for(std::chrono::milliseconds(25));
-  TelemetryUpdateItem t0;
-  t0.instance_name = "p0";
-  t0.incarnation = "inc-1";
-  t0.waiting_prefill_tokens = 16384;
-  t0.estimated_queue_ms = 180;
-  t0.hbm_kv_usage_ratio = 0.85f;
-  t0.nic_egress_util = 0.92f;
-  t0.updated_at_ms = 1;
-
-  TelemetryUpdateItem t1;
-  t1.instance_name = "p1";
-  t1.incarnation = "inc-1";
-  t1.waiting_prefill_tokens = 0;
-  t1.estimated_queue_ms = 2;
-  t1.hbm_kv_usage_ratio = 0.20f;
-  t1.nic_egress_util = 0.15f;
-  t1.updated_at_ms = monotonic_now_ms() + 10000;  // strictly fresh during query
-
-  auto tu = eng.update_telemetry({t0, t1}, monotonic_now_ms());
-  EXPECT_EQ(tu.applied, 2U);
-  EXPECT_EQ(tu.skipped_unknown, 0U);
-
   QueryByHashRequest q;
   q.model_spec = "qwen";
   q.seq_hashes = {d0, d1};
   q.candidates = {{"p0", "inc-1"}, {"p1", "inc-1"}};
-  q.include_telemetry = true;
   q.include_hotness = true;
   q.record_hotness = true;
 
-  for (int i = 0; i < 6; ++i) (void)eng.query_by_hash(q);
-  auto qr = eng.query_by_hash(q);
-  EXPECT_TRUE(qr.candidates[0].telemetry.has_value());
-  EXPECT_TRUE(qr.candidates[0].telemetry->found);
-  EXPECT_EQ(qr.candidates[0].telemetry->waiting_prefill_tokens, 16384U);
-  EXPECT_TRUE(qr.candidates[0].telemetry->stale);  // 10000ms is older than 5000ms
-  EXPECT_TRUE(qr.candidates[1].telemetry.has_value());
-  EXPECT_TRUE(!qr.candidates[1].telemetry->stale);
-  EXPECT_EQ(qr.candidates[1].telemetry->waiting_prefill_tokens, 0U);
+  for (int i = 0; i < 6; ++i) (void)eng.query_by_hash(q, 100);
+  auto qr = eng.query_by_hash(q, 100);
 
   // Prefix hotness reflects >=7 hits and hottest_block_pool_replicas == 1 (only on p0!).
   EXPECT_TRUE(qr.prefix_hotness.has_value());
   EXPECT_TRUE(qr.prefix_hotness->max_score >= 7U);
   EXPECT_EQ(qr.prefix_hotness->hottest_block_pool_replicas, 1U);
 
-  // Saturating at 15 and half-life decay halves scores cleanly.
-  for (int i = 0; i < 20; ++i) (void)eng.query_by_hash(q);
+  // Saturating at 15 and 300s periodic half-life decay via GC halves scores cleanly.
+  for (int i = 0; i < 20; ++i) (void)eng.query_by_hash(q, 100);
   q.record_hotness = false;
-  auto qr_sat = eng.query_by_hash(q);
+  auto qr_sat = eng.query_by_hash(q, 100);
   EXPECT_EQ(qr_sat.prefix_hotness->max_score, 15U);
 
-  eng.hotness().decay_all();
-  auto qr_dec = eng.query_by_hash(q);
+  // Initialize GC decay baseline at t=100, then advance +300s to trigger automatic half-life decay.
+  eng.run_gc_step(64, 100);
+  eng.run_gc_step(64, 400);
+  auto qr_dec = eng.query_by_hash(q, 400);
   EXPECT_EQ(qr_dec.prefix_hotness->max_score, 7U);
   EXPECT_EQ(eng.stats().hotness_decays, 1U);
 
@@ -570,11 +562,6 @@ void test_telemetry_and_hotness_sketch() {
   q_hbm.record_hotness = true;
   for (int i = 0; i < 5; ++i) (void)eng.query_by_hash(q_hbm);
   EXPECT_EQ(eng.hotness().estimate(StringViewHash{}("qwen"), d_hbm_only), 0U);
-
-  // Unregister p0 -> GC prunes dead telemetry.
-  eng.unregister_instance("p0", "inc-1");
-  eng.run_gc_step(64);
-  EXPECT_EQ(eng.stats().telemetry_instances, 1U);
 }
 
 void test_zmq_protocol_decoder_and_e2e_pub_sub() {
@@ -836,12 +823,10 @@ void test_http_api_3tier_and_sessions_end_to_end() {
                          .dump(),
                      "application/json")->status, 200);
 
-  // Push telemetry.
-  auto r_tel = cli.Post("/instances/telemetry",
-                        R"({"items":[{"instance_name":"inst-a","incarnation":"inc-1","waiting_prefill_tokens":512,"estimated_queue_ms":12,"hbm_kv_usage_ratio":0.4,"nic_egress_util":0.2}]})",
-                        "application/json");
-  EXPECT_TRUE(r_tel && r_tel->status == 200);
-  EXPECT_EQ(json::parse(r_tel->body)["applied"].get<size_t>(), 1U);
+  // Decoupled InstanceLoadTable boundary: /instances/telemetry MUST NOT exist in Conductor (404).
+  auto r_tel_gone = cli.Post("/instances/telemetry", R"({"instance_name":"inst-a"})",
+                             "application/json");
+  EXPECT_TRUE(r_tel_gone && r_tel_gone->status == 404);
 
   // Upsert session + verify /blocks/ref_counts (and zero_ref fields are gone!).
   auto r_up = cli.Post("/sessions/upsert",
@@ -867,13 +852,12 @@ void test_http_api_3tier_and_sessions_end_to_end() {
   EXPECT_TRUE(r_rc && r_rc->status == 200);
   EXPECT_EQ(json::parse(r_rc->body)["ref_counts"][0].get<uint32_t>(), 1U);
 
-  // Joint /query with session + telemetry + hotness + fetch_segments.
+  // Joint /query with session + hotness + fetch_segments (no telemetry field in Conductor).
   auto r_q = cli.Post("/query",
                       json{{"decision_id", "dec-1"},
                            {"model_spec", "qwen-128"},
                            {"session_id", "s-1"},
                            {"include_fetch_segments", true},
-                           {"include_telemetry", true},
                            {"include_hotness", true},
                            {"candidates",
                             {{{"instance_name", "inst-a"}, {"incarnation", "inc-1"}},
@@ -895,8 +879,7 @@ void test_http_api_3tier_and_sessions_end_to_end() {
   EXPECT_EQ(qj["candidates"][1]["fetch_segments"].size(), 1U);
   EXPECT_EQ(qj["candidates"][1]["fetch_segments"][0]["source"].get<std::string>(),
             std::string("local_dram"));
-  EXPECT_TRUE(qj["candidates"][0].contains("telemetry"));
-  EXPECT_EQ(qj["candidates"][0]["telemetry"]["waiting_prefill_tokens"].get<uint64_t>(), 512U);
+  EXPECT_TRUE(!qj["candidates"][0].contains("telemetry"));
   EXPECT_TRUE(qj.contains("session"));
   EXPECT_TRUE(qj["session"]["found"].get<bool>());
   EXPECT_TRUE(qj.contains("prefix_hotness"));
@@ -907,14 +890,14 @@ void test_http_api_3tier_and_sessions_end_to_end() {
   auto r_subs = cli.Get("/hbm/subscriptions");
   EXPECT_TRUE(r_subs && r_subs->status == 200);
 
-  // /stats has clean upgraded schema (no zero_ref_*, has hbm_*, zmq_*, service_boot_id, telemetry, hotness).
+  // /stats has clean schema (no zero_ref_*, no telemetry_instances, has hbm_*, zmq_*, boot_id, hotness).
   auto r_st = cli.Get("/stats");
   EXPECT_TRUE(r_st && r_st->status == 200);
   const auto stj = json::parse(r_st->body);
   EXPECT_TRUE(!stj.contains("zero_ref_queue_size"));
+  EXPECT_TRUE(!stj.contains("telemetry_instances"));
   EXPECT_EQ(stj["service_boot_id"].get<std::string>(), eng.service_boot_id());
   EXPECT_EQ(stj["hbm_total_chunks"].get<uint64_t>(), 2U);
-  EXPECT_EQ(stj["telemetry_instances"].get<uint64_t>(), 1U);
   EXPECT_TRUE(stj.contains("hbm_gc_shrunk_overflows"));
   EXPECT_TRUE(stj.contains("zmq_subscriptions"));
   EXPECT_TRUE(stj.contains("zmq_msgs_received"));
@@ -967,8 +950,8 @@ void test_http_api_3tier_and_sessions_end_to_end() {
   // Validation 400 checks.
   EXPECT_EQ(cli.Post("/hbm/events", R"({"model_spec":"qwen-128"})", "application/json")->status,
             400);
-  EXPECT_EQ(cli.Post("/instances/telemetry",
-                     R"({"instance_name":"inst-a","hbm_kv_usage_ratio":1.5})",
+  EXPECT_EQ(cli.Post("/sessions/upsert",
+                     R"({"session_id":"bad-s","reuse_prob":1.5})",
                      "application/json")->status,
             400);
 
@@ -1003,13 +986,12 @@ void test_concurrent_stress_3tier_tsan() {
   std::atomic<uint64_t> invariant_violations{0};
 
   std::vector<std::thread> ths;
-  // 4 reader threads querying all 3 tiers + session + telemetry + hotness.
+  // 4 reader threads querying all 3 tiers + session + hotness.
   for (int t = 0; t < 4; ++t) {
     ths.emplace_back([&, t]() {
       QueryByHashRequest req;
       req.model_spec = "stress";
       req.include_fetch_segments = (t % 2 == 0);
-      req.include_telemetry = true;
       req.include_hotness = true;
       req.seq_hashes.assign(keys.begin(), keys.begin() + 32);
       for (int i = 0; i < 8; ++i) req.candidates.push_back({prefixed_id("node-", i), ""});
@@ -1030,7 +1012,7 @@ void test_concurrent_stress_3tier_tsan() {
     });
   }
 
-  // 2 Mooncake DRAM/Pool + Telemetry writer threads.
+  // 2 Mooncake DRAM/Pool writer threads.
   for (int w = 0; w < 2; ++w) {
     ths.emplace_back([&, w]() {
       uint64_t iter = 0;
@@ -1041,13 +1023,6 @@ void test_concurrent_stress_3tier_tsan() {
         const std::string name = prefixed_id("node-", (iter + static_cast<uint64_t>(w)) % kNumInst);
         eng.batch_mark_ready("stress", name, "", 0, batch);
         if (iter % 7 == 0) eng.batch_remove_pool("stress", batch, 0, 0, kMediaNone);
-        if (iter % 5 == 0) {
-          TelemetryUpdateItem ti;
-          ti.instance_name = name;
-          ti.waiting_prefill_tokens = iter * 16;
-          ti.nic_egress_util = 0.5f;
-          eng.update_telemetry({ti});
-        }
         ++iter;
       }
     });
@@ -1178,6 +1153,39 @@ void test_session_block_ref_invariants() {
   eng.delete_session("s1", 107);
   eng.delete_session("s2", 107);
   EXPECT_EQ(eng.stats().referenced_blocks, 0U);
+
+  // Verify affinity liveness check + ETA/reuse_prob round-trip + TTL-expiry GC ref release!
+  eng.register_instance("aff-0", "inc-1");
+  {
+    SessionTable::UpsertInput in;
+    in.session_id = "s-ttl";
+    in.model_spec = "qwen3";
+    in.last_instance_name = "aff-0";
+    in.state = SessionState::kPaused;
+    in.eta_ms = 750;
+    in.reuse_prob = 0.75f;
+    in.ttl_sec = 10;
+    in.prefix_hashes = {b0, b3};
+    auto r = eng.upsert_session(std::move(in), 200);
+    EXPECT_TRUE(r.stored && r.last_instance_live);
+  }
+  {
+    auto sg = eng.get_session("s-ttl", 205);
+    EXPECT_TRUE(sg.record.has_value() && sg.last_instance_live);
+    EXPECT_EQ(sg.record->eta_ms, 750U);
+    EXPECT_EQ(static_cast<uint32_t>(sg.record->state),
+              static_cast<uint32_t>(SessionState::kPaused));
+  }
+  // Unregister aff-0 -> affinity liveness immediately flips false while session & refs survive.
+  eng.unregister_instance("aff-0", "inc-1");
+  EXPECT_TRUE(!eng.get_session("s-ttl", 206).last_instance_live);
+  EXPECT_EQ(eng.get_block_ref_counts("qwen3", {b0, b3})[0], 1U);
+
+  // Advance past TTL=10s and sweep all 4 session shards -> GC evicts s-ttl & releases refs to 0!
+  for (int i = 0; i < 8; ++i) eng.run_gc_step(64, 215);
+  EXPECT_EQ(eng.stats().active_sessions, 0U);
+  EXPECT_EQ(eng.stats().referenced_blocks, 0U);
+  EXPECT_EQ(eng.get_block_ref_counts("qwen3", {b0, b3})[0], 0U);
 }
 
 }  // namespace
@@ -1194,7 +1202,7 @@ int main() {
        test_instance_directory_boot_id_flap_reconnect_and_blacklist},
       {"hbm_table_dual_channel_isolation_and_speculative",
        test_hbm_table_dual_channel_isolation_and_speculative},
-      {"telemetry_and_hotness_sketch", test_telemetry_and_hotness_sketch},
+      {"hotness_sketch_and_replication_signal", test_hotness_sketch_and_replication_signal},
       {"zmq_protocol_decoder_and_e2e_pub_sub", test_zmq_protocol_decoder_and_e2e_pub_sub},
       {"http_api_3tier_and_sessions_end_to_end", test_http_api_3tier_and_sessions_end_to_end},
       {"session_block_ref_invariants", test_session_block_ref_invariants},
