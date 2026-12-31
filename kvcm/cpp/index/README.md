@@ -9,7 +9,7 @@
 | `include/kvcm_index/types.h` | `Digest32`、数字枚举（`PoolState`、`MediaMask`、`SessionState` 0..6）、`ClockRef`（`mutable std::atomic<uint8_t>`）、`ModelSpecConfig`、会话与块引用计数结构体 |
 | `include/kvcm_index/instance_directory.h`、`src/instance_directory.cpp` | `InstanceDirectory`（写锁复制只读快照原子替换、线程本地缓存、滑窗位图、下线实例黑名单过期清理与最大实例编号高水位持久化） |
 | `include/kvcm_index/chunk_table.h`、`src/chunk_table.cpp` | 32 B `ChunkRow`（4 槽内联 + `unique_ptr<vector<uint32_t>>` 溢出回缩）、256 分桶哈希表、Clock 淘汰、负缓存保护与后台轮转清理 |
-| `include/kvcm_index/block_ref_table.h`、`src/block_ref_table.cpp` | 同级独立 `BlockRefTable`（64 分桶 `(model_spec, chunk_hash) -> uint32_t ref_count`，冷块零内存、归零即删、有界零引用 Hint 队列与消费端二次复核） |
+| `include/kvcm_index/block_ref_table.h`、`src/block_ref_table.cpp` | 独立核心索引表 `BlockRefTable`（64 分桶 `(model_spec, chunk_hash) -> uint32_t ref_count`，归零清计数（冷块 0 B）· 发回收 Hint，配以有界零引用 Hint 队列与消费端二次复核） |
 | `include/kvcm_index/session_table.h`、`src/session_table.cpp` | 同级独立 `SessionTable`（64 分桶、纯单键 `session_id` 透明查找、核心 7 项 + D8 `state`/`eta_ms`/`reuse_prob`、支持 `merge_prefix=false` 覆盖精确 diff 与 `merge_prefix=true` 仅对 `prefix_hashes` 并集追加且标量字段全量 upsert 语义、TTL 与 `ttl_sec=0` 零泄漏、Clock 淘汰与原子游标无写锁干净桶 GC） |
 | `include/kvcm_index/hasher.h`、`src/hasher.cpp` | `VllmChainHasher`（vLLM 0.30.0 `pickle protocol 5` + OpenSSL EVP SHA-256） |
 | `include/kvcm_index/index_engine.h`、`src/index_engine.cpp` | `IndexEngine`（内置 `model_spec -> ChunkTable` 映射、块与会话联合查询引擎、批量写删、会话 CRUD、零引用 Hint 队列消费与统一后台 GC 调度） |

@@ -159,7 +159,7 @@
   <text x="1006" y="694" font-family="Excalifont, Xiaolai, sans-serif, Segoe UI Emoji" font-size="14.8px" fill="#1e1e1e" text-anchor="start">Key：(model_spec, chunk_hash)</text>
   <text x="1006" y="722" font-family="Excalifont, Xiaolai, sans-serif, Segoe UI Emoji" font-size="14.8px" fill="#1e1e1e" text-anchor="start">Val：ref_count (&gt;= 1)</text>
   <text x="1006" y="748" font-family="Excalifont, Xiaolai, sans-serif, Segoe UI Emoji" font-size="13.8px" fill="#57606a" text-anchor="start">      + 有界零引用 Hint 队列</text>
-  <text x="1168" y="790" font-family="Excalifont, Xiaolai, sans-serif, Segoe UI Emoji" font-size="14px" fill="#cf222e" text-anchor="middle">64 分片 · 归零即删（冷块 0 B）· 消费复核</text>
+  <text x="1168" y="790" font-family="Excalifont, Xiaolai, sans-serif, Segoe UI Emoji" font-size="13.5px" fill="#cf222e" text-anchor="middle">64 分片 · 归零清计数（冷块 0 B）· 发回收 Hint</text>
   <g stroke-linecap="round" stroke-linejoin="round">
   <path d="M65.99 858.10 L1366.56 857.67 L1365.67 904.35 L65.97 903.74 Z" stroke="none" fill="#fff6f5"/>
   <path d="M65.87 857.76 C475.64 859.31, 938.99 858.86, 1365.54 858.18 M1366.18 857.94 C1365.86 872.58, 1365.92 888.58, 1366.18 904.04 M1365.33 903.84 C1016.78 904.62, 443.38 904.23, 66.49 904.69 M65.97 903.96 C65.67 889.73, 65.65 872.89, 65.86 857.96" stroke="#f5a3a3" stroke-width="1.8" fill="none" stroke-dasharray="8 10"/>
