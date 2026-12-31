@@ -58,3 +58,12 @@
 [submodule "3rdparty/deepinfer"]
 	path = 3rdparty/deepinfer
 	url = https://github.com/deepseek-ai/DeepInfer.git
+[submodule "kvcm/cpp/index/third_party/unordered_dense"]
+	path = kvcm/cpp/index/third_party/unordered_dense
+	url = https://github.com/martinus/unordered_dense.git
+[submodule "kvcm/cpp/index/third_party/cpp-httplib"]
+	path = kvcm/cpp/index/third_party/cpp-httplib
+	url = https://github.com/yhirose/cpp-httplib.git
+[submodule "kvcm/cpp/index/third_party/json"]
+	path = kvcm/cpp/index/third_party/json
+	url = https://github.com/nlohmann/json.git

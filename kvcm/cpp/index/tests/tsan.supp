@@ -1,0 +1,6 @@
+# System libzmq.so uses an internal lock-free ypipe_t SPSC queue between its
+# background I/O thread (ZMQbg/IO/0) and socket consumer threads. Because the
+# distro libzmq shared library is not compiled with -fsanitize=thread, TSan
+# intercepts libc recv() and memcpy() without seeing libzmq's internal atomic
+# acquire/release handoff. Scope strictly to libzmq.so frames only.
+called_from_lib:libzmq.so
