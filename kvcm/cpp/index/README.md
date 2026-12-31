@@ -1,6 +1,6 @@
 # KVCM 共享池管理面 C++ 统一索引（`kvcm/cpp/index`）
 
-面向 KVT 管理面决策与 Router 选路的内存统一索引服务（C++20 实现），以同级独立表维护实例目录、模型规格映射（`model_spec`）、逻辑块状态表（32 B `ChunkRow`）、会话状态表（`SessionTable`，纯单键 `session_id`）与块引用计数表（`BlockRefTable`），负责回答候选实例在共享池中的逻辑块命中长度、缺失块区间、可选会话亲和与 D8 主动生命周期快照，并在 `compact`、会话结束或 TTL 到期时精确产出零引用可回收提示（Hint）。详细设计见 [`../../design/D8c-shared-pool-index.md`](../../design/D8c-shared-pool-index.md)。
+面向 KVT 管理面决策与 Router 选路的内存统一索引服务（C++20 实现），内部采用 **2+3 结构**（2 个轻量元数据：`模型规格映射`、`实例目录`；3 张核心索引表：逻辑块状态表 `ChunkTable` 32 B/行、纯单键会话状态表 `SessionTable` 与块引用计数表 `BlockRefTable`），负责回答候选实例在共享池中的逻辑块命中长度、缺失块区间、可选会话亲和与 D8 主动生命周期快照，并在 `compact`、会话结束或 TTL 到期时精确产出零引用可回收提示（Hint）。详细设计见 [`../../design/D8c-shared-pool-index.md`](../../design/D8c-shared-pool-index.md)。
 
 ## 代码结构
 
