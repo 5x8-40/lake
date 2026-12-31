@@ -80,13 +80,14 @@ enum class SessionState : uint8_t {
 constexpr uint32_t kMaxSessionState = static_cast<uint32_t>(SessionState::kMigrating);
 
 enum class FetchSegmentSource : uint8_t {
-  kRemoteDram = 0,
-  k3fs = 1,
-  kNof = 2,
-  kLocalDisk = 3,
-  kSecondaryMedia = 4,
-  kMissing = 5,
-  kUnknown = 6,
+  kLocalDram = 0,
+  kRemoteDram = 1,
+  k3fs = 2,
+  kNof = 3,
+  kLocalDisk = 4,
+  kSecondaryMedia = 5,
+  kMissing = 6,
+  kUnknown = 7,
 };
 
 enum class CandidateStatus : uint8_t {
@@ -97,6 +98,7 @@ enum class CandidateStatus : uint8_t {
 
 inline const char* to_string(FetchSegmentSource s) noexcept {
   switch (s) {
+    case FetchSegmentSource::kLocalDram: return "local_dram";
     case FetchSegmentSource::kRemoteDram: return "remote_dram";
     case FetchSegmentSource::k3fs: return "3fs";
     case FetchSegmentSource::kNof: return "nof";
@@ -377,6 +379,14 @@ struct EngineStats {
   uint64_t telemetry_instances = 0;
   uint64_t hotness_sketch_bytes = 0;
   uint64_t hotness_decays = 0;
+  uint64_t zmq_subscriptions = 0;
+  uint64_t zmq_msgs_received = 0;
+  uint64_t zmq_blocks_stored = 0;
+  uint64_t zmq_blocks_removed = 0;
+  uint64_t zmq_all_cleared = 0;
+  uint64_t zmq_seq_gaps = 0;
+  uint64_t zmq_publisher_restarts = 0;
+  uint64_t zmq_decode_errors = 0;
   uint64_t rss_bytes = 0;
   uint64_t vm_size_bytes = 0;
   std::vector<TableStats> per_model;

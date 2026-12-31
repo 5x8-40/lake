@@ -137,10 +137,26 @@ class QueryEvaluator {
       }
     }
 
+    // Record hotness only for pool-facing reads (block is present in DRAM pool and not
+    // already absorbed in confirmed HBM by every live candidate), matching pool-hotspot semantics.
     if (record_hotness_ || include_hotness_) {
-      const uint8_t score = record_hotness_
+      bool any_ok_cand = false;
+      bool any_ok_hbm_miss = false;
+      for (size_t i = 0; i < n; ++i) {
+        if (!states_[i].ok) continue;
+        any_ok_cand = true;
+        if (hbm_conf[i] == 0) {
+          any_ok_hbm_miss = true;
+          break;
+        }
+      }
+      const bool is_pool_facing_hit =
+          (pool_probe.pool_state == PoolState::kPresent) && (!any_ok_cand || any_ok_hbm_miss);
+      const uint8_t score = (record_hotness_ && is_pool_facing_hit)
                                 ? hotness_sketch_.record_hit(model_hash_, digest)
-                                : hotness_sketch_.estimate(model_hash_, digest);
+                                : (include_hotness_
+                                       ? hotness_sketch_.estimate(model_hash_, digest)
+                                       : uint8_t{0});
       if (include_hotness_) {
         ++probed_blocks_;
         score_sum_ += score;
@@ -191,12 +207,19 @@ class QueryEvaluator {
         st.active_local_dram = false;
       }
 
-      const bool in_local_tier = (hbm_conf[i] != 0) || (dram_hits[i] != 0);
+      const bool in_hbm = (hbm_conf[i] != 0);
+      const bool in_local_dram = (dram_hits[i] != 0);
       const bool in_remote_dram = (pool_probe.pool_state == PoolState::kPresent);
       const bool in_secondary_media = (pool_probe.media != kMediaNone);
 
-      if (in_local_tier) {
+      if (in_hbm) {
         if (st.active_fillable) ++st.fillable_blocks;
+      } else if (in_local_dram) {
+        if (st.active_fillable) ++st.fillable_blocks;
+        if (include_fetch_segments_) {
+          append_fetch_segment(result_.candidates[i].fetch_segments, block_idx,
+                               FetchSegmentSource::kLocalDram, pool_probe.media);
+        }
       } else if (in_remote_dram) {
         if (st.active_fillable) ++st.fillable_blocks;
         if (include_fetch_segments_) {
@@ -750,10 +773,14 @@ TelemetryUpdateResult IndexEngine::update_telemetry(
 
 bool IndexEngine::add_zmq_subscription(ZmqSubscriptionSpec spec) {
   if (!zmq_subscriber_) return false;
+  auto mt = find_model_tables(spec.model_spec);
   if (spec.default_block_size == 0) {
-    auto mt = find_model_tables(spec.model_spec);
     spec.default_block_size =
         mt.pool ? mt.pool->config().block_size : cfg_.model_defaults.block_size;
+  }
+  if (spec.hash_seed.empty()) {
+    spec.hash_seed =
+        mt.pool ? mt.pool->config().hash_seed : cfg_.model_defaults.hash_seed;
   }
   return zmq_subscriber_->add_subscription(std::move(spec));
 }
@@ -868,6 +895,7 @@ EngineStats IndexEngine::stats() const {
     out.hbm_clock_evictions += hs.clock_evictions;
     out.hbm_gc_sweeps += hs.gc_sweeps;
     out.hbm_gc_pruned_slot_refs += hs.gc_pruned_slot_refs;
+    out.hbm_gc_shrunk_overflows += hs.gc_shrunk_overflows;
     out.hbm_gc_evicted_rows += hs.gc_evicted_rows;
     out.per_model_hbm.push_back(std::move(hs));
   }
@@ -884,6 +912,20 @@ EngineStats IndexEngine::stats() const {
   out.telemetry_instances = telemetry_.size();
   out.hotness_sketch_bytes = hotness_.size_bytes();
   out.hotness_decays = hotness_.decays();
+
+  if (zmq_subscriber_) {
+    const auto zsubs = zmq_subscriber_->list_subscriptions();
+    out.zmq_subscriptions = zsubs.size();
+    for (const auto& zs : zsubs) {
+      out.zmq_msgs_received += zs.msgs_received;
+      out.zmq_blocks_stored += zs.blocks_stored;
+      out.zmq_blocks_removed += zs.blocks_removed;
+      out.zmq_all_cleared += zs.all_cleared;
+      out.zmq_seq_gaps += zs.seq_gaps;
+      out.zmq_publisher_restarts += zs.publisher_restarts;
+      out.zmq_decode_errors += zs.decode_errors;
+    }
+  }
 
   read_process_memory_bytes(out.rss_bytes, out.vm_size_bytes);
   return out;

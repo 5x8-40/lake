@@ -374,6 +374,7 @@ void IndexHttpServer::register_routes() {
                {"hbm_clock_evictions", st.hbm_clock_evictions},
                {"hbm_gc_sweeps", st.hbm_gc_sweeps},
                {"hbm_gc_pruned_slot_refs", st.hbm_gc_pruned_slot_refs},
+               {"hbm_gc_shrunk_overflows", st.hbm_gc_shrunk_overflows},
                {"hbm_gc_evicted_rows", st.hbm_gc_evicted_rows},
                {"live_instances", st.live_instances},
                {"replaced_blacklist", st.replaced_blacklist},
@@ -389,6 +390,14 @@ void IndexHttpServer::register_routes() {
                {"telemetry_instances", st.telemetry_instances},
                {"hotness_sketch_bytes", st.hotness_sketch_bytes},
                {"hotness_decays", st.hotness_decays},
+               {"zmq_subscriptions", st.zmq_subscriptions},
+               {"zmq_msgs_received", st.zmq_msgs_received},
+               {"zmq_blocks_stored", st.zmq_blocks_stored},
+               {"zmq_blocks_removed", st.zmq_blocks_removed},
+               {"zmq_all_cleared", st.zmq_all_cleared},
+               {"zmq_seq_gaps", st.zmq_seq_gaps},
+               {"zmq_publisher_restarts", st.zmq_publisher_restarts},
+               {"zmq_decode_errors", st.zmq_decode_errors},
                {"clock_evictions", st.clock_evictions},
                {"gc_sweeps", st.gc_sweeps},
                {"gc_pruned_inst_refs", st.gc_pruned_inst_refs},
@@ -557,7 +566,7 @@ void IndexHttpServer::register_routes() {
 
   post_json(srv, "/batch_remove_pool", [this](const json& body) {
     const uint8_t clear_media = static_cast<uint8_t>(
-        get_optional_u32(body, "clear_media", kMediaAll, 0U, kMaxMediaMask));
+        get_optional_u32(body, "clear_media", kMediaNone, 0U, kMaxMediaMask));
     const auto r = engine_.batch_remove_pool(
         require_model_spec(body), parse_digests(body.at("digests"), "digests"),
         get_optional_u32(body, "ttl_sec", 0U), 0U, clear_media);
@@ -623,6 +632,7 @@ void IndexHttpServer::register_routes() {
     spec.instance_name = get_instance_name(body);
     spec.topic_prefix = get_optional_string(body, "topic_prefix");
     spec.default_block_size = get_optional_u32(body, "block_size", 0U);
+    spec.hash_seed = get_optional_string(body, "hash_seed");
     spec.dual_key_capacity =
         get_optional_size(body, "dual_key_capacity", size_t{262144}, 64U);
     if (spec.endpoint.empty()) throw std::invalid_argument("endpoint is required");
@@ -656,6 +666,7 @@ void IndexHttpServer::register_routes() {
                      {"blocks_stored", s.blocks_stored},
                      {"blocks_removed", s.blocks_removed},
                      {"all_cleared", s.all_cleared},
+                     {"publisher_restarts", s.publisher_restarts},
                      {"seq_gaps", s.seq_gaps},
                      {"ignored_non_gpu", s.ignored_non_gpu},
                      {"unresolved_int_hashes", s.unresolved_int_hashes},

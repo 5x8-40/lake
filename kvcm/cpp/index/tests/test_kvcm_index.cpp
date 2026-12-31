@@ -179,7 +179,9 @@ void test_row_size_and_inline_overflow_lifecycle() {
   EXPECT_EQ(qr.pool_prefix_tokens, 128U);
   for (int i = 0; i < 10; ++i) {
     EXPECT_EQ(qr.candidates[static_cast<size_t>(i)].local_dram_prefix_tokens, 128U);
-    EXPECT_TRUE(qr.candidates[static_cast<size_t>(i)].fetch_segments.empty());
+    EXPECT_EQ(qr.candidates[static_cast<size_t>(i)].fetch_segments.size(), 1U);
+    EXPECT_EQ(qr.candidates[static_cast<size_t>(i)].fetch_segments[0].source,
+              FetchSegmentSource::kLocalDram);
   }
 
   for (int i = 0; i < 6; ++i) {
@@ -199,7 +201,9 @@ void test_row_size_and_inline_overflow_lifecycle() {
   }
   for (int i = 6; i < 10; ++i) {
     EXPECT_EQ(qr2.candidates[static_cast<size_t>(i)].local_dram_prefix_tokens, 128U);
-    EXPECT_TRUE(qr2.candidates[static_cast<size_t>(i)].fetch_segments.empty());
+    EXPECT_EQ(qr2.candidates[static_cast<size_t>(i)].fetch_segments.size(), 1U);
+    EXPECT_EQ(qr2.candidates[static_cast<size_t>(i)].fetch_segments[0].source,
+              FetchSegmentSource::kLocalDram);
   }
 }
 
@@ -341,10 +345,48 @@ void test_hbm_table_dual_channel_isolation_and_speculative() {
   EXPECT_EQ(qr.candidates[0].fetch_segments[3].source, FetchSegmentSource::kMissing);
   EXPECT_EQ(qr.candidates[0].fetch_segments[3].start, 5U);
 
-  // gpu-b: HBM=0, local_dram=384, fillable=640
+  // gpu-b: HBM=0, local_dram=384, fillable=640, fetch_segments starts with [0,3) local_dram
   EXPECT_EQ(qr.candidates[1].hbm_prefix_tokens, 0U);
   EXPECT_EQ(qr.candidates[1].local_dram_prefix_tokens, 384U);
   EXPECT_EQ(qr.candidates[1].fillable_prefix_tokens, 640U);
+  EXPECT_EQ(qr.candidates[1].fetch_segments.size(), 4U);
+  EXPECT_EQ(qr.candidates[1].fetch_segments[0].source, FetchSegmentSource::kLocalDram);
+  EXPECT_EQ(qr.candidates[1].fetch_segments[0].start, 0U);
+  EXPECT_EQ(qr.candidates[1].fetch_segments[0].end, 3U);
+
+  // P0 #2 regression: gpu-c has d[0] in HBM, d[1] ONLY in local DRAM, d[2] in remote DRAM (gpu-b),
+  // d[3] in 3FS, d[4] in NoF, d[5] missing -> block 1 MUST emit local_dram (never invisible!).
+  eng.register_instance("gpu-c", "inc-1");
+  HbmEventsInput ev_c;
+  ev_c.model_spec = "qwen-3tier";
+  ev_c.instance_name = "gpu-c";
+  ev_c.incarnation = "inc-1";
+  ev_c.stored = {d[0]};
+  eng.apply_hbm_events(ev_c, 1001);
+  eng.batch_mark_ready("qwen-3tier", "gpu-c", "inc-1", 0, {d[1]}, kMediaNone, 0, nullptr, 1001);
+  {
+    QueryByHashRequest qc;
+    qc.model_spec = "qwen-3tier";
+    qc.seq_hashes = d;
+    qc.candidates = {{"gpu-c", "inc-1"}};
+    auto qrc = eng.query_by_hash(qc, 1001);
+    EXPECT_EQ(qrc.candidates[0].hbm_prefix_tokens, 128U);
+    EXPECT_EQ(qrc.candidates[0].local_dram_prefix_tokens, 0U);
+    EXPECT_EQ(qrc.candidates[0].fillable_prefix_tokens, 640U);
+    EXPECT_EQ(qrc.candidates[0].fetch_segments.size(), 5U);
+    EXPECT_EQ(qrc.candidates[0].fetch_segments[0].source, FetchSegmentSource::kLocalDram);
+    EXPECT_EQ(qrc.candidates[0].fetch_segments[0].start, 1U);
+    EXPECT_EQ(qrc.candidates[0].fetch_segments[0].end, 2U);
+    EXPECT_EQ(qrc.candidates[0].fetch_segments[1].source, FetchSegmentSource::kRemoteDram);
+    EXPECT_EQ(qrc.candidates[0].fetch_segments[1].start, 2U);
+    EXPECT_EQ(qrc.candidates[0].fetch_segments[1].end, 3U);
+    EXPECT_EQ(qrc.candidates[0].fetch_segments[2].source, FetchSegmentSource::k3fs);
+    EXPECT_EQ(qrc.candidates[0].fetch_segments[2].start, 3U);
+    EXPECT_EQ(qrc.candidates[0].fetch_segments[3].source, FetchSegmentSource::kNof);
+    EXPECT_EQ(qrc.candidates[0].fetch_segments[3].start, 4U);
+    EXPECT_EQ(qrc.candidates[0].fetch_segments[4].source, FetchSegmentSource::kMissing);
+    EXPECT_EQ(qrc.candidates[0].fetch_segments[4].start, 5U);
+  }
 
   // Query at t=1003 (speculative TTL=2s expired!): gpu-a speculative drops back to 256.
   auto qr_exp = eng.query_by_hash(q, 1003);
@@ -352,37 +394,88 @@ void test_hbm_table_dual_channel_isolation_and_speculative() {
   EXPECT_EQ(qr_exp.candidates[0].speculative_hbm_prefix_tokens, 256U);
 
   // Strict Dual-Channel Isolation check #1:
-  // Mooncake batch_remove_pool(d[0], clear_media=0) removes DRAM but leaves HbmTable UNTOUCHED!
-  eng.batch_remove_pool("qwen-3tier", {d[0]}, 0, 1003, kMediaNone);
+  // Mooncake batch_remove_pool(d[0]) defaults to clear_media=kMediaNone, leaves HbmTable UNTOUCHED!
+  eng.batch_remove_pool("qwen-3tier", {d[0]}, 0, 1003);
   auto qr_after_pool_rm = eng.query_by_hash(q, 1003);
-  EXPECT_EQ(qr_after_pool_rm.candidates[0].hbm_prefix_tokens, 256U);  // HBM intact!
+  EXPECT_EQ(qr_after_pool_rm.candidates[0].hbm_prefix_tokens, 256U);       // HBM intact!
   EXPECT_EQ(qr_after_pool_rm.candidates[1].local_dram_prefix_tokens, 0U);  // DRAM removed!
+
+  // P1 #5 regression: batch_remove_pool with default clear_media=0 & ttl_sec preserves surviving L2
+  // media (3FS) even AFTER DRAM negative-cache TTL expires and GC sweeps!
+  const Digest32 d_l2 = make_digest(4999);
+  eng.batch_mark_ready("qwen-3tier", "gpu-a", "inc-1", 0, {d_l2}, kMediaDisk, 0, nullptr, 2000);
+  eng.batch_remove_pool("qwen-3tier", {d_l2}, 10, 2001);  // default clear_media=0, ttl=10s
+  {
+    QueryByHashRequest ql2;
+    ql2.model_spec = "qwen-3tier";
+    ql2.seq_hashes = {d_l2};
+    ql2.candidates = {{"gpu-a", "inc-1"}};
+    auto r_before = eng.query_by_hash(ql2, 2005);
+    EXPECT_EQ(r_before.pool_prefix_tokens, 0U);
+    EXPECT_EQ(r_before.candidates[0].fillable_prefix_tokens, 128U);
+    EXPECT_EQ(r_before.candidates[0].fetch_segments.size(), 1U);
+    EXPECT_EQ(r_before.candidates[0].fetch_segments[0].source, FetchSegmentSource::k3fs);
+
+    // Advance past ttl_sec=10 and sweep all 16 shards via GC -> 3FS bit MUST survive!
+    for (int s = 0; s < 32; ++s) eng.run_gc_step(64, 2020);
+    auto r_after = eng.query_by_hash(ql2, 2020);
+    EXPECT_EQ(r_after.pool_prefix_tokens, 0U);
+    EXPECT_EQ(r_after.candidates[0].fillable_prefix_tokens, 128U);
+    EXPECT_EQ(r_after.candidates[0].fetch_segments.size(), 1U);
+    EXPECT_EQ(r_after.candidates[0].fetch_segments[0].source, FetchSegmentSource::k3fs);
+
+    // Now explicitly clear kMediaDisk -> GC evicts the row cleanly after TTL!
+    eng.batch_remove_pool("qwen-3tier", {d_l2}, 5, 2021, kMediaDisk);
+    for (int s = 0; s < 32; ++s) eng.run_gc_step(64, 2030);
+    auto r_gone = eng.query_by_hash(ql2, 2030);
+    EXPECT_EQ(r_gone.candidates[0].fillable_prefix_tokens, 0U);
+    EXPECT_EQ(r_gone.candidates[0].fetch_segments[0].source, FetchSegmentSource::kUnknown);
+  }
 
   // Strict Dual-Channel Isolation check #2:
   // HBM AllBlocksCleared on gpu-a advances hbm_slot_id in O(1) WITHOUT affecting gpu-a's DRAM inst_id!
-  eng.batch_mark_ready("qwen-3tier", "gpu-a", "inc-1", 0, {d[0]}, kMediaNone, 0, nullptr, 1004);
+  eng.batch_mark_ready("qwen-3tier", "gpu-a", "inc-1", 0, {d[0]}, kMediaNone, 0, nullptr, 2031);
   HbmEventsInput ev_clear;
   ev_clear.model_spec = "qwen-3tier";
   ev_clear.instance_name = "gpu-a";
   ev_clear.incarnation = "inc-1";
   ev_clear.all_cleared = true;
-  auto cleared = eng.apply_hbm_events(ev_clear, 1005);
+  auto cleared = eng.apply_hbm_events(ev_clear, 2032);
   EXPECT_TRUE(cleared.epoch_advanced);
   EXPECT_TRUE(cleared.hbm_slot_id > ra.hbm_slot_id);
 
-  auto qr_after_clear = eng.query_by_hash(q, 1005);
+  auto qr_after_clear = eng.query_by_hash(q, 2032);
   EXPECT_EQ(qr_after_clear.candidates[0].hbm_prefix_tokens, 0U);         // O(1) HBM wiped!
   EXPECT_EQ(qr_after_clear.candidates[0].local_dram_prefix_tokens, 128U); // DRAM untouched!
 
   // HBM snapshot rebuild replaces old HBM set atomically.
-  auto snap_res = eng.apply_hbm_snapshot("qwen-3tier", "gpu-a", "inc-1", {d[0]}, 1006);
+  auto snap_res = eng.apply_hbm_snapshot("qwen-3tier", "gpu-a", "inc-1", {d[0]}, 2033);
   EXPECT_TRUE(snap_res.epoch_advanced);
   EXPECT_EQ(snap_res.stored_applied, 1U);
-  EXPECT_EQ(eng.query_by_hash(q, 1006).candidates[0].hbm_prefix_tokens, 128U);
+  EXPECT_EQ(eng.query_by_hash(q, 2033).candidates[0].hbm_prefix_tokens, 128U);
 
-  // GC sweeps dead HBM slots cleanly.
-  for (int i = 0; i < 32; ++i) eng.run_gc_step(64, 1010);
+  // P1 #7 + P2 #10 check: HBM overflow shrink aggregates into EngineStats::hbm_gc_shrunk_overflows
+  // and HbmTable::stats() tracks speculative_chunks in O(1) per shard.
+  const Digest32 d_ov = make_digest(4998);
+  for (int k = 0; k < 5; ++k) {
+    const std::string nm = "hbm-ov-" + std::to_string(k);
+    eng.register_instance(nm, "inc-1");
+    HbmEventsInput ev_ov;
+    ev_ov.model_spec = "qwen-3tier";
+    ev_ov.instance_name = nm;
+    ev_ov.incarnation = "inc-1";
+    ev_ov.stored = {d_ov};
+    eng.apply_hbm_events(ev_ov, 2034);
+  }
+  EXPECT_EQ(eng.find_hbm_table("qwen-3tier")->stats().overflow_chunks, 1U);
+  eng.unregister_instance("hbm-ov-0", "inc-1");
+  eng.unregister_instance("hbm-ov-1", "inc-1");
+
+  // GC sweeps dead HBM slots & shrinks overflow cleanly.
+  for (int i = 0; i < 32; ++i) eng.run_gc_step(64, 2040);
   EXPECT_TRUE(eng.find_hbm_table("qwen-3tier")->stats().gc_pruned_slot_refs >= 1U);
+  EXPECT_EQ(eng.find_hbm_table("qwen-3tier")->stats().overflow_chunks, 0U);
+  EXPECT_TRUE(eng.stats().hbm_gc_shrunk_overflows >= 1U);
 }
 
 void test_telemetry_and_hotness_sketch() {
@@ -457,6 +550,27 @@ void test_telemetry_and_hotness_sketch() {
   EXPECT_EQ(qr_dec.prefix_hotness->max_score, 7U);
   EXPECT_EQ(eng.stats().hotness_decays, 1U);
 
+  // Pure-HBM hit across all live candidates MUST NOT inflate HotnessSketch (pool-facing only!).
+  const Digest32 d_hbm_only = make_digest(5599);
+  eng.batch_mark_ready("qwen", "p0", "inc-1", 0, {d_hbm_only});
+  HbmEventsInput ev_p0;
+  ev_p0.model_spec = "qwen";
+  ev_p0.instance_name = "p0";
+  ev_p0.incarnation = "inc-1";
+  ev_p0.stored = {d_hbm_only};
+  eng.apply_hbm_events(ev_p0);
+  HbmEventsInput ev_p1 = ev_p0;
+  ev_p1.instance_name = "p1";
+  eng.apply_hbm_events(ev_p1);
+  QueryByHashRequest q_hbm;
+  q_hbm.model_spec = "qwen";
+  q_hbm.seq_hashes = {d_hbm_only};
+  q_hbm.candidates = {{"p0", "inc-1"}, {"p1", "inc-1"}};
+  q_hbm.include_hotness = true;
+  q_hbm.record_hotness = true;
+  for (int i = 0; i < 5; ++i) (void)eng.query_by_hash(q_hbm);
+  EXPECT_EQ(eng.hotness().estimate(StringViewHash{}("qwen"), d_hbm_only), 0U);
+
   // Unregister p0 -> GC prunes dead telemetry.
   eng.unregister_instance("p0", "inc-1");
   eng.run_gc_step(64);
@@ -468,10 +582,7 @@ void test_zmq_protocol_decoder_and_e2e_pub_sub() {
   std::vector<int64_t> tokens(256);
   for (int i = 0; i < 256; ++i) tokens[static_cast<size_t>(i)] = i;
   const auto chain = VllmChainHasher::hash_chain(tokens, 128, "vllm-none-hash");
-  // Also compute chain starting from zero digest (used when engine publishes int64 hashes without seed).
-  VllmChainHasher zero_hasher(Digest32{});
-  const Digest32 z0 = zero_hasher.next_block(tokens.data(), 128);
-  const Digest32 z1 = zero_hasher.next_block(tokens.data() + 128, 128);
+  const auto chain_custom = VllmChainHasher::hash_chain(tokens, 128, "custom-seed-42");
 
   // Tagged-array EventBatch with 32-byte bin hashes + ignored CPU event.
   json::binary_t bin0(std::vector<uint8_t>(chain[0].bytes.begin(), chain[0].bytes.end()));
@@ -493,7 +604,8 @@ void test_zmq_protocol_decoder_and_e2e_pub_sub() {
   EXPECT_TRUE(dec_arr.events[0].block_hashes[0].is_digest32);
   EXPECT_TRUE(dec_arr.events[0].block_hashes[0].digest == chain[0]);
 
-  // Tagged-map EventBatch with 64-bit integer hashes -> Dual-Key stores + removes cleanly.
+  // P0 #1 regression: Tagged-map EventBatch with 64-bit integer hashes + parent=null MUST seed
+  // from VllmChainHasher::seed_digest(hash_seed) so digests match /query & ChunkTable byte-for-byte!
   json batch_int_store = {
       {"ts", 1700000001.0},
       {"publisher_id", "pub-int-1"},
@@ -521,11 +633,11 @@ void test_zmq_protocol_decoder_and_e2e_pub_sub() {
   sink.on_removed = [&](const std::string&, const std::string&, const std::vector<Digest32>& ds) {
     got_removed.insert(got_removed.end(), ds.begin(), ds.end());
   };
-  auto ap1 = apply_decoded_batch(dec_int_store, "qwen", "gpu-0", 128, dk, sink);
+  auto ap1 = apply_decoded_batch(dec_int_store, "qwen", "gpu-0", 128, dk, sink, "custom-seed-42");
   EXPECT_EQ(ap1.blocks_stored, 2U);
   EXPECT_EQ(got_stored.size(), 2U);
-  EXPECT_TRUE(got_stored[0] == z0);
-  EXPECT_TRUE(got_stored[1] == z1);
+  EXPECT_TRUE(got_stored[0] == chain_custom[0]);
+  EXPECT_TRUE(got_stored[1] == chain_custom[1]);
 
   json batch_int_rm = {
       {"ts", 1700000002.0},
@@ -536,18 +648,21 @@ void test_zmq_protocol_decoder_and_e2e_pub_sub() {
   const auto raw_int_rm = json::to_msgpack(batch_int_rm);
   auto ap2 = apply_decoded_batch(
       decode_kv_event_batch(raw_int_rm.data(), raw_int_rm.size()),
-      "qwen", "gpu-0", 128, dk, sink);
+      "qwen", "gpu-0", 128, dk, sink, "custom-seed-42");
   EXPECT_EQ(ap2.blocks_removed, 1U);
   EXPECT_EQ(got_removed.size(), 1U);
-  EXPECT_TRUE(got_removed[0] == z1);
+  EXPECT_TRUE(got_removed[0] == chain_custom[1]);
 
 #ifdef KVCM_HAS_ZMQ
   // 2) Live end-to-end libzmq ZMQ_PUB -> IndexEngine ZmqKvEventSubscriber test!
+  // Tests BOTH:
+  //   (a) P0 #1: 64-bit integer hashes with non-default hash_seed directly hit /query_by_tokens!
+  //   (b) P1 #6: publisher_id restart resets seq tracking BEFORE gap check (no false seq_gap!).
   IndexEngine::Config cfg;
   cfg.enable_background_gc = false;
   IndexEngine eng(cfg);
   eng.register_model_spec(
-      ModelSpecConfig{"zmq-m", "qwen3", "bf16", 128, "vllm-none-hash", 16, 0, 0});
+      ModelSpecConfig{"zmq-m", "qwen3", "bf16", 128, "custom-seed-42", 16, 0, 0});
   eng.register_instance("zmq-gpu-0", "inc-1");
 
   void* pub_ctx = zmq_ctx_new();
@@ -576,54 +691,80 @@ void test_zmq_protocol_decoder_and_e2e_pub_sub() {
     zmq_send(pub, payload.data(), payload.size(), 0);
   };
 
-  // Wait briefly for ZMQ PUB/SUB subscription handshake, then publish seq=1 (with retry until seen).
-  bool received_store = false;
+  // Publish 64-bit int BlockStored (pub-int-1, seq=1) -> verify /query_by_tokens hits 256 tokens!
+  bool received_int_store = false;
   for (int attempt = 0; attempt < 40; ++attempt) {
-    send_3frame("kv@zmq-gpu-0", 1, raw_arr);
+    send_3frame("kv@zmq-gpu-0", 1, raw_int_store);
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
-    QueryByHashRequest q;
-    q.model_spec = "zmq-m";
-    q.seq_hashes = chain;
-    q.candidates = {{"zmq-gpu-0", "inc-1"}};
-    if (eng.query_by_hash(q).candidates[0].hbm_prefix_tokens == 256U) {
-      received_store = true;
+    QueryByTokensRequest qt;
+    qt.model_spec = "zmq-m";
+    qt.token_ids = tokens;
+    qt.candidates = {{"zmq-gpu-0", "inc-1"}};
+    if (eng.query_by_tokens(qt).candidates[0].hbm_prefix_tokens == 256U) {
+      received_int_store = true;
       break;
     }
   }
-  EXPECT_TRUE(received_store);
+  EXPECT_TRUE(received_int_store);
 
-  // Publish seq=5 (gap of 3!) with NEW publisher_id="pub-v2" -> triggers seq_gap + O(1) HBM clear!
+  // Same publisher ("pub-int-1") jumps seq 1 -> 4: true gap of 2!
+  send_3frame("kv@zmq-gpu-0", 4, raw_int_store);
+  bool gap_observed = false;
+  for (int wait = 0; wait < 40; ++wait) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    auto st = eng.list_zmq_subscriptions();
+    if (!st.empty() && st[0].last_seq == 4U) {
+      gap_observed = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(gap_observed);
+  auto subs_mid = eng.list_zmq_subscriptions();
+  EXPECT_EQ(subs_mid[0].seq_gaps, 2U);
+  EXPECT_EQ(subs_mid[0].publisher_restarts, 0U);
+
+  // Publisher restarts ("pub-v2") with seq=100 (first block only):
+  // MUST trigger publisher_restart + O(1) HBM clear, and MUST NOT inflate seq_gaps from 2!
+  json::binary_t cbin0(
+      std::vector<uint8_t>(chain_custom[0].bytes.begin(), chain_custom[0].bytes.end()));
   json batch_restart = json::array({
       1700000010.0,
       json::array({
-          json::array({"BlockStored", json::array({bin0}), nullptr, json::array(), 128, nullptr, "GPU"}),
+          json::array({"BlockStored", json::array({cbin0}), nullptr, json::array(), 128, nullptr, "GPU"}),
       }),
       0,
       "pub-v2",
   });
   const auto raw_restart = json::to_msgpack(batch_restart);
-  send_3frame("kv@zmq-gpu-0", 5, raw_restart);
+  send_3frame("kv@zmq-gpu-0", 100, raw_restart);
 
   bool restart_applied = false;
   for (int wait = 0; wait < 40; ++wait) {
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
-    QueryByHashRequest q;
-    q.model_spec = "zmq-m";
-    q.seq_hashes = chain;
-    q.candidates = {{"zmq-gpu-0", "inc-1"}};
-    if (eng.query_by_hash(q).candidates[0].hbm_prefix_tokens == 128U) {
+    QueryByTokensRequest qt;
+    qt.model_spec = "zmq-m";
+    qt.token_ids = tokens;
+    qt.candidates = {{"zmq-gpu-0", "inc-1"}};
+    if (eng.query_by_tokens(qt).candidates[0].hbm_prefix_tokens == 128U) {
       restart_applied = true;
       break;
     }
   }
   EXPECT_TRUE(restart_applied);
 
+  // Verify EngineStats and list_zmq_subscriptions both report exact restart & zero false gap!
   auto subs = eng.list_zmq_subscriptions();
   EXPECT_EQ(subs.size(), 1U);
   EXPECT_TRUE(subs[0].connected);
   EXPECT_EQ(subs[0].publisher_id, std::string("pub-v2"));
-  EXPECT_TRUE(subs[0].seq_gaps >= 1U);
+  EXPECT_EQ(subs[0].publisher_restarts, 1U);
+  EXPECT_EQ(subs[0].seq_gaps, 2U);
   EXPECT_TRUE(subs[0].all_cleared >= 1U);
+
+  const auto est = eng.stats();
+  EXPECT_EQ(est.zmq_subscriptions, 1U);
+  EXPECT_EQ(est.zmq_publisher_restarts, 1U);
+  EXPECT_EQ(est.zmq_seq_gaps, 2U);
 
   EXPECT_TRUE(eng.remove_zmq_subscription(endpoint));
   zmq_close(pub);
@@ -751,6 +892,9 @@ void test_http_api_3tier_and_sessions_end_to_end() {
   EXPECT_EQ(qj["candidates"][0]["fetch_segments"].size(), 1U);
   EXPECT_EQ(qj["candidates"][0]["fetch_segments"][0]["source"].get<std::string>(),
             std::string("remote_dram"));
+  EXPECT_EQ(qj["candidates"][1]["fetch_segments"].size(), 1U);
+  EXPECT_EQ(qj["candidates"][1]["fetch_segments"][0]["source"].get<std::string>(),
+            std::string("local_dram"));
   EXPECT_TRUE(qj["candidates"][0].contains("telemetry"));
   EXPECT_EQ(qj["candidates"][0]["telemetry"]["waiting_prefill_tokens"].get<uint64_t>(), 512U);
   EXPECT_TRUE(qj.contains("session"));
@@ -763,7 +907,7 @@ void test_http_api_3tier_and_sessions_end_to_end() {
   auto r_subs = cli.Get("/hbm/subscriptions");
   EXPECT_TRUE(r_subs && r_subs->status == 200);
 
-  // /stats has clean upgraded schema (no zero_ref_*, has hbm_*, service_boot_id, telemetry, hotness).
+  // /stats has clean upgraded schema (no zero_ref_*, has hbm_*, zmq_*, service_boot_id, telemetry, hotness).
   auto r_st = cli.Get("/stats");
   EXPECT_TRUE(r_st && r_st->status == 200);
   const auto stj = json::parse(r_st->body);
@@ -771,6 +915,44 @@ void test_http_api_3tier_and_sessions_end_to_end() {
   EXPECT_EQ(stj["service_boot_id"].get<std::string>(), eng.service_boot_id());
   EXPECT_EQ(stj["hbm_total_chunks"].get<uint64_t>(), 2U);
   EXPECT_EQ(stj["telemetry_instances"].get<uint64_t>(), 1U);
+  EXPECT_TRUE(stj.contains("hbm_gc_shrunk_overflows"));
+  EXPECT_TRUE(stj.contains("zmq_subscriptions"));
+  EXPECT_TRUE(stj.contains("zmq_msgs_received"));
+  EXPECT_TRUE(stj.contains("zmq_blocks_stored"));
+  EXPECT_TRUE(stj.contains("zmq_blocks_removed"));
+  EXPECT_TRUE(stj.contains("zmq_all_cleared"));
+  EXPECT_TRUE(stj.contains("zmq_seq_gaps"));
+  EXPECT_TRUE(stj.contains("zmq_publisher_restarts"));
+  EXPECT_TRUE(stj.contains("zmq_decode_errors"));
+
+  // /batch_remove_pool without clear_media preserves surviving 3FS media bit over HTTP!
+  EXPECT_EQ(cli.Post("/batch_mark_ready",
+                     json{{"model_spec", "qwen-128"},
+                          {"instance_name", "inst-b"},
+                          {"incarnation", "inc-1"},
+                          {"media", static_cast<uint32_t>(kMediaDisk)},
+                          {"digests", {chain[0].to_hex()}}}
+                         .dump(),
+                     "application/json")->status, 200);
+  EXPECT_EQ(cli.Post("/batch_remove_pool",
+                     json{{"model_spec", "qwen-128"},
+                          {"digests", {chain[0].to_hex()}}}
+                         .dump(),
+                     "application/json")->status, 200);
+  auto r_q_after_rm = cli.Post("/query_by_hash",
+                               json{{"model_spec", "qwen-128"},
+                                    {"include_fetch_segments", true},
+                                    {"candidates",
+                                     {{{"instance_name", "inst-b"}, {"incarnation", "inc-1"}}}},
+                                    {"seq_hashes", {chain[0].to_hex()}}}
+                                   .dump(),
+                               "application/json");
+  EXPECT_TRUE(r_q_after_rm && r_q_after_rm->status == 200);
+  const auto qrmj = json::parse(r_q_after_rm->body);
+  EXPECT_EQ(qrmj["pool_prefix_tokens"].get<uint64_t>(), 0U);
+  EXPECT_EQ(qrmj["candidates"][0]["fillable_prefix_tokens"].get<uint64_t>(), 128U);
+  EXPECT_EQ(qrmj["candidates"][0]["fetch_segments"][0]["source"].get<std::string>(),
+            std::string("3fs"));
 
   // /sessions/drain_zero_ref must no longer exist (404).
   auto r_gone = cli.Post("/sessions/drain_zero_ref", R"({})", "application/json");

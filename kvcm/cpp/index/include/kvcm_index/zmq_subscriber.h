@@ -83,6 +83,7 @@ struct ZmqSubscriptionSpec {
   std::string instance_name;  // instance name in InstanceDirectory
   std::string topic_prefix;   // optional ZMQ_SUBSCRIBE prefix (empty = subscribe all)
   uint32_t default_block_size = 0;  // fallback block_size if event omits it
+  std::string hash_seed;            // model hash_seed for Dual-Key first-block hashing
   size_t dual_key_capacity = 262144;
 };
 
@@ -100,6 +101,7 @@ struct ZmqSubscriptionStatus {
   uint64_t blocks_stored = 0;
   uint64_t blocks_removed = 0;
   uint64_t all_cleared = 0;
+  uint64_t publisher_restarts = 0;
   uint64_t seq_gaps = 0;
   uint64_t ignored_non_gpu = 0;
   uint64_t unresolved_int_hashes = 0;
@@ -134,7 +136,8 @@ ZmqApplyResult apply_decoded_batch(const DecodedEventBatch& batch,
                                    const std::string& instance_name,
                                    uint32_t default_block_size,
                                    DualKeyMap& dual_key,
-                                   const HbmEventSink& sink);
+                                   const HbmEventSink& sink,
+                                   std::string_view hash_seed = "vllm-none-hash");
 
 // Multi-endpoint libzmq SUB poller (uses standard <zmq.h> C API, compatible with libzmq >= 4.3.4).
 // Single background thread owns all ZMQ sockets so add/remove from HTTP threads is 100% TSan-clean.

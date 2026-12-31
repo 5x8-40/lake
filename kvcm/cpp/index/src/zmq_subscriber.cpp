@@ -287,7 +287,8 @@ ZmqApplyResult apply_decoded_batch(const DecodedEventBatch& batch,
                                    const std::string& instance_name,
                                    uint32_t default_block_size,
                                    DualKeyMap& dual_key,
-                                   const HbmEventSink& sink) {
+                                   const HbmEventSink& sink,
+                                   std::string_view hash_seed) {
   ZmqApplyResult res;
   res.ignored_non_gpu = batch.ignored_non_gpu;
 
@@ -337,6 +338,8 @@ ZmqApplyResult apply_decoded_batch(const DecodedEventBatch& batch,
       }
 
       // Dual-Key path: reconstruct canonical SHA-256 chain digests from parent + token_ids.
+      // First block (parent_hash == nullopt) MUST seed from VllmChainHasher::seed_digest(hash_seed)
+      // so reconstructed digests match /query and ChunkTable byte-for-byte.
       bool parent_ok = true;
       Digest32 parent_digest{};
       if (ev.parent_hash.has_value()) {
@@ -350,6 +353,9 @@ ZmqApplyResult apply_decoded_batch(const DecodedEventBatch& batch,
             parent_ok = false;
           }
         }
+      } else {
+        parent_digest = VllmChainHasher::seed_digest(
+            hash_seed.empty() ? std::string_view("vllm-none-hash") : hash_seed);
       }
 
       if (parent_ok && bs > 0 && !ev.token_ids.empty() &&
@@ -439,6 +445,7 @@ struct ZmqKvEventSubscriber::Impl {
   };
 
   HbmEventSink sink;
+  std::mutex lifecycle_mu;
   std::atomic<bool> running{false};
   std::thread worker;
 
@@ -451,6 +458,15 @@ struct ZmqKvEventSubscriber::Impl {
 #ifdef KVCM_HAS_ZMQ
   void* zmq_ctx = nullptr;
   std::vector<std::unique_ptr<SubEntry>> subs;
+
+  bool start_locked() {
+    if (running.load(std::memory_order_acquire)) return true;
+    zmq_ctx = zmq_ctx_new();
+    if (zmq_ctx == nullptr) return false;
+    running.store(true, std::memory_order_release);
+    worker = std::thread([this]() { run_loop(); });
+    return true;
+  }
 
   void close_sub(SubEntry& entry) {
     if (entry.sock != nullptr) {
@@ -559,36 +575,43 @@ struct ZmqKvEventSubscriber::Impl {
         continue;
       }
 
-      // Frame 1: 8-byte big-endian sequence number.
-      if (frames[1].size() == 8) {
-        const uint64_t seq = read_be_u64(frames[1].data());
-        if (entry.status.has_seq && seq > entry.status.last_seq + 1) {
-          entry.status.seq_gaps += (seq - entry.status.last_seq - 1);
-        }
-        entry.status.last_seq = seq;
-        entry.status.has_seq = true;
-      }
-
       try {
         const DecodedEventBatch batch =
             decode_kv_event_batch(frames[2].data(), frames[2].size());
 
-        // Publisher restart detection: publisher_id changed -> O(1) HBM epoch clear.
+        // 1) Detect publisher restart FIRST so a restarted publisher's new sequence
+        //    numbering does not get miscounted as a same-generation seq_gap.
+        bool publisher_restarted = false;
         if (!batch.publisher_id.empty()) {
           if (!entry.status.publisher_id.empty() &&
               entry.status.publisher_id != batch.publisher_id) {
+            publisher_restarted = true;
             entry.dual_key.clear();
+            entry.status.has_seq = false;
+            entry.status.last_seq = 0;
             if (sink.on_all_cleared) {
               sink.on_all_cleared(entry.spec.model_spec, entry.spec.instance_name);
             }
             ++entry.status.all_cleared;
+            ++entry.status.publisher_restarts;
           }
           entry.status.publisher_id = batch.publisher_id;
         }
 
+        // 2) Frame 1: 8-byte big-endian sequence number (same-generation gap check).
+        if (frames[1].size() == 8) {
+          const uint64_t seq = read_be_u64(frames[1].data());
+          if (!publisher_restarted && entry.status.has_seq && seq > entry.status.last_seq + 1) {
+            entry.status.seq_gaps += (seq - entry.status.last_seq - 1);
+          }
+          entry.status.last_seq = seq;
+          entry.status.has_seq = true;
+        }
+
         const ZmqApplyResult applied =
             apply_decoded_batch(batch, entry.spec.model_spec, entry.spec.instance_name,
-                                entry.spec.default_block_size, entry.dual_key, sink);
+                                entry.spec.default_block_size, entry.dual_key, sink,
+                                entry.spec.hash_seed);
         ++entry.status.batches_applied;
         entry.status.blocks_stored += applied.blocks_stored;
         entry.status.blocks_removed += applied.blocks_removed;
@@ -651,15 +674,8 @@ ZmqKvEventSubscriber::~ZmqKvEventSubscriber() { stop(); }
 
 bool ZmqKvEventSubscriber::start() {
 #ifdef KVCM_HAS_ZMQ
-  bool expected = false;
-  if (!impl_->running.compare_exchange_strong(expected, true)) return true;
-  impl_->zmq_ctx = zmq_ctx_new();
-  if (impl_->zmq_ctx == nullptr) {
-    impl_->running.store(false, std::memory_order_release);
-    return false;
-  }
-  impl_->worker = std::thread([this]() { impl_->run_loop(); });
-  return true;
+  std::lock_guard<std::mutex> lock(impl_->lifecycle_mu);
+  return impl_->start_locked();
 #else
   return false;
 #endif
@@ -667,7 +683,8 @@ bool ZmqKvEventSubscriber::start() {
 
 void ZmqKvEventSubscriber::stop() {
 #ifdef KVCM_HAS_ZMQ
-  if (impl_->running.exchange(false)) {
+  std::lock_guard<std::mutex> lock(impl_->lifecycle_mu);
+  if (impl_->running.exchange(false, std::memory_order_acq_rel)) {
     if (impl_->worker.joinable()) impl_->worker.join();
   }
   if (impl_->zmq_ctx != nullptr) {
@@ -682,14 +699,13 @@ bool ZmqKvEventSubscriber::add_subscription(ZmqSubscriptionSpec spec) {
   if (spec.endpoint.empty() || spec.model_spec.empty() || spec.instance_name.empty()) {
     return false;
   }
-  if (!impl_->running.load(std::memory_order_acquire)) {
-    if (!start()) return false;
-  }
+  std::lock_guard<std::mutex> lock(impl_->lifecycle_mu);
+  if (!impl_->start_locked()) return false;
   Impl::Command cmd;
   cmd.is_add = true;
   cmd.spec = std::move(spec);
   {
-    std::lock_guard<std::mutex> lock(impl_->cmd_mu);
+    std::lock_guard<std::mutex> cmd_lock(impl_->cmd_mu);
     impl_->cmd_queue.push_back(std::move(cmd));
   }
   return true;

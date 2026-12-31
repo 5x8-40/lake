@@ -155,7 +155,7 @@ int main(int argc, char** argv) {
           throw std::invalid_argument("--ref-shards must be a power of 2");
         }
         eng_cfg.block_refs.num_shards = s;
-      } else if (arg == "--replaced-blacklist-ttl" || arg == "--tombstone-ttl") {
+      } else if (arg == "--replaced-blacklist-ttl") {
         eng_cfg.directory.replaced_blacklist_ttl_sec = static_cast<uint32_t>(
             parse_u64_arg(arg, need_val(arg), 0, std::numeric_limits<uint32_t>::max()));
       } else if (arg == "--telemetry-stale-ms") {

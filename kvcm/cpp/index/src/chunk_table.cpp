@@ -237,9 +237,18 @@ ChunkTable::ProbeBlockResult ChunkTable::probe_block(
   const Shard& shard = shards_[shard_for(digest)];
   std::shared_lock<std::shared_mutex> lock(shard.mu);
   const auto it = shard.map.find(digest);
-  if (it == shard.map.end() || it->second.is_expired(now_sec)) return res;
+  if (it == shard.map.end()) return res;
 
   const ChunkRow& row = it->second;
+  if (row.is_expired(now_sec)) {
+    // DRAM pool state expired; keep surviving shared L2 media bits visible.
+    if (row.media != kMediaNone) {
+      row.referenced.mark();
+      res.media = row.media;
+    }
+    return res;
+  }
+
   row.referenced.mark();
   res.pool_state = row.get_pool_state();
   res.media = row.media;
@@ -280,7 +289,7 @@ size_t ChunkTable::evict_clock_locked(Shard& shard, uint32_t now_sec,
   for (size_t steps = 0; evicted < needed && !shard.map.empty() && steps < max_steps; ++steps) {
     if (shard.clock_hand >= shard.map.size()) shard.clock_hand = 0;
     const ChunkRow& row = shard.map.values()[shard.clock_hand].second;
-    const bool dead = row.is_expired(now_sec) ||
+    const bool dead = (row.is_expired(now_sec) && row.media == kMediaNone) ||
                       (!has_unexpired_negative_cache(row, now_sec) &&
                        row.get_pool_state() != PoolState::kPresent &&
                        row.media == kMediaNone && !row.has_any_live_inst(snap));
@@ -327,7 +336,6 @@ ChunkTable::BatchReadyResult ChunkTable::batch_mark_ready(
           if (row.is_expired(now_sec)) {
             clear_row_instances_locked(shard, row);
             row.set_pool_state(PoolState::kUnknown);
-            row.media = kMediaNone;
             row.deadline_sec = 0;
           }
           int delta_overflow = 0;
@@ -479,9 +487,18 @@ ChunkTable::GcStepResult ChunkTable::gc_sweep_one_shard(
       if (it == shard.map.end() || it->second.revision != expected_rev) continue;
       ChunkRow& row = it->second;
       if (row.is_expired(now_sec)) {
-        if (row.is_overflow() && shard.overflow_rows > 0) --shard.overflow_rows;
-        shard.map.erase(it);
-        ++res.evicted_rows;
+        if (row.media == kMediaNone) {
+          if (row.is_overflow() && shard.overflow_rows > 0) --shard.overflow_rows;
+          shard.map.erase(it);
+          ++res.evicted_rows;
+        } else {
+          // DRAM negative-cache/entry TTL expired while L2 media bits are still alive:
+          // clear DRAM state and reset deadline_sec without erasing L2 media.
+          clear_row_instances_locked(shard, row);
+          row.set_pool_state(PoolState::kUnknown);
+          row.deadline_sec = 0;
+          ++row.revision;
+        }
         continue;
       }
       int delta_overflow = 0;

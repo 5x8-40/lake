@@ -258,6 +258,9 @@ size_t HbmTable::evict_clock_locked(Shard& shard, uint32_t now_sec,
     const auto& entry = shard.map.values()[shard.clock_hand];
     const Digest32 key = entry.first;
     if (entry.second.is_overflow() && shard.overflow_rows > 0) --shard.overflow_rows;
+    if (entry.second.spec_slot_id != kEmptyInstId && shard.speculative_rows > 0) {
+      --shard.speculative_rows;
+    }
     shard.map.erase(key);
     ++evicted;
     ++shard.clock_evictions;
@@ -311,7 +314,10 @@ HbmTable::BatchWriteResult HbmTable::batch_stored(const InstanceDirectory& dir,
           int delta_overflow = 0;
           row.add_slot(hbm_slot_id, *live_snap, delta_overflow);
           adjust_overflow_count(shard.overflow_rows, delta_overflow);
-          row.clear_speculative_if_match(hbm_slot_id);
+          if (row.spec_slot_id == hbm_slot_id) {
+            row.clear_speculative();
+            if (shard.speculative_rows > 0) --shard.speculative_rows;
+          }
           row.bump_revision();
           row.referenced.mark();
           ++res.applied;
@@ -343,7 +349,10 @@ HbmTable::BatchRemoveResult HbmTable::batch_removed(uint32_t hbm_slot_id,
           int delta_overflow = 0;
           const bool erased_confirmed = row.remove_slot(hbm_slot_id, delta_overflow);
           const bool cleared_spec = (row.spec_slot_id == hbm_slot_id);
-          if (cleared_spec) row.clear_speculative();
+          if (cleared_spec) {
+            row.clear_speculative();
+            if (shard.speculative_rows > 0) --shard.speculative_rows;
+          }
           if (erased_confirmed || cleared_spec) {
             adjust_overflow_count(shard.overflow_rows, delta_overflow);
             row.bump_revision();
@@ -355,6 +364,9 @@ HbmTable::BatchRemoveResult HbmTable::batch_removed(uint32_t hbm_slot_id,
                 static_cast<uint16_t>(row.spec_deadline_mod -
                                       static_cast<uint16_t>(now_sec)) <= kMaxSpeculativeTtlSec;
             if (row.slot_count() == 0 && !spec_still_active) {
+              if (row.spec_slot_id != kEmptyInstId && shard.speculative_rows > 0) {
+                --shard.speculative_rows;
+              }
               shard.map.erase(it);
             }
           } else {
@@ -395,6 +407,7 @@ HbmTable::BatchWriteResult HbmTable::batch_speculative(const InstanceDirectory& 
             auto it = shard.map.find(digests[order[k].second]);
             if (it != shard.map.end() && it->second.spec_slot_id == hbm_slot_id) {
               it->second.clear_speculative();
+              if (shard.speculative_rows > 0) --shard.speculative_rows;
               it->second.bump_revision();
               ++res.applied;
               if (it->second.slot_count() == 0) {
@@ -405,7 +418,9 @@ HbmTable::BatchWriteResult HbmTable::batch_speculative(const InstanceDirectory& 
           }
           HbmRow& row =
               find_or_insert_locked(shard, digests[order[k].second], now_sec, *live_snap);
+          const bool had_spec = (row.spec_slot_id != kEmptyInstId);
           row.set_speculative(hbm_slot_id, ttl_sec, now_sec);
+          if (!had_spec) ++shard.speculative_rows;
           row.bump_revision();
           row.referenced.mark();
           ++res.applied;
@@ -468,6 +483,7 @@ HbmTable::GcStepResult HbmTable::gc_sweep_one_shard(const InstanceDirectory& dir
       bool spec_cleared = false;
       if (row.spec_slot_id != kEmptyInstId && !row.is_spec_live(latest_snap, now_sec)) {
         row.clear_speculative();
+        if (shard.speculative_rows > 0) --shard.speculative_rows;
         spec_cleared = true;
       }
       if (row.slot_count() == 0 && row.spec_slot_id == kEmptyInstId) {
@@ -490,21 +506,14 @@ HbmTable::GcStepResult HbmTable::gc_sweep_one_shard(const InstanceDirectory& dir
 HbmTableStats HbmTable::stats() const {
   HbmTableStats s;
   s.model_spec = config_.model_spec;
-  const uint32_t now_sec = monotonic_now_sec();
   for (const auto& shard : shards_) {
     std::shared_lock<std::shared_mutex> lock(shard.mu);
     const uint64_t n = shard.map.size();
     s.total_chunks += n;
     s.overflow_chunks += shard.overflow_rows;
     s.inline_chunks += (n >= shard.overflow_rows) ? (n - shard.overflow_rows) : 0;
+    s.speculative_chunks += shard.speculative_rows;
     s.clock_evictions += shard.clock_evictions;
-    for (const auto& kv : shard.map) {
-      if (kv.second.spec_slot_id != kEmptyInstId) {
-        const uint16_t rem = static_cast<uint16_t>(
-            kv.second.spec_deadline_mod - static_cast<uint16_t>(now_sec));
-        if (rem >= 1U && rem <= kMaxSpeculativeTtlSec) ++s.speculative_chunks;
-      }
-    }
   }
   s.gc_sweeps = gc_sweeps_.load(std::memory_order_relaxed);
   s.gc_pruned_slot_refs = gc_pruned_slot_refs_.load(std::memory_order_relaxed);

@@ -150,6 +150,7 @@ class HbmTable {
     size_t clock_hand = 0;
     std::atomic<size_t> gc_cursor{0};
     uint64_t overflow_rows = 0;
+    uint64_t speculative_rows = 0;
     uint64_t clock_evictions = 0;
   };
 

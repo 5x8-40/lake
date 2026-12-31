@@ -195,7 +195,7 @@ class IndexEngine {
                                                   const std::vector<Digest32>& digests,
                                                   uint32_t ttl_sec = 0,
                                                   uint32_t now_sec = 0,
-                                                  uint8_t clear_media = kMediaAll);
+                                                  uint8_t clear_media = kMediaNone);
 
   // L0 HBM APC channel (never touches ChunkTable).
   HbmEventsResult apply_hbm_events(const HbmEventsInput& input, uint32_t now_sec = 0);

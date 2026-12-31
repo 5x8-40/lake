@@ -142,14 +142,14 @@
   <text x="58" y="810" class="t-head">单次查询返回契约（/query 与 /query_by_hash 一次返回路由与补拉全部事实）</text>
   <text x="58" y="836" class="t-body">• 三层前缀：hbm_prefix（L0 确认）· speculative_hbm_prefix（L0 在途）· local_dram_prefix（L1 本地）</text>
   <text x="58" y="858" class="t-body">• 全局可复用：pool_prefix_tokens（L1 共享池）· fillable_prefix_tokens（L0+L1+L2 无需重算总前缀）</text>
-  <text x="58" y="880" class="t-body">• 缺段补拉 fetch_segments：连续合并，标注 remote_dram / 3fs / nof / local_disk / missing / unknown</text>
-  <text x="58" y="902" class="t-body">• 随路附带：candidates[].telemetry（排队与网卡）· prefix_hotness（热度与副本数）· session（会话亲和）</text>
+  <text x="58" y="880" class="t-body">• 缺段补拉 fetch_segments：按连续块合并，标注 local_dram / remote_dram / 3fs / nof / local_disk / missing</text>
+  <text x="58" y="902" class="t-body">• 随路附带：candidates[].telemetry（排队与网卡）· prefix_hotness（落池热度与副本）· session（会话亲和）</text>
 
   <!-- Box 3B: Measured Cost Bill -->
   <rect x="824" y="782" width="536" height="148" rx="10" fill="#f8fafc" stroke="#475569" stroke-width="1.5"/>
-  <text x="842" y="810" class="t-head">实测成本账单（4 vCPU · 100 万池块 + 10 万 HBM + 10 万会话）</text>
-  <text x="842" y="836" class="t-body">• 总内存：137.5 MiB（池表 81.8 + HBM 7.2 + 会话 40.4 + 热度 8.0）</text>
-  <text x="842" y="858" class="t-body">• 进程内三层查询：单并发 16.0 万 QPS（P99 0.006 ms）· 4 并发 19.7 万 QPS</text>
-  <text x="842" y="880" class="t-body">• HTTP 三层查询：4 并发 2.64 万 QPS（P99 0.166 ms）· 零错误</text>
-  <text x="842" y="902" class="t-body">• 外部依赖：系统 libzmq ≥ 4.3.4 与 OpenSSL，零新增第三方子模块</text>
+  <text x="842" y="810" class="t-head">实测成本账单（100 万池块 + 10 万 HBM + 10 万会话）</text>
+  <text x="842" y="836" class="t-body">• 常驻内存：x86 137.5 MiB / 鲲鹏 920 156 MiB（热度恒定 8 MiB）</text>
+  <text x="842" y="858" class="t-body">• 进程内三层查询：鲲鹏 16c 39.8 万 QPS（P99 0.065 ms）</text>
+  <text x="842" y="880" class="t-body">• HTTP 三层查询：鲲鹏 32c 11.1 万 QPS（P99 0.345 ms）· 零错误</text>
+  <text x="842" y="902" class="t-body">• 外部依赖：系统 libzmq ≥ 4.3.4 与 OpenSSL，单进程纯内存运行</text>
 </svg>

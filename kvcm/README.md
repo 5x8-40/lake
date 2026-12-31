@@ -40,6 +40,7 @@ KV 管理控制面：独立于推理引擎与 KV 池的第三进程。使命两�
 
 ```text
 kvcm/
+├── cpp/index/  # 共享池管理面 C++ 统一索引（三层位置视图 + 遥测热度 + 原生 ZMQ 订阅）
 ├── design/     # 生产化设计文档（控制面 D1/D2/D9 + 管理面 D8）
 │   └── flows/  # kvcm 自己的流程（目前只有 prefetch；调度时序在 design/D8b-scheduling-sequences.md）
 ├── demo/       # precopy demo（copy）+ soft pin 真机记录；文档+代码+测试床自包含

@@ -60,7 +60,7 @@ if(KVCM_ENABLE_ZMQ)
       message(FATAL_ERROR
         "KVCM_ENABLE_ZMQ=ON requires libzmq (>= 4.3.4). Install via:\n"
         "  Ubuntu/Debian:   sudo apt-get install -y libzmq3-dev pkg-config\n"
-        "  openEuler/HCE:   dnf install -y --disablerepo='*' --enablerepo='openEuler-everything' zeromq-devel\n"
+        "  openEuler/HCE:   dnf install -y --disablerepo='*' --enablerepo='base,updates,openEuler-everything' zeromq-devel\n"
         "Or disable native ZMQ ingestion with -DKVCM_ENABLE_ZMQ=OFF.")
     endif()
   endif()
