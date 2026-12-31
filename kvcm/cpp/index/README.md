@@ -1,41 +1,56 @@
 # KVCM 共享池管理面 C++ 统一索引（`kvcm/cpp/index`）
 
-面向 KVT 管理面决策与 Router 选路的内存统一索引服务（C++20 实现），内部采用 **2+3 结构**（2 个轻量元数据：`模型规格映射`、`实例目录`；3 张核心索引表：逻辑块状态表 `ChunkTable` 32 B/行、纯单键会话状态表 `SessionTable` 与块引用计数表 `BlockRefTable`），负责回答候选实例在共享池中的逻辑块命中长度、缺失块区间、可选会话亲和与 D8 主动生命周期快照，并在 `compact`、会话结束或 TTL 到期时精确产出零引用可回收提示（Hint）。详细设计见 [`../../design/D8c-shared-pool-index.md`](../../design/D8c-shared-pool-index.md)。
+面向 KVCM 管理面预测 TTFT 路由与缺段补拉的纯内存单实例索引服务（C++20 实现），一次查询联合返回 **L0 HBM（确认 + 2 秒在途推测）+ L1 本地/共享 DRAM + L2 二级介质（3FS / NoF / Mooncake 冷层）+ 节点实时遥测 + 前缀热度 + 可选会话亲和**，内置原生 `libzmq` 订阅器直接接收 vLLM / SGLang HBM KV 事件流。完整设计说明与仿真收益验收见 [`../../design/D8c-shared-pool-index.md`](../../design/D8c-shared-pool-index.md)。
 
 ## 代码结构
 
 | 路径 | 职责 |
 |---|---|
-| `include/kvcm_index/types.h` | `Digest32`、数字枚举（`PoolState`、`MediaMask`、`SessionState` 0..6）、`ClockRef`（`mutable std::atomic<uint8_t>`）、`ModelSpecConfig`、会话与块引用计数结构体 |
-| `include/kvcm_index/instance_directory.h`、`src/instance_directory.cpp` | `InstanceDirectory`（写锁复制只读快照原子替换、线程本地缓存、滑窗位图、下线实例黑名单过期清理与最大实例编号高水位持久化） |
-| `include/kvcm_index/chunk_table.h`、`src/chunk_table.cpp` | 32 B `ChunkRow`（4 槽内联 + `unique_ptr<vector<uint32_t>>` 溢出回缩）、256 分桶哈希表、Clock 淘汰、负缓存保护与后台轮转清理 |
-| `include/kvcm_index/block_ref_table.h`、`src/block_ref_table.cpp` | 独立核心索引表 `BlockRefTable`（64 分桶 `(model_spec, chunk_hash) -> uint32_t ref_count`，归零清计数（冷块 0 B）· 发回收 Hint，配以有界零引用 Hint 队列与消费端二次复核） |
-| `include/kvcm_index/session_table.h`、`src/session_table.cpp` | 同级独立 `SessionTable`（64 分桶、纯单键 `session_id` 透明查找、核心 7 项 + D8 `state`/`eta_ms`/`reuse_prob`、支持 `merge_prefix=false` 覆盖精确 diff 与 `merge_prefix=true` 仅对 `prefix_hashes` 并集追加且标量字段全量 upsert 语义、TTL 与 `ttl_sec=0` 零泄漏、Clock 淘汰与原子游标无写锁干净桶 GC） |
-| `include/kvcm_index/hasher.h`、`src/hasher.cpp` | `VllmChainHasher`（vLLM 0.30.0 `pickle protocol 5` + OpenSSL EVP SHA-256） |
-| `include/kvcm_index/index_engine.h`、`src/index_engine.cpp` | `IndexEngine`（内置 `model_spec -> ChunkTable` 映射、块与会话联合查询引擎、批量写删、会话 CRUD、零引用 Hint 队列消费与统一后台 GC 调度） |
-| `include/kvcm_index/http_server.h`、`src/http_server.cpp`、`src/main.cpp` | 多线程 HTTP/1.1 JSON 接口（含 `/models/register` 继承启动 `model_defaults`、`/sessions/upsert` 支持 `merge_prefix` 且归零时返回 `zero_ref_model_spec`、`/sessions/drain_zero_ref` 返回 `{model_spec, digest, released_at_sec}`、`/blocks/ref_counts` 与目标态预留接口 `/batch_invalidate_instance`）及服务入口 |
-| `tests/test_kvcm_index.cpp`、`bench/kvcm_index_bench.cpp` | 15 组单元/集成/哈希对拍/会话与块引用计数 TSan 压测，以及 100 万块 + 10 万会话性能基准测试 |
-
-> **关于 `POST /batch_invalidate_instance`**：该端点为**目标态预留接口**（当前 KVCM 控制面尚未接通单实例读池失败上报通路，现状依赖全池 `removed` 事件、低频对账与 TTL 兜底）。
+| `include/kvcm_index/types.h` | `Digest32`、枚举定义（`PoolState`、`MediaMask`、`SessionState`、`FetchSegmentSource`）、`FetchSegment`、`InstanceTelemetryView`、`PrefixHotnessView` 与三层查询结果结构体 |
+| `include/kvcm_index/instance_directory.h`、`src/instance_directory.cpp` | `InstanceDirectory`（无锁写时复制快照、线程本地缓存、双单调编号 `inst_id` / `hbm_slot_id`、随机 `service_boot_id`、仅对被顶替旧号短期拉黑，零本地磁盘文件） |
+| `include/kvcm_index/hbm_table.h`、`src/hbm_table.cpp` | 32 B `HbmRow`（L0 确认态 4 槽内联 + 溢出回缩 + 单槽 2 秒在途推测位）、256 分桶哈希表、Clock 淘汰与后台渐进清理 |
+| `include/kvcm_index/chunk_table.h`、`src/chunk_table.cpp` | 32 B `ChunkRow`（L1 本地 DRAM 4 槽内联 + 溢出回缩 + L1 共享池状态 + L2 二级介质位图）、256 分桶哈希表、Clock 淘汰与后台渐进清理 |
+| `include/kvcm_index/zmq_subscriber.h`、`src/zmq_subscriber.cpp` | 原生 ZMQ 订阅器（标准 `<zmq.h>` C API，兼容 `libzmq >= 4.3.4`；复用 `nlohmann::json::from_msgpack` 解析 3 帧消息；支持数组/字典双格式、GPU 过滤、64 位整数到 32 字节 SHA-256 双键 LRU 桥接、`publisher_id` 变更 O(1) 清 HBM 与运行时动态增删订阅） |
+| `include/kvcm_index/telemetry_table.h`、`src/telemetry_table.cpp` | 无锁写时复制 `InstanceTelemetryTable`（`< 64 KiB`），记录排队 token、预估排队时延、HBM 与网卡出口占用，超 5 秒自动标 `stale` |
+| `include/kvcm_index/hotness_sketch.h`、`src/hotness_sketch.cpp` | 固定 8 MiB `HotnessSketch`（4 行 4 位饱和计数器、无锁原子自增、300 秒周期右移半衰），输出前缀热度与最热块当前 DRAM 副本数 |
+| `include/kvcm_index/session_table.h`、`src/session_table.cpp`、`block_ref_table.{h,cpp}` | 单键 `SessionTable`（64 分桶，支持 `merge_prefix` 覆盖/并集双语义）+ 纯事实实时计数 `BlockRefTable`（已移除旧版异步零引用事件队列） |
+| `include/kvcm_index/hasher.h`、`src/hasher.cpp` | `VllmChainHasher`（vLLM 0.30.0 `pickle protocol 5` + OpenSSL EVP SHA-256）、`monotonic_now_ms()` 与 `generate_service_boot_id()` |
+| `include/kvcm_index/index_engine.h`、`src/index_engine.cpp`、`http_server.{h,cpp}`、`main.cpp` | `IndexEngine` 三层统一查询与后台清理调度、多线程 HTTP/1.1 JSON 接口与服务入口 |
+| `tests/test_kvcm_index.cpp`、`tests/tsan.supp`、`bench/kvcm_index_bench.cpp` | 9 组全量单测与端到端 ZMQ/TSan 压测套件，以及 100 万池块 + 10 万 HBM + 10 万会话 + ZMQ 解码性能基准 |
 
 ## 依赖说明
 
-### 编译环境
+### 编译环境与系统依赖
 
-- C++20 编译器（`g++ >= 12` 或 `clang++ >= 16`）、CMake `>= 3.16`
-- OpenSSL 加密库（Debian/Ubuntu 安装 `libssl-dev`，openEuler/RHEL 安装 `openssl-devel`），自动启用 x86_64 SHA-NI 或 aarch64 ARMv8 Crypto 硬件指令
+- C++20 编译器（`g++ >= 12` 或 `clang++ >= 16`）、CMake `>= 3.16`、`pkg-config`
+- OpenSSL 加密库（启用 x86_64 SHA-NI / aarch64 ARMv8 Crypto 硬件指令）
+- ZeroMQ C 库 **`libzmq >= 4.3.4`**（默认开启 `-DKVCM_ENABLE_ZMQ=ON`，仅使用标准 `<zmq.h>` C API，不依赖 `4.3.5` 独有符号，也无需 `cppzmq` 或新增第三方 git submodule；若在无 `libzmq` 环境下仅验证核心表，可显式传 `-DKVCM_ENABLE_ZMQ=OFF` 关闭实时 ZMQ 订阅器）
 
-### 第三方依赖（Git Submodule）
+**Ubuntu / Debian（如 GitHub Actions CI，`libzmq3-dev 4.3.5`）**：
 
-`kvcm/cpp/index/third_party/` 下以 `git submodule` 锁定 3 个 MIT 许可单头文件库（与仓根 `3rdparty/` 独立）：
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential cmake pkg-config libssl-dev libzmq3-dev
+```
 
-| 库 | Submodule 路径 | 头文件目录 | 锁定版本 | 许可 | 上游仓库 |
-|---|---|---|---|---|---|
-| `ankerl::unordered_dense` | `kvcm/cpp/index/third_party/unordered_dense` | `unordered_dense/include` | `v4.5.0` | MIT | https://github.com/martinus/unordered_dense |
-| `cpp-httplib` | `kvcm/cpp/index/third_party/cpp-httplib` | `cpp-httplib` | `v0.18.3` | MIT | https://github.com/yhirose/cpp-httplib |
-| `nlohmann/json` | `kvcm/cpp/index/third_party/json` | `json/single_include` | `v3.11.3` | MIT | https://github.com/nlohmann/json |
+**openEuler / HCE 3.0（如昇腾 Kunpeng 920 `aarch64` 实机，`openEuler-everything` 源直接提供 `zeromq-devel 4.3.4`）**：
 
-编译前按路径浅初始化这 3 个 submodule 即可（无需拉取仓根 `3rdparty/` 下的大型参考仓库）：
+```bash
+dnf install -y gcc-c++ cmake pkgconf-pkg-config openssl-devel
+dnf install -y --disablerepo="*" --enablerepo="openEuler-everything" zeromq-devel
+```
+
+### 第三方单头依赖（Git Submodule）
+
+`kvcm/cpp/index/third_party/` 下以 `git submodule` 锁定 3 个 MIT 许可单头文件库（与仓根 `3rdparty/` 独立，本次未新增任何子模块）：
+
+| 库 | Submodule 路径 | 锁定版本 | 许可 | 上游仓库 |
+|---|---|---|---|---|
+| `ankerl::unordered_dense` | `kvcm/cpp/index/third_party/unordered_dense` | `v4.5.0` | MIT | https://github.com/martinus/unordered_dense |
+| `cpp-httplib` | `kvcm/cpp/index/third_party/cpp-httplib` | `v0.18.3` | MIT | https://github.com/yhirose/cpp-httplib |
+| `nlohmann/json` | `kvcm/cpp/index/third_party/json` | `v3.11.3` | MIT | https://github.com/nlohmann/json |
+
+编译前按路径浅初始化这 3 个 submodule 即可：
 
 ```bash
 git submodule update --init --depth 1 \
@@ -51,45 +66,61 @@ git submodule update --init --depth 1 \
 支持 `x86_64` 与昇腾 Kunpeng 920 `aarch64`：
 
 ```bash
-# Release 构建 + 15 组单元/集成/哈希对拍/会话与块引用计数测试
+# 1. Release 构建 + 9 组单元/端到端 ZMQ/并发测试（默认开启 KVCM_ENABLE_ZMQ=ON）
 cmake -S kvcm/cpp/index -B /tmp/kvcm-index-release -DCMAKE_BUILD_TYPE=Release
 cmake --build /tmp/kvcm-index-release -j"$(nproc)"
 ctest --test-dir /tmp/kvcm-index-release --output-on-failure
 
-# AddressSanitizer + UndefinedBehaviorSanitizer
+# 2. 验证无 libzmq 回退构建（仅关闭实时 ZMQ 订阅线程，msgpack 解码器与 HTTP 接口仍可用）
+cmake -S kvcm/cpp/index -B /tmp/kvcm-index-nozmq -DCMAKE_BUILD_TYPE=Release -DKVCM_ENABLE_ZMQ=OFF
+cmake --build /tmp/kvcm-index-nozmq -j"$(nproc)"
+ctest --test-dir /tmp/kvcm-index-nozmq --output-on-failure
+
+# 3. AddressSanitizer + UndefinedBehaviorSanitizer
 cmake -S kvcm/cpp/index -B /tmp/kvcm-index-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DENABLE_ASAN=ON
 cmake --build /tmp/kvcm-index-asan -j"$(nproc)"
 ctest --test-dir /tmp/kvcm-index-asan --output-on-failure
 
-# ThreadSanitizer
+# 4. ThreadSanitizer（tests/tsan.supp 屏蔽未插桩系统 libzmq 内部锁自由队列误报）
 cmake -S kvcm/cpp/index -B /tmp/kvcm-index-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DENABLE_TSAN=ON
 cmake --build /tmp/kvcm-index-tsan -j"$(nproc)"
-ctest --test-dir /tmp/kvcm-index-tsan --output-on-failure
+TSAN_OPTIONS="suppressions=$(pwd)/kvcm/cpp/index/tests/tsan.supp" \
+  ctest --test-dir /tmp/kvcm-index-tsan --output-on-failure
 ```
 
 ## 启动服务
 
+纯内存单实例运行，不再需要任何本地磁盘路径参数；支持启动时通过可重复参数 `--zmq-sub` 接入推理引擎 HBM 事件流：
+
 ```bash
 /tmp/kvcm-index-release/kvcm_index_server \
-  --host 0.0.0.0 --port 8080 --threads 16 --shards 256 --kv-dtype bf16 \
+  --host 0.0.0.0 --port 8080 --threads 16 \
+  --shards 256 --block-size 128 --kv-dtype bf16 \
+  --max-chunks 0 --max-hbm-chunks 0 \
   --session-shards 64 --max-sessions 100000 --session-ttl 3600 \
-  --ref-shards 64 --max-zero-ref-queue 65536 \
-  --high-water-path /var/lib/kvcm/inst_id_hw.txt
+  --ref-shards 64 --replaced-blacklist-ttl 300 \
+  --telemetry-stale-ms 5000 \
+  --hotness-bytes 8388608 --hotness-halflife 300 \
+  --zmq-sub "tcp://10.0.0.11:5557|qwen3-v1-b128-bf16|prefill-0|kv." \
+  --gc-interval-ms 50 --gc-batch 64
 ```
 
-## 运行基准测试
+## 运行基准测试与实测成本账单
 
-覆盖 100 万块内存占用（RSS）、1c–32c 读写吞吐与 P99 尾延迟、动态扩缩与实例重启 ABA 并发测试，以及单键 `SessionTable` + `BlockRefTable` 10 万活跃会话内存与并发读写/压缩 diff/引用查询测试。Kunpeng 920 (`aarch64`，`g++ 12.3.1`) 纯 CPU 实机复测结果：100 万块 `ChunkTable` 净增 RSS `85.33 MiB`（`89.47 B/块`）、32c HTTP `/query_by_hash` `189,952 QPS`（P99 `0.207 ms`）；10 万单键活跃会话 + `BlockRefTable`（200,002 活跃引用块）净增 RSS `46.33 MiB`（`485.83 B/会话`）、32c HTTP `/sessions/get` `404,958 QPS`（P99 `0.111 ms`）、`/sessions/upsert` `330,242 QPS`（P99 `0.142 ms`）、`/query_by_hash+session` `167,322 QPS`（P99 `0.239 ms`）（完整实测表见 [`../../design/D8c-shared-pool-index.md`](../../design/D8c-shared-pool-index.md) §8）：
+4 vCPU Intel Xeon `x86_64`（`g++ 13.3.0`，Release）实测基线（100 万池块 + 10 万 HBM + 10 万会话 + 8 MiB 热度草图 + 遥测 + ZMQ 解码）：
+- **常驻内存（RSS）**：合计 `~137.5 MiB`（`ChunkTable` `81.84 MiB` / `85.82 B/块` + `HbmTable` `7.23 MiB` / `75.79 B/块` + `HotnessSketch` 固定 `8.00 MiB` + `SessionTable & BlockRefTable` `40.43 MiB` / `423.98 B/会话` + `InstanceTelemetryTable` `< 0.06 MiB`）。
+- **三层全开查询吞吐（32 块 = 4,096 token，8 候选实例，零错误）**：进程内 `query_by_hash` 单并发 `160,127 QPS`（P99 `0.006 ms`）、4 并发 `196,767 QPS`（P99 `0.027 ms`）；HTTP `/query_by_hash` 4 并发 `26,441 QPS`（P99 `0.166 ms`）；HTTP `/hbm/events`（32 块/批）4 并发 `57,172 req/s`（`183 万块/秒`）。
+- **ZMQ 解码入表吞吐（单线程，16 块/批 msgpack）**：`130,880 批/秒`（`209.4 万块/秒`，`7.64 µs/批`）。
+- **动态重启与扩缩压测**：`413,208` 次查询、`45,528` 次过期写拦截、`0` 违规、`4,096` 溢出块 100% 自动回缩内联。
 
 ```bash
-# 全量基准（块索引 + HTTP + 动态重启 ABA + 单键 SessionTable/BlockRefTable）
+# 全量基准（三层块索引 + 遥测 + 热度 + HTTP + 动态重启 + 会话 + ZMQ 解码）
 /tmp/kvcm-index-release/kvcm_index_bench \
-  --chunks 1000000 --shards 256 --sessions 100000 --session-shards 64 \
-  --instances 8 --blocks-per-req 32 --http-threads 32 \
-  --duration-sec 4 --concurrencies 1,4,8,16,32 --mode all
+  --chunks 1000000 --hbm-chunks 100000 --shards 256 \
+  --sessions 100000 --session-shards 64 \
+  --instances 8 --blocks-per-req 32 --http-threads 16 \
+  --duration-sec 3 --concurrencies 1,4,8 --mode all
 
-# 单独运行单键 SessionTable + BlockRefTable 基准（独立进程可测纯净 RSS 净增）
-/tmp/kvcm-index-release/kvcm_index_bench \
-  --sessions 100000 --session-shards 64 --http-threads 32 \
-  --duration-sec 2 --concurrencies 1,4,8,16,32 --mode session
+# 单独压测 ZMQ msgpack 解码 + HbmTable 写入
+/tmp/kvcm-index-release/kvcm_index_bench --duration-sec 3 --mode zmq
 ```

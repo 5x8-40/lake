@@ -16,7 +16,6 @@ namespace {
 using json = nlohmann::json;
 
 constexpr uint32_t kMaxMediaMask = kMediaDisk | kMediaLocalDisk | kMediaNof;
-constexpr size_t kMaxDrainBatch = 65536;
 
 struct NotFoundError : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -60,12 +59,16 @@ std::string get_optional_string(const json& obj, const char* key, const char* al
   return {};
 }
 
-bool get_optional_bool(const json& obj, const char* key, bool default_val) {
-  if (!obj.contains(key) || obj[key].is_null()) return default_val;
-  if (!obj[key].is_boolean()) {
-    throw std::invalid_argument(std::string(key) + " must be a boolean");
+bool get_optional_bool(const json& obj, const char* key, bool default_val,
+                       const char* alias = nullptr) {
+  for (const char* k : {key, alias}) {
+    if (!k || !obj.contains(k) || obj[k].is_null()) continue;
+    if (!obj[k].is_boolean()) {
+      throw std::invalid_argument(std::string(k) + " must be a boolean");
+    }
+    return obj[k].get<bool>();
   }
-  return obj[key].get<bool>();
+  return default_val;
 }
 
 uint64_t parse_strict_unsigned(const json& v, const char* key, uint64_t min_val,
@@ -94,11 +97,30 @@ uint32_t get_optional_u32(const json& obj, const char* key, uint32_t default_val
   return static_cast<uint32_t>(parse_strict_unsigned(obj[key], key, min_val, max_val));
 }
 
+uint64_t get_optional_u64(const json& obj, const char* key, uint64_t default_val) {
+  if (!obj.contains(key) || obj[key].is_null()) return default_val;
+  return parse_strict_unsigned(obj[key], key, 0ULL, std::numeric_limits<uint64_t>::max());
+}
+
 size_t get_optional_size(const json& obj, const char* key, size_t default_val,
                          size_t min_val = 0,
                          size_t max_val = std::numeric_limits<size_t>::max()) {
   if (!obj.contains(key) || obj[key].is_null()) return default_val;
   return static_cast<size_t>(parse_strict_unsigned(obj[key], key, min_val, max_val));
+}
+
+float get_optional_float(const json& obj, const char* key, float default_val,
+                         double min_val, double max_val) {
+  if (!obj.contains(key) || obj[key].is_null()) return default_val;
+  const auto& v = obj[key];
+  if (v.is_boolean() || !v.is_number()) {
+    throw std::invalid_argument(std::string(key) + " must be a number");
+  }
+  const double d = v.get<double>();
+  if (!std::isfinite(d) || d < min_val || d > max_val) {
+    throw std::invalid_argument(std::string(key) + " out of allowed range");
+  }
+  return static_cast<float>(d);
 }
 
 std::string get_instance_name(const json& obj) {
@@ -142,23 +164,14 @@ void parse_query_common(const json& body, ReqT& q) {
   if (q.session_id.size() > kMaxSessionIdLen) {
     throw std::invalid_argument("session_id exceeds max length (256)");
   }
-  q.include_ranges = get_optional_bool(body, "include_ranges", true);
+  q.include_fetch_segments =
+      get_optional_bool(body, "include_fetch_segments", true, "include_ranges");
+  q.include_telemetry = get_optional_bool(body, "include_telemetry", true);
+  q.include_hotness = get_optional_bool(body, "include_hotness", false);
+  q.record_hotness = get_optional_bool(body, "record_hotness", true);
   q.candidates = parse_candidates(body);
   q.block_size_override = get_optional_u32(body, "block_size", 0U);
   q.hash_seed_override = get_optional_string(body, "hash_seed");
-}
-
-float get_optional_prob(const json& obj, const char* key, float default_val) {
-  if (!obj.contains(key) || obj[key].is_null()) return default_val;
-  const auto& v = obj[key];
-  if (v.is_boolean() || !v.is_number()) {
-    throw std::invalid_argument(std::string(key) + " must be a number");
-  }
-  const double d = v.get<double>();
-  if (!std::isfinite(d) || d < 0.0 || d > 1.0) {
-    throw std::invalid_argument(std::string(key) + " must be within [0.0, 1.0]");
-  }
-  return static_cast<float>(d);
 }
 
 std::string require_session_id(const json& body) {
@@ -232,25 +245,58 @@ json serialize_session_view(const SessionView& sv) {
               {"directory_epoch", sv.directory_epoch}};
 }
 
+json serialize_telemetry_view(const InstanceTelemetryView& tv) {
+  return json{{"waiting_prefill_tokens", tv.waiting_prefill_tokens},
+              {"running_prefill_tokens", tv.running_prefill_tokens},
+              {"running_requests", tv.running_requests},
+              {"waiting_requests", tv.waiting_requests},
+              {"estimated_queue_ms", tv.estimated_queue_ms},
+              {"hbm_kv_usage_ratio", tv.hbm_kv_usage_ratio},
+              {"num_gpu_blocks", tv.num_gpu_blocks},
+              {"dram_pool_usage_ratio", tv.dram_pool_usage_ratio},
+              {"nic_egress_util", tv.nic_egress_util},
+              {"inflight_pull_bytes", tv.inflight_pull_bytes},
+              {"updated_at_ms", tv.updated_at_ms},
+              {"stale", tv.stale}};
+}
+
 json serialize_query_result(const QueryResult& qr) {
   json cands = json::array();
   for (const auto& c : qr.candidates) {
-    json ranges = json::array();
-    for (const auto& r : c.ranges) {
-      ranges.push_back({{"start", r.start}, {"end", r.end},
-                        {"state", to_string(r.state)}, {"media", r.media}});
+    json segs = json::array();
+    for (const auto& s : c.fetch_segments) {
+      segs.push_back({{"start", s.start}, {"end", s.end},
+                      {"source", to_string(s.source)}, {"media", s.media}});
     }
-    cands.push_back({{"instance_name", c.instance_name}, {"incarnation", c.incarnation},
-                     {"status", to_string(c.status)},
-                     {"local_prefix_tokens", c.local_prefix_tokens},
-                     {"fillable_prefix_tokens", c.fillable_prefix_tokens},
-                     {"ranges", std::move(ranges)}});
+    json cand_obj{{"instance_name", c.instance_name},
+                  {"incarnation", c.incarnation},
+                  {"status", to_string(c.status)},
+                  {"hbm_prefix_tokens", c.hbm_prefix_tokens},
+                  {"speculative_hbm_prefix_tokens", c.speculative_hbm_prefix_tokens},
+                  {"local_dram_prefix_tokens", c.local_dram_prefix_tokens},
+                  {"fillable_prefix_tokens", c.fillable_prefix_tokens},
+                  {"fetch_segments", std::move(segs)}};
+    if (c.telemetry.has_value() && c.telemetry->found) {
+      cand_obj["telemetry"] = serialize_telemetry_view(*c.telemetry);
+    }
+    cands.push_back(std::move(cand_obj));
   }
-  json out{{"decision_id", qr.decision_id}, {"model_spec", qr.model_spec},
-           {"directory_epoch", qr.directory_epoch}, {"block_size", qr.block_size},
-           {"pool_prefix_tokens", qr.pool_prefix_tokens}, {"candidates", std::move(cands)}};
+  json out{{"decision_id", qr.decision_id},
+           {"model_spec", qr.model_spec},
+           {"service_boot_id", qr.service_boot_id},
+           {"directory_epoch", qr.directory_epoch},
+           {"block_size", qr.block_size},
+           {"pool_prefix_tokens", qr.pool_prefix_tokens},
+           {"candidates", std::move(cands)}};
   if (qr.session.has_value()) {
     out["session"] = serialize_session_view(*qr.session);
+  }
+  if (qr.prefix_hotness.has_value()) {
+    out["prefix_hotness"] = {{"max_score", qr.prefix_hotness->max_score},
+                             {"avg_score", qr.prefix_hotness->avg_score},
+                             {"hottest_block_idx", qr.prefix_hotness->hottest_block_idx},
+                             {"hottest_block_pool_replicas",
+                              qr.prefix_hotness->hottest_block_pool_replicas}};
   }
   return out;
 }
@@ -282,41 +328,77 @@ IndexHttpServer::~IndexHttpServer() { stop(); }
 void IndexHttpServer::register_routes() {
   auto& srv = impl_->server;
 
-  srv.Get("/healthz", [](const httplib::Request&, httplib::Response& res) {
-    send_json(res, 200, {{"status", "ok"}});
+  srv.Get("/healthz", [this](const httplib::Request&, httplib::Response& res) {
+    send_json(res, 200,
+              {{"status", "ok"},
+               {"service_boot_id", engine_.service_boot_id()},
+               {"zmq_enabled", ZmqKvEventSubscriber::compiled_with_zmq()}});
   });
 
   srv.Get("/stats", [this](const httplib::Request&, httplib::Response& res) {
     const auto st = engine_.stats();
     json per_model = json::array();
     for (const auto& mt : st.per_model) {
-      per_model.push_back({{"model_spec", mt.model_spec}, {"total_chunks", mt.total_chunks},
+      per_model.push_back({{"model_spec", mt.model_spec},
+                           {"total_chunks", mt.total_chunks},
                            {"inline_chunks", mt.inline_chunks},
                            {"overflow_chunks", mt.overflow_chunks},
-                           {"clock_evictions", mt.clock_evictions}, {"gc_sweeps", mt.gc_sweeps},
+                           {"clock_evictions", mt.clock_evictions},
+                           {"gc_sweeps", mt.gc_sweeps},
                            {"gc_pruned_inst_refs", mt.gc_pruned_inst_refs},
                            {"gc_shrunk_overflows", mt.gc_shrunk_overflows},
                            {"gc_evicted_rows", mt.gc_evicted_rows}});
     }
+    json per_model_hbm = json::array();
+    for (const auto& hs : st.per_model_hbm) {
+      per_model_hbm.push_back({{"model_spec", hs.model_spec},
+                               {"total_chunks", hs.total_chunks},
+                               {"inline_chunks", hs.inline_chunks},
+                               {"overflow_chunks", hs.overflow_chunks},
+                               {"speculative_chunks", hs.speculative_chunks},
+                               {"clock_evictions", hs.clock_evictions},
+                               {"gc_sweeps", hs.gc_sweeps},
+                               {"gc_pruned_slot_refs", hs.gc_pruned_slot_refs},
+                               {"gc_shrunk_overflows", hs.gc_shrunk_overflows},
+                               {"gc_evicted_rows", hs.gc_evicted_rows}});
+    }
     send_json(res, 200,
-              {{"total_chunks", st.total_chunks}, {"inline_chunks", st.inline_chunks},
-               {"overflow_chunks", st.overflow_chunks}, {"live_instances", st.live_instances},
-               {"tombstones", st.tombstones}, {"next_inst_id", st.next_inst_id},
-               {"directory_epoch", st.directory_epoch}, {"model_count", st.model_count},
+              {{"service_boot_id", st.service_boot_id},
+               {"total_chunks", st.total_chunks},
+               {"inline_chunks", st.inline_chunks},
+               {"overflow_chunks", st.overflow_chunks},
+               {"hbm_total_chunks", st.hbm_total_chunks},
+               {"hbm_inline_chunks", st.hbm_inline_chunks},
+               {"hbm_overflow_chunks", st.hbm_overflow_chunks},
+               {"hbm_speculative_chunks", st.hbm_speculative_chunks},
+               {"hbm_clock_evictions", st.hbm_clock_evictions},
+               {"hbm_gc_sweeps", st.hbm_gc_sweeps},
+               {"hbm_gc_pruned_slot_refs", st.hbm_gc_pruned_slot_refs},
+               {"hbm_gc_evicted_rows", st.hbm_gc_evicted_rows},
+               {"live_instances", st.live_instances},
+               {"replaced_blacklist", st.replaced_blacklist},
+               {"next_inst_id", st.next_inst_id},
+               {"next_hbm_slot_id", st.next_hbm_slot_id},
+               {"directory_epoch", st.directory_epoch},
+               {"model_count", st.model_count},
                {"active_sessions", st.active_sessions},
                {"session_evictions", st.session_evictions},
                {"session_gc_sweeps", st.session_gc_sweeps},
                {"session_gc_evicted", st.session_gc_evicted},
                {"referenced_blocks", st.referenced_blocks},
-               {"zero_ref_queue_size", st.zero_ref_queue_size},
-               {"zero_ref_enqueued_total", st.zero_ref_enqueued_total},
-               {"zero_ref_drained_total", st.zero_ref_drained_total},
-               {"zero_ref_dropped_total", st.zero_ref_dropped_total},
-               {"clock_evictions", st.clock_evictions}, {"gc_sweeps", st.gc_sweeps},
+               {"telemetry_instances", st.telemetry_instances},
+               {"hotness_sketch_bytes", st.hotness_sketch_bytes},
+               {"hotness_decays", st.hotness_decays},
+               {"clock_evictions", st.clock_evictions},
+               {"gc_sweeps", st.gc_sweeps},
                {"gc_pruned_inst_refs", st.gc_pruned_inst_refs},
                {"gc_shrunk_overflows", st.gc_shrunk_overflows},
-               {"gc_evicted_rows", st.gc_evicted_rows}, {"rss_bytes", st.rss_bytes},
-               {"vm_size_bytes", st.vm_size_bytes}, {"per_model", std::move(per_model)}});
+               {"gc_evicted_rows", st.gc_evicted_rows},
+               {"rss_bytes", st.rss_bytes},
+               {"vm_size_bytes", st.vm_size_bytes},
+               {"zmq_enabled", ZmqKvEventSubscriber::compiled_with_zmq()},
+               {"per_model", std::move(per_model)},
+               {"per_model_hbm", std::move(per_model_hbm)}});
   });
 
   post_json(srv, "/instances/register", [this](const json& body) {
@@ -325,8 +407,13 @@ void IndexHttpServer::register_routes() {
     if (name.empty()) throw std::invalid_argument("instance_name is required");
     if (inc.empty()) throw std::invalid_argument("incarnation is required");
     const auto r = engine_.register_instance(name, inc);
-    return json{{"instance_name", name}, {"incarnation", inc}, {"inst_id", r.inst_id},
-                {"replaced_inst_id", r.replaced_inst_id}, {"directory_epoch", r.directory_epoch},
+    return json{{"service_boot_id", engine_.service_boot_id()},
+                {"instance_name", name},
+                {"incarnation", inc},
+                {"inst_id", r.inst_id},
+                {"hbm_slot_id", r.hbm_slot_id},
+                {"replaced_inst_id", r.replaced_inst_id},
+                {"directory_epoch", r.directory_epoch},
                 {"reused_existing", r.reused_existing}};
   });
 
@@ -334,8 +421,42 @@ void IndexHttpServer::register_routes() {
     const std::string name = get_instance_name(body);
     if (name.empty()) throw std::invalid_argument("instance_name is required");
     const auto r = engine_.unregister_instance(name, get_incarnation(body));
-    return json{{"unregistered", r.unregistered}, {"inst_id", r.inst_id},
+    return json{{"unregistered", r.unregistered},
+                {"inst_id", r.inst_id},
+                {"hbm_slot_id", r.hbm_slot_id},
                 {"directory_epoch", r.directory_epoch}};
+  });
+
+  post_json(srv, "/instances/telemetry", [this](const json& body) {
+    std::vector<TelemetryUpdateItem> items;
+    auto parse_one = [](const json& obj) -> TelemetryUpdateItem {
+      if (!obj.is_object()) throw std::invalid_argument("telemetry item must be an object");
+      TelemetryUpdateItem it;
+      it.instance_name = get_instance_name(obj);
+      it.incarnation = get_incarnation(obj);
+      it.inst_id = get_optional_u32(obj, "inst_id", kEmptyInstId);
+      it.waiting_prefill_tokens = get_optional_u32(obj, "waiting_prefill_tokens", 0U);
+      it.running_prefill_tokens = get_optional_u32(obj, "running_prefill_tokens", 0U);
+      it.running_requests = get_optional_u32(obj, "running_requests", 0U);
+      it.waiting_requests = get_optional_u32(obj, "waiting_requests", 0U);
+      it.estimated_queue_ms = get_optional_u32(obj, "estimated_queue_ms", 0U);
+      it.hbm_kv_usage_ratio = get_optional_float(obj, "hbm_kv_usage_ratio", 0.0f, 0.0, 1.0);
+      it.num_gpu_blocks = get_optional_u32(obj, "num_gpu_blocks", 0U);
+      it.dram_pool_usage_ratio = get_optional_float(obj, "dram_pool_usage_ratio", 0.0f, 0.0, 1.0);
+      it.nic_egress_util = get_optional_float(obj, "nic_egress_util", 0.0f, 0.0, 1.0);
+      it.inflight_pull_bytes = get_optional_u64(obj, "inflight_pull_bytes", 0ULL);
+      it.updated_at_ms = get_optional_u64(obj, "updated_at_ms", 0ULL);
+      return it;
+    };
+    if (body.contains("items")) {
+      if (!body["items"].is_array()) throw std::invalid_argument("items must be an array");
+      items.reserve(body["items"].size());
+      for (const auto& elem : body["items"]) items.push_back(parse_one(elem));
+    } else {
+      items.push_back(parse_one(body));
+    }
+    const auto r = engine_.update_telemetry(items);
+    return json{{"applied", r.applied}, {"skipped_unknown", r.skipped_unknown}};
   });
 
   post_json(srv, "/models/register", [this](const json& body) {
@@ -349,12 +470,17 @@ void IndexHttpServer::register_routes() {
         get_optional_u32(body, "block_size", defaults.block_size, 1U),
         seed.empty() ? defaults.hash_seed : seed,
         get_optional_size(body, "num_shards", defaults.num_shards, 1U, kMaxShards),
-        get_optional_size(body, "max_chunks", defaults.max_chunks)};
+        get_optional_size(body, "max_chunks", defaults.max_chunks),
+        get_optional_size(body, "max_hbm_chunks", defaults.max_hbm_chunks)};
     const auto& c = engine_.register_model_spec(cfg)->config();
-    return json{{"model_spec", c.model_spec}, {"model_id", c.model_id},
-                {"kv_dtype", c.kv_dtype},     {"block_size", c.block_size},
-                {"hash_seed", c.hash_seed},   {"num_shards", c.num_shards},
-                {"max_chunks", c.max_chunks}};
+    return json{{"model_spec", c.model_spec},
+                {"model_id", c.model_id},
+                {"kv_dtype", c.kv_dtype},
+                {"block_size", c.block_size},
+                {"hash_seed", c.hash_seed},
+                {"num_shards", c.num_shards},
+                {"max_chunks", c.max_chunks},
+                {"max_hbm_chunks", c.max_hbm_chunks}};
   });
 
   post_json(srv, "/query", [this](const json& body) {
@@ -389,7 +515,8 @@ void IndexHttpServer::register_routes() {
         parse_digests(body.at("digests"), "digests"),
         static_cast<uint8_t>(get_optional_u32(body, "media", 0U, 0U, kMaxMediaMask)),
         get_optional_u32(body, "ttl_sec", 0U), &resolved_id);
-    return json{{"applied", r.applied}, {"skipped_dead", r.skipped_dead},
+    return json{{"applied", r.applied},
+                {"skipped_dead", r.skipped_dead},
                 {"inst_id", resolved_id},
                 {"directory_epoch", engine_.directory().directory_epoch()}};
   });
@@ -420,7 +547,6 @@ void IndexHttpServer::register_routes() {
     return json{{"applied", r.applied}};
   });
 
-  // Target-state reserved endpoint for single-instance read-miss invalidation.
   post_json(srv, "/batch_invalidate_instance", [this](const json& body) {
     const auto r = engine_.batch_invalidate_instance(
         require_model_spec(body), get_instance_name(body), get_incarnation(body),
@@ -430,10 +556,115 @@ void IndexHttpServer::register_routes() {
   });
 
   post_json(srv, "/batch_remove_pool", [this](const json& body) {
+    const uint8_t clear_media = static_cast<uint8_t>(
+        get_optional_u32(body, "clear_media", kMediaAll, 0U, kMaxMediaMask));
     const auto r = engine_.batch_remove_pool(
         require_model_spec(body), parse_digests(body.at("digests"), "digests"),
-        get_optional_u32(body, "ttl_sec", 0U));
+        get_optional_u32(body, "ttl_sec", 0U), 0U, clear_media);
     return json{{"removed", r.removed}, {"not_found", r.not_found}};
+  });
+
+  post_json(srv, "/hbm/events", [this](const json& body) {
+    HbmEventsInput ev;
+    ev.model_spec = require_model_spec(body);
+    ev.instance_name = get_instance_name(body);
+    ev.incarnation = get_incarnation(body);
+    if (ev.instance_name.empty()) {
+      throw std::invalid_argument("instance_name is required");
+    }
+    ev.all_cleared = get_optional_bool(body, "all_cleared", false);
+    if (body.contains("stored") && !body["stored"].is_null()) {
+      ev.stored = parse_digests(body["stored"], "stored");
+    }
+    if (body.contains("removed") && !body["removed"].is_null()) {
+      ev.removed = parse_digests(body["removed"], "removed");
+    }
+    const auto r = engine_.apply_hbm_events(ev);
+    return json{{"hbm_slot_id", r.hbm_slot_id},
+                {"stored_applied", r.stored_applied},
+                {"removed_applied", r.removed_applied},
+                {"skipped_dead", r.skipped_dead},
+                {"epoch_advanced", r.epoch_advanced},
+                {"directory_epoch", r.directory_epoch}};
+  });
+
+  post_json(srv, "/hbm/snapshot", [this](const json& body) {
+    const std::string name = get_instance_name(body);
+    if (name.empty()) throw std::invalid_argument("instance_name is required");
+    std::vector<Digest32> digests;
+    if (body.contains("digests") && !body["digests"].is_null()) {
+      digests = parse_digests(body["digests"], "digests");
+    }
+    const auto r = engine_.apply_hbm_snapshot(require_model_spec(body), name,
+                                              get_incarnation(body), digests);
+    return json{{"hbm_slot_id", r.hbm_slot_id},
+                {"stored_applied", r.stored_applied},
+                {"skipped_dead", r.skipped_dead},
+                {"epoch_advanced", r.epoch_advanced},
+                {"directory_epoch", r.directory_epoch}};
+  });
+
+  post_json(srv, "/hbm/speculative", [this](const json& body) {
+    const std::string name = get_instance_name(body);
+    if (name.empty()) throw std::invalid_argument("instance_name is required");
+    const uint32_t ttl_sec = get_optional_u32(
+        body, "ttl_sec", kDefaultSpeculativeTtlSec, 1U, kMaxSpeculativeTtlSec);
+    const bool cancel = get_optional_bool(body, "cancel", false);
+    const auto r = engine_.apply_hbm_speculative(
+        require_model_spec(body), name, get_incarnation(body),
+        parse_digests(body.at("digests"), "digests"), ttl_sec, cancel);
+    return json{{"applied", r.applied}, {"skipped_dead", r.skipped_dead}};
+  });
+
+  post_json(srv, "/hbm/subscriptions/add", [this](const json& body) {
+    ZmqSubscriptionSpec spec;
+    spec.endpoint = get_optional_string(body, "endpoint");
+    spec.model_spec = require_model_spec(body);
+    spec.instance_name = get_instance_name(body);
+    spec.topic_prefix = get_optional_string(body, "topic_prefix");
+    spec.default_block_size = get_optional_u32(body, "block_size", 0U);
+    spec.dual_key_capacity =
+        get_optional_size(body, "dual_key_capacity", size_t{262144}, 64U);
+    if (spec.endpoint.empty()) throw std::invalid_argument("endpoint is required");
+    if (spec.instance_name.empty()) throw std::invalid_argument("instance_name is required");
+    const bool ok = engine_.add_zmq_subscription(std::move(spec));
+    return json{{"subscribed", ok},
+                {"zmq_enabled", ZmqKvEventSubscriber::compiled_with_zmq()}};
+  });
+
+  post_json(srv, "/hbm/subscriptions/remove", [this](const json& body) {
+    const std::string ep = get_optional_string(body, "endpoint");
+    if (ep.empty()) throw std::invalid_argument("endpoint is required");
+    const bool ok = engine_.remove_zmq_subscription(ep);
+    return json{{"removed", ok}};
+  });
+
+  srv.Get("/hbm/subscriptions", [this](const httplib::Request&, httplib::Response& res) {
+    const auto list = engine_.list_zmq_subscriptions();
+    json arr = json::array();
+    for (const auto& s : list) {
+      arr.push_back({{"endpoint", s.endpoint},
+                     {"model_spec", s.model_spec},
+                     {"instance_name", s.instance_name},
+                     {"topic_prefix", s.topic_prefix},
+                     {"connected", s.connected},
+                     {"last_seq", s.last_seq},
+                     {"has_seq", s.has_seq},
+                     {"publisher_id", s.publisher_id},
+                     {"msgs_received", s.msgs_received},
+                     {"batches_applied", s.batches_applied},
+                     {"blocks_stored", s.blocks_stored},
+                     {"blocks_removed", s.blocks_removed},
+                     {"all_cleared", s.all_cleared},
+                     {"seq_gaps", s.seq_gaps},
+                     {"ignored_non_gpu", s.ignored_non_gpu},
+                     {"unresolved_int_hashes", s.unresolved_int_hashes},
+                     {"decode_errors", s.decode_errors},
+                     {"dual_key_size", s.dual_key_size}});
+    }
+    send_json(res, 200,
+              {{"zmq_enabled", ZmqKvEventSubscriber::compiled_with_zmq()},
+               {"subscriptions", std::move(arr)}});
   });
 
   post_json(srv, "/sessions/upsert", [this](const json& body) {
@@ -449,7 +680,7 @@ void IndexHttpServer::register_routes() {
     in.state = static_cast<SessionState>(get_optional_u32(
         body, "state", static_cast<uint32_t>(SessionState::kActive), 0U, kMaxSessionState));
     in.eta_ms = get_optional_u32(body, "eta_ms", 0U);
-    in.reuse_prob = get_optional_prob(body, "reuse_prob", 0.0f);
+    in.reuse_prob = get_optional_float(body, "reuse_prob", 0.0f, 0.0, 1.0);
     in.merge_prefix = get_optional_bool(body, "merge_prefix", false);
     if (body.contains("ttl_sec") && !body["ttl_sec"].is_null()) {
       in.ttl_sec = static_cast<uint32_t>(parse_strict_unsigned(
@@ -467,21 +698,16 @@ void IndexHttpServer::register_routes() {
     }
 
     const auto r = engine_.upsert_session(std::move(in));
-    json resp{{"session_id", sid},
-              {"stored", r.stored},
-              {"created", r.created},
-              {"expired_immediately", r.expired_immediately},
-              {"last_inst_id", r.last_inst_id},
-              {"last_instance_live", r.last_instance_live},
-              {"expires_at_sec", r.expires_at_sec},
-              {"updated_at_sec", r.updated_at_sec},
-              {"prefix_len", r.prefix_len},
-              {"zero_ref_hashes", serialize_digests(r.zero_ref_hashes)},
-              {"directory_epoch", r.directory_epoch}};
-    if (!r.zero_ref_hashes.empty()) {
-      resp["zero_ref_model_spec"] = r.zero_ref_model_spec;
-    }
-    return resp;
+    return json{{"session_id", sid},
+                {"stored", r.stored},
+                {"created", r.created},
+                {"expired_immediately", r.expired_immediately},
+                {"last_inst_id", r.last_inst_id},
+                {"last_instance_live", r.last_instance_live},
+                {"expires_at_sec", r.expires_at_sec},
+                {"updated_at_sec", r.updated_at_sec},
+                {"prefix_len", r.prefix_len},
+                {"directory_epoch", r.directory_epoch}};
   });
 
   post_json(srv, "/sessions/get", [this](const json& body) {
@@ -513,31 +739,7 @@ void IndexHttpServer::register_routes() {
     if (!r.deleted) {
       throw NotFoundError("session not found: " + sid);
     }
-    json resp{{"session_id", sid},
-              {"deleted", true},
-              {"zero_ref_hashes", serialize_digests(r.zero_ref_hashes)}};
-    if (!r.zero_ref_hashes.empty()) {
-      resp["zero_ref_model_spec"] = r.zero_ref_model_spec;
-    }
-    return resp;
-  });
-
-  post_json(srv, "/sessions/drain_zero_ref", [this](const json& body) {
-    const std::string ms = get_optional_string(body, "model_spec");
-    if (ms.size() > kMaxModelSpecLen) {
-      throw std::invalid_argument("model_spec exceeds max length (256)");
-    }
-    const size_t max_items = get_optional_size(body, "max_items", size_t{1024}, 1U, kMaxDrainBatch);
-    const auto r = engine_.drain_zero_ref(max_items, ms);
-    json items = json::array();
-    for (const auto& ev : r.items) {
-      items.push_back({{"model_spec", ev.model_spec},
-                       {"digest", ev.digest.to_hex()},
-                       {"released_at_sec", ev.released_at_sec}});
-    }
-    return json{{"items", std::move(items)},
-                {"remaining", r.remaining},
-                {"dropped_total", r.dropped_total}};
+    return json{{"session_id", sid}, {"deleted", true}};
   });
 
   post_json(srv, "/blocks/ref_counts", [this](const json& body) {

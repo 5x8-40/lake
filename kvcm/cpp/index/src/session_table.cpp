@@ -66,8 +66,6 @@ void dedup_digests_preserve_order(std::vector<Digest32>& hashes) {
   hashes.resize(w);
 }
 
-// Compute disjoint (added, removed) between two deduplicated digest vectors.
-// Preserves prefix order in both output vectors so unchanged blocks never dip to 0.
 void compute_digest_diff(const std::vector<Digest32>& old_h,
                          const std::vector<Digest32>& new_h,
                          std::vector<Digest32>& added,
@@ -80,13 +78,11 @@ void compute_digest_diff(const std::vector<Digest32>& old_h,
     removed = old_h;
     return;
   }
-  // Common multi-turn append fast path: new_h starts with old_h verbatim.
   if (old_h.size() <= new_h.size() &&
       std::equal(old_h.begin(), old_h.end(), new_h.begin())) {
     added.assign(new_h.begin() + static_cast<std::ptrdiff_t>(old_h.size()), new_h.end());
     return;
   }
-  // Exact set diff for compaction / rewrite / truncation.
   ankerl::unordered_dense::set<Digest32, Digest32Hash> old_set(old_h.begin(), old_h.end());
   ankerl::unordered_dense::set<Digest32, Digest32Hash> new_set(new_h.begin(), new_h.end());
   for (const auto& d : new_h) {
@@ -97,7 +93,6 @@ void compute_digest_diff(const std::vector<Digest32>& old_h,
   }
 }
 
-// Compute order-preserving additions from `incoming` that are not already in `existing`.
 std::vector<Digest32> compute_merge_additions(const std::vector<Digest32>& existing,
                                               const std::vector<Digest32>& incoming) {
   std::vector<Digest32> newly_added;
@@ -155,7 +150,7 @@ void SessionTable::evict_clock_locked(Shard& shard, uint32_t now_sec) {
     shard.map.erase(it);
     ++shard.clock_evictions;
     if (block_refs_ != nullptr && !old_hashes.empty()) {
-      block_refs_->release_refs(old_model, old_hashes, now_sec);
+      block_refs_->release_refs(old_model, old_hashes);
     }
   };
 
@@ -200,37 +195,23 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
   auto& shard = shards_[shard_for(input.session_id)];
   std::unique_lock<std::shared_mutex> lock(shard.mu);
 
-  // Explicit ttl_sec == 0 expires immediately, releases held refs, and retains nothing.
   if (effective_ttl == 0) {
-    std::vector<Digest32> zero_refs;
-    std::string zero_ref_model;
     auto it = shard.map.find(input.session_id);
     if (it != shard.map.end()) {
       std::string old_model = std::move(it->second.record.model_spec);
       std::vector<Digest32> old_hashes = std::move(it->second.record.prefix_hashes);
       shard.map.erase(it);
       if (block_refs_ != nullptr && !old_hashes.empty()) {
-        zero_refs = block_refs_->release_refs(old_model, old_hashes, now_sec);
-        if (!zero_refs.empty()) zero_ref_model = std::move(old_model);
+        block_refs_->release_refs(old_model, old_hashes);
       }
     }
-    return UpsertResult{false,
-                        false,
-                        true,
-                        input.last_inst_id,
-                        now_sec,
-                        now_sec,
-                        0U,
-                        std::move(zero_refs),
-                        std::move(zero_ref_model)};
+    return UpsertResult{false, false, true, input.last_inst_id, now_sec, now_sec, 0U};
   }
 
   const uint32_t expires_at = saturating_add_u32(now_sec, effective_ttl);
   auto it = shard.map.find(input.session_id);
   const bool has_live_old = (it != shard.map.end()) && !is_expired(it->second.record, now_sec);
 
-  // Parallel-fork fallback mode (`merge_prefix = true`) on a live existing session:
-  // union incoming prefix_hashes without decrementing any previously held block refs.
   if (input.merge_prefix && has_live_old) {
     auto& entry = it->second;
     auto& rec = entry.record;
@@ -255,7 +236,7 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
 
     if (block_refs_ != nullptr && !newly_added.empty()) {
       static const std::vector<Digest32> kEmpty;
-      (void)block_refs_->apply_diff(effective_model, newly_added, {}, kEmpty, now_sec);
+      block_refs_->apply_diff(effective_model, newly_added, {}, kEmpty);
     }
 
     rec.model_spec = effective_model;
@@ -272,15 +253,8 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
     }
     entry.referenced.mark();
 
-    return UpsertResult{true,
-                        false,
-                        false,
-                        rec.last_inst_id,
-                        expires_at,
-                        now_sec,
-                        rec.prefix_hashes.size(),
-                        {},
-                        {}};
+    return UpsertResult{true, false, false, rec.last_inst_id, expires_at, now_sec,
+                        rec.prefix_hashes.size()};
   }
 
   bool created = false;
@@ -303,20 +277,14 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
     old_hashes = std::move(it->second.record.prefix_hashes);
   }
 
-  std::vector<Digest32> zero_refs;
-  std::string zero_ref_model;
   if (block_refs_ != nullptr && (!old_hashes.empty() || !input.prefix_hashes.empty())) {
     if (old_model == input.model_spec) {
       std::vector<Digest32> added;
       std::vector<Digest32> removed;
       compute_digest_diff(old_hashes, input.prefix_hashes, added, removed);
-      zero_refs = block_refs_->apply_diff(input.model_spec, added, old_model, removed, now_sec);
+      block_refs_->apply_diff(input.model_spec, added, old_model, removed);
     } else {
-      zero_refs = block_refs_->apply_diff(input.model_spec, input.prefix_hashes, old_model,
-                                          old_hashes, now_sec);
-    }
-    if (!zero_refs.empty()) {
-      zero_ref_model = std::move(old_model);
+      block_refs_->apply_diff(input.model_spec, input.prefix_hashes, old_model, old_hashes);
     }
   }
 
@@ -335,15 +303,8 @@ SessionTable::UpsertResult SessionTable::upsert(UpsertInput input, uint32_t now_
   rec.prefix_hashes = std::move(input.prefix_hashes);
   entry.referenced.mark();
 
-  return UpsertResult{true,
-                      created,
-                      false,
-                      rec.last_inst_id,
-                      expires_at,
-                      now_sec,
-                      rec.prefix_hashes.size(),
-                      std::move(zero_refs),
-                      std::move(zero_ref_model)};
+  return UpsertResult{true, created, false, rec.last_inst_id, expires_at, now_sec,
+                      rec.prefix_hashes.size()};
 }
 
 std::optional<SessionRecord> SessionTable::get(std::string_view session_id,
@@ -408,10 +369,7 @@ SessionTable::EraseResult SessionTable::erase(std::string_view session_id,
   std::vector<Digest32> old_hashes = std::move(it->second.record.prefix_hashes);
   shard.map.erase(it);
   if (block_refs_ != nullptr && !old_hashes.empty()) {
-    out.zero_ref_hashes = block_refs_->release_refs(old_model, old_hashes, now_sec);
-    if (!out.zero_ref_hashes.empty()) {
-      out.zero_ref_model_spec = std::move(old_model);
-    }
+    block_refs_->release_refs(old_model, old_hashes);
   }
   out.deleted = was_live;
   return out;
@@ -427,7 +385,6 @@ SessionTable::GcStepResult SessionTable::gc_sweep_one_shard(size_t batch_size,
   res.shard_idx = sid;
   auto& shard = shards_[sid];
 
-  // Phase 1: shared_lock scan with atomic cursor/sweeps; clean shards take zero unique_lock.
   std::vector<std::string> expired_keys;
   {
     std::shared_lock<std::shared_mutex> rlock(shard.mu);
@@ -457,7 +414,6 @@ SessionTable::GcStepResult SessionTable::gc_sweep_one_shard(size_t batch_size,
     return res;
   }
 
-  // Phase 2: unique_lock cleanup re-verifying expiry (a concurrent upsert may have refreshed TTL).
   std::unique_lock<std::shared_mutex> wlock(shard.mu);
   for (const auto& key : expired_keys) {
     auto it = shard.map.find(key);
@@ -468,8 +424,7 @@ SessionTable::GcStepResult SessionTable::gc_sweep_one_shard(size_t batch_size,
       ++res.evicted_sessions;
       ++shard.gc_evicted_sessions;
       if (block_refs_ != nullptr && !old_hashes.empty()) {
-        const auto zero = block_refs_->release_refs(old_model, old_hashes, now_sec);
-        res.zero_ref_blocks += zero.size();
+        block_refs_->release_refs(old_model, old_hashes);
       }
     }
   }

@@ -16,6 +16,7 @@ namespace kvcm::index {
 class VllmChainHasher {
  public:
   explicit VllmChainHasher(std::string_view hash_seed = "vllm-none-hash");
+  explicit VllmChainHasher(const Digest32& parent_digest);
   ~VllmChainHasher() = default;
   VllmChainHasher(const VllmChainHasher&) = delete;
   VllmChainHasher& operator=(const VllmChainHasher&) = delete;
@@ -23,6 +24,9 @@ class VllmChainHasher {
   VllmChainHasher& operator=(VllmChainHasher&&) noexcept = default;
 
   static Digest32 seed_digest(std::string_view hash_seed);
+
+  const Digest32& current_parent() const noexcept { return parent_; }
+  void reset_parent(const Digest32& parent_digest) noexcept { parent_ = parent_digest; }
 
   Digest32 next_block(const int64_t* tokens, size_t block_size);
   void next_blocks(const int64_t* tokens, size_t block_size, size_t num_blocks,

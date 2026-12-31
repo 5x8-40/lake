@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "kvcm_index/http_server.h"
 #include "kvcm_index/index_engine.h"
@@ -23,7 +24,9 @@ uint64_t parse_u64_arg(const std::string& flag, const std::string& val, uint64_t
                        uint64_t max_v) {
   if (val.empty()) throw std::invalid_argument("empty value for " + flag);
   for (char c : val) {
-    if (c < '0' || c > '9') throw std::invalid_argument("invalid integer for " + flag + ": " + val);
+    if (c < '0' || c > '9') {
+      throw std::invalid_argument("invalid integer for " + flag + ": " + val);
+    }
   }
   size_t pos = 0;
   const unsigned long long parsed = std::stoull(val, &pos, 10);
@@ -33,27 +36,56 @@ uint64_t parse_u64_arg(const std::string& flag, const std::string& val, uint64_t
   return static_cast<uint64_t>(parsed);
 }
 
+// Parse --zmq-sub <endpoint>|<model_spec>|<instance_name>[|<topic_prefix>]
+kvcm::index::ZmqSubscriptionSpec parse_zmq_sub_arg(const std::string& val) {
+  std::vector<std::string> parts;
+  size_t start = 0;
+  while (start <= val.size()) {
+    const size_t bar = val.find('|', start);
+    if (bar == std::string::npos) {
+      parts.push_back(val.substr(start));
+      break;
+    }
+    parts.push_back(val.substr(start, bar - start));
+    start = bar + 1;
+  }
+  if (parts.size() < 3 || parts.size() > 4 || parts[0].empty() || parts[1].empty() ||
+      parts[2].empty()) {
+    throw std::invalid_argument(
+        "--zmq-sub format: <endpoint>|<model_spec>|<instance_name>[|<topic_prefix>]");
+  }
+  kvcm::index::ZmqSubscriptionSpec spec;
+  spec.endpoint = parts[0];
+  spec.model_spec = parts[1];
+  spec.instance_name = parts[2];
+  if (parts.size() == 4) spec.topic_prefix = parts[3];
+  return spec;
+}
+
 void print_usage(const char* prog) {
   std::cout
       << "Usage: " << prog << " [options]\n"
-      << "  --host <addr>               Bind host (default: 0.0.0.0)\n"
-      << "  --port <port>               Bind port 0..65535 (default: 8080)\n"
-      << "  --threads <n>               HTTP worker threads >= 1 (default: 16)\n"
-      << "  --shards <pow2>             Default shards per ChunkTable, pow2 in [1,65536] (default: 256)\n"
-      << "  --block-size <n>            Default block_size >= 1 (default: 128)\n"
-      << "  --hash-seed <str>           Default hash_seed (default: vllm-none-hash)\n"
-      << "  --kv-dtype <str>            Default kv_dtype attribute (default: empty)\n"
-      << "  --max-chunks <n>            Default max chunks per model_spec, 0=unbounded (default: 0)\n"
-      << "  --session-shards <pow2>     SessionTable shards, pow2 in [1,4096] (default: 64)\n"
-      << "  --max-sessions <n>          SessionTable max session_id entries >= 1 (default: 100000)\n"
-      << "  --session-ttl <sec>         SessionTable default TTL seconds >= 1 (default: 3600)\n"
-      << "  --ref-shards <pow2>         BlockRefTable shards, pow2 in [1,4096] (default: 64)\n"
-      << "  --max-zero-ref-queue <n>    Bounded zero-ref hint queue cap >= 1 (default: 65536)\n"
-      << "  --high-water-path <path>    High-water persistence file path for next_inst_id\n"
-      << "  --tombstone-ttl <sec>       Tombstone TTL seconds, 0=disabled (default: 300)\n"
-      << "  --gc-interval-ms <ms>       Background GC tick interval ms, 0=disabled (default: 50)\n"
-      << "  --gc-batch <n>              Background GC rows per tick >= 1 (default: 64)\n"
-      << "  -h, --help                  Show this help\n";
+      << "  --host <addr>                 Bind host (default: 0.0.0.0)\n"
+      << "  --port <port>                 Bind port 0..65535 (default: 8080)\n"
+      << "  --threads <n>                 HTTP worker threads >= 1 (default: 16)\n"
+      << "  --shards <pow2>               Default shards per ChunkTable/HbmTable, pow2 in [1,65536] (default: 256)\n"
+      << "  --block-size <n>              Default block_size >= 1 (default: 128)\n"
+      << "  --hash-seed <str>             Default hash_seed (default: vllm-none-hash)\n"
+      << "  --kv-dtype <str>              Default kv_dtype attribute (default: empty)\n"
+      << "  --max-chunks <n>              Default max ChunkTable rows per model_spec, 0=unbounded (default: 0)\n"
+      << "  --max-hbm-chunks <n>          Default max HbmTable rows per model_spec, 0=unbounded (default: 0)\n"
+      << "  --session-shards <pow2>       SessionTable shards, pow2 in [1,4096] (default: 64)\n"
+      << "  --max-sessions <n>            SessionTable max session_id entries >= 1 (default: 100000)\n"
+      << "  --session-ttl <sec>           SessionTable default TTL seconds >= 1 (default: 3600)\n"
+      << "  --ref-shards <pow2>           BlockRefTable shards, pow2 in [1,4096] (default: 64)\n"
+      << "  --replaced-blacklist-ttl <s > Superseded incarnation blacklist TTL sec, 0=disabled (default: 300)\n"
+      << "  --telemetry-stale-ms <ms>     Telemetry staleness threshold ms (default: 5000)\n"
+      << "  --hotness-bytes <bytes>       Fixed HotnessSketch byte budget >= 64 (default: 8388608)\n"
+      << "  --hotness-halflife <sec>      HotnessSketch half-life decay interval sec, 0=disabled (default: 300)\n"
+      << "  --zmq-sub <ep|model|inst[|t]> Add static ZMQ KV Event subscription (repeatable)\n"
+      << "  --gc-interval-ms <ms>         Background GC tick interval ms, 0=disabled (default: 50)\n"
+      << "  --gc-batch <n>                Background GC rows per tick >= 1 (default: 64)\n"
+      << "  -h, --help                    Show this help\n";
 }
 
 }  // namespace
@@ -61,6 +93,7 @@ void print_usage(const char* prog) {
 int main(int argc, char** argv) {
   kvcm::index::IndexEngine::Config eng_cfg;
   kvcm::index::HttpServerConfig http_cfg;
+  std::vector<kvcm::index::ZmqSubscriptionSpec> initial_zmq_subs;
 
   try {
     for (int i = 1; i < argc; ++i) {
@@ -99,6 +132,9 @@ int main(int argc, char** argv) {
       } else if (arg == "--max-chunks") {
         eng_cfg.model_defaults.max_chunks = static_cast<size_t>(
             parse_u64_arg(arg, need_val(arg), 0, std::numeric_limits<size_t>::max()));
+      } else if (arg == "--max-hbm-chunks") {
+        eng_cfg.model_defaults.max_hbm_chunks = static_cast<size_t>(
+            parse_u64_arg(arg, need_val(arg), 0, std::numeric_limits<size_t>::max()));
       } else if (arg == "--session-shards") {
         const size_t s = static_cast<size_t>(
             parse_u64_arg(arg, need_val(arg), 1, kvcm::index::kMaxSessionShards));
@@ -119,14 +155,20 @@ int main(int argc, char** argv) {
           throw std::invalid_argument("--ref-shards must be a power of 2");
         }
         eng_cfg.block_refs.num_shards = s;
-      } else if (arg == "--max-zero-ref-queue") {
-        eng_cfg.block_refs.max_zero_ref_queue = static_cast<size_t>(
-            parse_u64_arg(arg, need_val(arg), 1, std::numeric_limits<size_t>::max()));
-      } else if (arg == "--high-water-path") {
-        eng_cfg.directory.high_water_path = need_val(arg);
-      } else if (arg == "--tombstone-ttl") {
-        eng_cfg.directory.tombstone_ttl_sec = static_cast<uint32_t>(
+      } else if (arg == "--replaced-blacklist-ttl" || arg == "--tombstone-ttl") {
+        eng_cfg.directory.replaced_blacklist_ttl_sec = static_cast<uint32_t>(
             parse_u64_arg(arg, need_val(arg), 0, std::numeric_limits<uint32_t>::max()));
+      } else if (arg == "--telemetry-stale-ms") {
+        eng_cfg.telemetry.stale_ttl_ms = parse_u64_arg(
+            arg, need_val(arg), 0, std::numeric_limits<uint64_t>::max());
+      } else if (arg == "--hotness-bytes") {
+        eng_cfg.hotness.size_bytes = static_cast<size_t>(
+            parse_u64_arg(arg, need_val(arg), 64, std::numeric_limits<size_t>::max()));
+      } else if (arg == "--hotness-halflife") {
+        eng_cfg.hotness.halflife_sec = static_cast<uint32_t>(
+            parse_u64_arg(arg, need_val(arg), 0, std::numeric_limits<uint32_t>::max()));
+      } else if (arg == "--zmq-sub") {
+        initial_zmq_subs.push_back(parse_zmq_sub_arg(need_val(arg)));
       } else if (arg == "--gc-interval-ms") {
         eng_cfg.gc_interval_ms = static_cast<uint32_t>(
             parse_u64_arg(arg, need_val(arg), 0, std::numeric_limits<uint32_t>::max()));
@@ -146,6 +188,9 @@ int main(int argc, char** argv) {
 
   try {
     kvcm::index::IndexEngine engine(eng_cfg);
+    for (auto& spec : initial_zmq_subs) {
+      engine.add_zmq_subscription(std::move(spec));
+    }
     kvcm::index::IndexHttpServer server(engine, http_cfg);
 
     struct sigaction sa{};
@@ -177,8 +222,11 @@ int main(int argc, char** argv) {
     });
 
     std::cout << "kvcm_index_server listening on " << http_cfg.host << ":" << port
-              << " (threads=" << http_cfg.threads
-              << ", shards=" << eng_cfg.model_defaults.num_shards << ")\n"
+              << " (boot_id=" << engine.service_boot_id()
+              << ", threads=" << http_cfg.threads
+              << ", shards=" << eng_cfg.model_defaults.num_shards
+              << ", zmq=" << (kvcm::index::ZmqKvEventSubscriber::compiled_with_zmq() ? "on" : "off")
+              << ")\n"
               << std::flush;
     server.listen_after_bind();
 

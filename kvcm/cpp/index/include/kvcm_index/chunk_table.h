@@ -96,6 +96,7 @@ class ChunkTable {
   struct ProbeBlockResult {
     PoolState pool_state = PoolState::kUnknown;
     uint8_t media = kMediaNone;
+    uint32_t live_dram_replicas = 0;
   };
   struct GcStepResult {
     size_t scanned = 0;
@@ -138,7 +139,8 @@ class ChunkTable {
 
   BatchRemoveResult batch_remove_pool(const std::vector<Digest32>& digests,
                                       uint32_t ttl_sec,
-                                      uint32_t now_sec);
+                                      uint32_t now_sec,
+                                      uint8_t clear_media = kMediaAll);
 
   GcStepResult gc_sweep_one_shard(const InstanceDirectory& dir,
                                   size_t batch_size,

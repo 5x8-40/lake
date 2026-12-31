@@ -1,465 +1,225 @@
 # D8c：共享池管理面 C++ 统一索引设计
 
 > **代码位置**：`kvcm/cpp/index/`（C++20 实现）。
-> **适配基线**：Mooncake `v0.3.13.post1`（零修改 Mooncake 源码）；块表结构参考阿里 Tair KVCM（`alibaba/tair-kvcache`）的分桶平铺哈希、小集合内联与大集合溢出思路，会话亲和与块级引用计数投影参考 SGLang `#29173`、vLLM `#48501`/`#51428` 与本仓 [`D8-joint-scheduling.md`](D8-joint-scheduling.md)。
+> **适配基线**：Mooncake `v0.3.13.post1`（零修改 Mooncake 源码）、vLLM `0.30.0` / `vllm-ascend 0.30.0`（支持原生 ZMQ KV Events 与 32 字节链式 SHA-256 哈希值）、系统原生 `libzmq >= 4.3.4`（兼容 Ubuntu `libzmq3-dev 4.3.5` 与 openEuler/HCE 3.0 `zeromq-devel 4.3.4`）。
 
 ---
 
-## 1. 职责边界
+## 1. 这套索引解决什么问题
 
-同一个前缀的 KV 块可能分布在多台推理实例的共享 DRAM 池或二级存储介质（3FS / 本地盘 / NoF）中。Router 选路、D8 L0/L1/L2 会话主动生命周期调度与池侧缓存治理需要通过管理面索引回答三类问题：
-1. **块可用性视图**：每个候选实例从头连续本地命中多少 token（`local_prefix_tokens`）、共享池内可拼齐多少 token（`pool_prefix_tokens`）、候选实例补拉后可达多少 token（`fillable_prefix_tokens`），以及按逻辑块聚合的缺失区间（`ranges`）。
-2. **会话亲和与主动生命周期视图**：当请求携带 `session_id` 时，该会话当前所处的 7 态生命周期状态（`state`）、最近一次执行的实例及其在线存活性、前缀长度（`prefix_len`），以及供 D8 L1/L2 决策消费的停顿预估（`eta_ms`）与复算收益提示（`reuse_prob`）。
-3. **块级活跃引用计数与可回收提示（Hint）**：在发生上下文压缩（`compact`）、会话结束、容量淘汰或 TTL 到期时，精确计算哪些逻辑块的活跃会话引用计数归零（`zero_ref_hashes`），将其作为**可回收提示（Hint）**释放活跃会话保护，交由控制面结合公共前缀保护（如无 `session_id` 流量复用的公共 System Prompt）或共享池淘汰策略决定是否触发 Mooncake 主动删除，防止误删其他活跃会话或公共前缀块。
+大模型推理服务里，同一段历史前缀的 KV 块可能同时分散在三个层级：
+1. **L0 显存（HBM）**：正在执行推理的节点本地显存里，命中后几乎零搬迁、直接复用；
+2. **L1 共享内存池（DRAM）**：本机 DRAM 或集群内其他节点的 Mooncake 共享 DRAM 池里，需要跨机 RDMA 拉取；
+3. **L2 二级共享介质（3FS / NoF / Mooncake 冷层）**：已降层到共享磁盘或网络存储里，拉取带宽低于内存池、高于重新计算。
 
-系统按三层划分状态与职责：
+如果 Router 只看共享内存池、看不见各节点 HBM 现状和实时排队拥塞，就容易把请求送去「DRAM 里有、但 HBM 没命中且排队很长」的节点，或者在多条相同前缀请求并发到达时把它们全砸向同一台节点导致踩踏。
+
+本服务（`kvcm_index_server`）作为单实例纯内存索引服务运行在管理面，一次查询就能给 Router 与调度器返回五类事实：
+1. **三层前缀命中长度**：每个候选节点在 L0 HBM 已确认命中多少 token（`hbm_prefix_tokens`）、刚派发在途预计会命中的 token（`speculative_hbm_prefix_tokens`）、L1 本地 DRAM 命中多少 token（`local_dram_prefix_tokens`）、L1 共享池全局可拼齐多少 token（`pool_prefix_tokens`），以及综合 L0 + L1 + L2 无需重算的总前缀长度（`fillable_prefix_tokens`）。
+2. **按来源切分的缺段补拉清单（`fetch_segments`）**：候选节点本地 HBM 没命中的块，按连续区间合并，逐段写明精确来源（`remote_dram`、`3fs`、`nof`、`local_disk`、`secondary_media`、`missing`、`unknown`），供执行侧按优先级补拉或重算。
+3. **节点实时遥测（`candidates[].telemetry`）**：各候选节点当前排队 token 数、预估排队时延、HBM 占用率与网卡出口利用率，以及超过 5 秒未更新时的过期标记（`stale`），供预测 TTFT 路由公式直接计算。
+4. **前缀热度与当前副本数（`prefix_hotness`）**：统计这段前缀最近有多热（最高分、平均分、最热块下标）以及最热块目前在 DRAM 池里有几份副本，辅助控制面识别单副本热点并触发跨节点热复制。
+5. **会话亲和与块引用事实（`session`、`ref_counts`）**：当请求携带 `session_id` 时，随路返回上次执行节点、是否在线、前缀长度以及 D8 七态生命周期信息（`state`、`eta_ms`、`reuse_prob`）；当控制面按需核查某个块是否正被活跃会话使用时，通过 `POST /blocks/ref_counts` 直接返回实时引用计数。
+
+---
+
+## 2. 系统职责边界与双路隔离护栏
 
 | 层 | 持有状态 | 职责 | 边界 |
 |---|---|---|---|
-| **KVT 管理面统一索引**（本文，`kvcm/cpp/index/`） | 实例目录 + 模型规格映射 + 块状态表（逻辑块哈希值 → 本地副本集合 / 全池状态 / 二级介质） + 会话状态表（`session_id` → 亲和、D8 主动生命周期信号与前缀列表） + 块引用计数表（`(model_spec, chunk_hash)` → 活跃引用计数与有界零引用提示队列） | 作为路由、L0/L1/L2 调度与缓存治理的统一状态索引视图，一次查询联合返回逻辑块命中与会话快照；维护实例在线状态、重启隔离、精确引用计数与后台周期清理；未来引擎负载、网络链路状态均以同级独立表扩展 | 按职责分表，逻辑块表只记录完整逻辑块状态，不存 TP/DP 分片数、物理 URI、segment 或会话信息；不承担物理搬迁编排、保活执行与最终删池裁决 |
-| **KVCM 控制面**（`kvcm/kvcm/`） | 自身执行态：实例拓扑、任务台账（`tasks`）、保活注册表（`keepalive`） | 接收 Router 下发的实例级 intent，按各实例自身 TP 配置展开物理分片并调度 Mooncake copy/promote；维护块级保活租约；消费零引用可回收提示队列并结合公共前缀策略执行池侧删除或降层；上报实例级就绪状态 | 只管控制面自身执行态，与会话/块索引视图彻底解耦 |
-| **Mooncake Master** | 物理分片副本、segment、lease、全局副本计数 | 持有物理分片真值；全池最后一份副本移除时发布全局 `removed` 事件；提供零副作用 Admin `/batch_query_keys` 供低频抽查 | 零源码修改，不承担前缀、会话与路由语义 |
+| **KVCM 统一索引（本文，`kvcm/cpp/index/`）** | 实例目录 + 模型规格映射 + L0 `HbmTable` + L1/L2 `ChunkTable` + ZMQ 订阅器 + 节点遥测表 + 热度草图 + 会话表与块引用计数表 | 维护全集群三层位置视图、实时排队遥测、前缀热度与会话亲和；一次 HTTP 查询吐出选路与补拉所需的全部事实 | 纯内存无外挂依赖、每次启动生成随机 `service_boot_id`；只记录完整逻辑块状态，不存 TP/DP 分片数、物理 URI 或 segment；不做物理搬迁编排、保活租约与最终删池裁决 |
+| **KVCM 控制面（`kvcm/kvcm/`）** | 实例拓扑、任务台账、保活租约 | 接收选路与治理意图，按各实例 TP 展开物理分片并调度 Mooncake copy / promote / remove；上报共享池就绪与对账状态 | 专注执行态，不持有全局前缀与 HBM 索引 |
+| **推理引擎（vLLM / SGLang）** | 本地 HBM 显存与请求排队队列 | 通过 ZMQ PUB 推送 HBM 块增删与清空事件；定期上报节点排队与网卡遥测 | 零修改引擎推理主路径，沿用原生 ZMQ 协议 |
+| **Mooncake Master** | 物理分片副本、segment、lease | 持有物理分片真值；全池最后一份副本移除时通知池侧下线；提供零副作用 Admin 抽查接口 | 零修改 Mooncake 源码 |
 
-四条核心边界规则：
-- **按逻辑块建索引，PD 异构 TP 共用同一模型规格块表**：块状态表以整段 `block_size` 个 token 对应的逻辑块哈希值为键，只记录完整逻辑块在哪些实例或共享池中可用。`model_spec` 是逻辑模型命名空间键（与 TP/DP 物理分片解耦），`block_size`、`kv_dtype`、`hash_seed` 作为该命名空间的注册属性保存。Prefill（如 TP=2/4）与 Decode（如 TP=8）只要模型规格一致，就共用同一个 `model_spec` 对应的块状态表直接复用前缀；按实例 TP 展开物理分片键与跨 TP 重排由 KVCM 控制面和传输层完成。
-- **失效粒度区分全池移除与单实例预留接口**：当 Mooncake Master 确认整个共享池中该逻辑块的最后一份副本已被删除（通过全局 `removed` 事件或低频 Admin 抽查确认）时，索引将该逻辑块标记为全池缺失，并清空所有实例的本地副本记录；同时索引保留单实例本地失效接口 `POST /batch_invalidate_instance`（**目标态预留接口**：当前 KVCM 控制面尚未接通单实例读池失败上报通路，现状依赖全池 `removed` 事件、低频对账与 TTL 兜底），未来接通后可只移除故障实例的本地副本记录而保留全池及其他实例副本。
-- **会话状态与块状态同级分表、零耦合**：多条会话共享同一段公共前缀（如系统提示词或共享代码库），将 `session_id` 或引用计数塞入块行会破坏共享语义并膨胀百万级块表内存。本服务在 `IndexEngine` 内将 `SessionTable` 与 `BlockRefTable` 均作为与 `ChunkTable` 同级的独立分桶表维护，严守 `ChunkRow` 固定 32 B（100 万块净增内存约 85–90 MiB），未被引用的冷块在 `BlockRefTable` 中零额外内存占用。
-- **单键 `session_id` + `merge_prefix` 兜底并行分叉 + `zero_ref` 可回收 Hint**：`SessionTable` 采用纯单键 `session_id` 建模（独立子会话天然分配独立 `session_id`）；当上游存在同 `session_id` 并行分叉回写场景时，写入方传入 `merge_prefix=true` 增量并入新块哈希值（仅新增 `+1`，绝不扣减旧分叉块引用），默认 `merge_prefix=false` 则执行精确集合 diff 覆盖（适配常规追加与 `compact` 重写）。`BlockRefTable` 产出的 `zero_ref` 事件定义为**可回收提示（Hint）**，仅代表活跃会话引用归零、解除会话级保护，是否物理删除由控制面叠加公共前缀保护或容量策略裁决。
+五条核心架构护栏：
+1. **L0 HBM 与 L1/L2 共享池严格双路隔离**：引擎 ZMQ 事件、`/hbm/events`、`/hbm/snapshot`、`/hbm/speculative` 只允许修改 `HbmTable`；Mooncake 与二级介质接口（`/batch_mark_ready`、`/batch_remove_pool`、`/batch_apply_pool_status`、`/batch_invalidate_instance`）只允许修改 `ChunkTable`。两条通道彻底解耦，HBM 清空（`AllBlocksCleared`）绝不会误伤 DRAM 共享池记录，共享池淘汰也绝不会误删节点显存里的活块。
+2. **实例双单调编号（`inst_id` 与 `hbm_slot_id` 独立递增）**：实例目录为每台在线实例分别维护 DRAM 编号 `inst_id` 和 HBM 编号 `hbm_slot_id`。当某台引擎触发 `AllBlocksCleared`、快照重建或 ZMQ `publisher_id` 变化时，只推进该实例的 `hbm_slot_id`，瞬间在 O(1) 时间内把该实例在 `HbmTable` 里的全部旧显存块屏蔽失效，同时保持 `inst_id` 不变，DRAM 共享池里的本机块不受任何影响。
+3. **纯内存单实例设计，取消任何本地磁盘文件**：服务每次启动使用 OpenSSL 密码学随机数生成 32 位十六进制 `service_boot_id` 并在 `/healthz`、`/stats` 与各注册响应中返回。若索引服务自身重启，上游只需检测到 `service_boot_id` 变化即可重新注册实例与同步快照，彻底省去磁盘持久化状态文件的运维复杂度与权限故障面。
+4. **网络短时抖动可原号重连，仅对被新进程顶替的旧号短期拉黑**：主动注销（`POST /instances/unregister`）只将实例移出在线集合，不再拉黑其运行代次 `incarnation`，网络闪断后同一进程可用原 `incarnation` 立即重连。只有当新启动的同名进程携带新 `incarnation` 顶替在线旧进程时，才将旧进程的 `(instance_name, old_incarnation)` 记入 300 秒短期黑名单，防止旧进程重启前在途发出的迟到写请求污染新进程状态。
+5. **按逻辑块建索引，异构 TP 共用同一模型规格**：所有块表均以整段 `block_size` 个 token 的 32 字节链式 SHA-256 哈希值为键。Prefill（如 TP=2/4）与 Decode（如 TP=8）只要 `model_spec` 一致，共用同一张 `HbmTable` 与 `ChunkTable` 直接复用前缀。
 
 ---
 
-## 2. 索引结构总览
+## 3. 整体架构与内部组件说明
 
-索引服务对外暴露统一的 HTTP/1.1 JSON 接口，外部调用方（Router、KVCM 控制面、对账与回收任务）只需按接口协议交互，不感知服务内部的表划分。服务内部在内存中采用 **2+3 结构**（**2 个轻量元数据**：`模型规格映射`、`实例目录`；**3 张核心索引表**：`块状态表 ChunkTable`、`会话状态表 SessionTable`、`块引用计数表 BlockRefTable`），各表物理隔离、按职责独立分桶，并由后台清理线程周期回收已下线实例编号、过期块行、过期会话及到期黑名单；块状态表采用分桶平铺哈希表，不构建前缀树，也不维护「实例 → 块」反向索引（选型论证见 §4）。
+![KVCM C++ 共享池管理面统一索引架构图](kvcm-shared-pool-index-arch.svg)
 
-![管理面共享池统一索引结构总览](kvcm-shared-pool-index-arch.svg)
+服务内部按职责拆为 **2 个轻量目录 + 5 组核心状态组件 + 1 个原生 ZMQ 后台订阅器**，各表物理隔离、按分桶独立加锁，并由后台清理线程周期回收下线编号、过期行与过期会话：
 
-下面依次给出 2 个轻量元数据与 3 张核心索引表的字段定义、枚举口径与样例记录。
+### 3.1 实例目录（`InstanceDirectory`）
 
-### 表 1：实例目录（`InstanceDirectory`）
+推理进程故障后常以同名原地重启，重启后原显存和本地内存状态全部清零。实例目录以 `(instance_name, incarnation)` 识别运行代次，为每次有效注册分配永不复用的 4 字节单调递增 DRAM 编号 `inst_id` 与 HBM 编号 `hbm_slot_id`（`0` 表示空槽）。
 
-推理进程发生故障后常以同一 `instance_name` 原地重启，重启后该进程原有的本地内存缓存已全部丢失。为区分同名实例的旧进程与新进程，每次推理进程启动分配一个唯一的运行标识 **`incarnation`（运行代次）**（如进程启动 UUID `run-b1`、`run-b2`）。实例目录为每次有效注册分配单调递增、永不复用的 4 字节短整数编号 `inst_id`（`0` 表示空槽）。
+- **无锁写时复制快照**：注册、注销、推进 `hbm_slot_id` 属于低频变更，写锁内复制新只读 `Snapshot` 后原子发布，读路径通过线程本地缓存校验 `epoch` 即可无锁判活（编号跨度不超过 `1,048,576` 时自动物化为 O(1) 滑窗位图，超大跨度回退哈希集合）。
+- **O(1) 隔离重启与清空**：同名换代重启同时更换 `inst_id` 与 `hbm_slot_id`；引擎 HBM 清空或快照重建只调用 `advance_hbm_epoch` 更换 `hbm_slot_id`；被顶替的旧代次进入默认 300 秒短期黑名单，超时由后台清理线程移除。
 
-**关键机制说明**：
-- **过期墓碑（下线实例短期黑名单）**：当某台推理实例注销或同名换代重启后，旧进程对应的编号会立即移出在线集合，并记入一份短期黑名单（即墓碑表，默认保留 300 秒）。在黑名单有效期内，旧进程重启前在途发出的迟到写请求、注销请求，或同地址旧运行代次的迟到重注册都会被直接拦截，避免旧进程脏数据污染新进程状态；超过保留期后由后台清理线程自动移除。
-- **只读快照无锁读与高水位持久化**：实例上线下线属于低频变更，每次目录变更时在写锁内复制出一份新的只读快照并原子替换，读路径（每秒数十万次查询）全程无锁读取当前快照；同时把已分配的最大实例编号持久化到本地高水位文件，防止索引服务自身重启后重新从 `1` 分配编号而与历史残留编号发生撞号。
+### 3.2 模型规格映射（`IndexEngine::models_`）
 
-| 子结构 | Key | Value | 作用与样例 |
-|---|---|---|---|
-| 在线实例名映射 | `instance_name`（字符串） | `inst_id`（`uint32_t`）、`incarnation`（字符串） | `"prefill-0" -> {1, "run-a1"}`、`"decode-0" -> {2, "run-b1"}`；支持零拷贝 `string_view` 查找 |
-| 在线编号集合 | `inst_id`（`uint32_t`） | 是否在线（1 bit 位图或哈希集合） | 编号跨度不超过 `1,048,576` 时物化为滑窗位图，读路径 O(1) 判活，超大跨度回退哈希集合 |
-| 过期墓碑（下线黑名单） | `inst_id`（`uint32_t`） | `instance_name`、`incarnation`、`expire_sec`（到期单调秒） | 短期拦截已下线旧进程的迟到写请求与旧代次重注册，到期由后台清理回收 |
+`model_spec` 是逻辑模型命名空间键（如 `"qwen3-v1-b128-bf16"`），保存 `model_id`、`kv_dtype`、`block_size`、`hash_seed` 等注册属性，并各自指向一对独立的 `HbmTable` 与 `ChunkTable`。重复注册相同配置幂等返回，属性冲突返回 HTTP `400`。
 
-### 表 2：模型规格映射（`IndexEngine::models_`）
+### 3.3 L0 显存块表（`HbmTable`，单行 32 字节）
 
-`model_spec` 是逻辑模型命名空间键（不涉及 TP/DP 物理分片），由调用方在注册或查询时传递。同一模型权重版本下，所有 Prefill / Decode 实例无论 TP 配比如何均共用该 `model_spec` 对应的块状态表；`block_size`、`kv_dtype`、`hash_seed` 等配置作为注册属性保存在 Value 中，重复注册相同配置具备幂等性，属性冲突返回 HTTP `400`。
+每个 `model_spec` 独享一张 256 分桶平铺哈希表，专门记录逻辑块在各推理节点 HBM 中的**确认态**与**在途推测态**。编译期强制断言 `sizeof(HbmRow) == 32` 且 `sizeof(std::pair<Digest32, HbmRow>) == 64`（键值对正好占满 1 条 64 字节 CPU 缓存行）：
 
-| Key：`model_spec` | 属性 Value：`model_id` | 属性 Value：`kv_dtype` | 属性 Value：`block_size` | 属性 Value：`hash_seed` | 路由目标 |
-|---|---|---|---:|---|---|
-| `"qwen3-v1-b128-bf16"` | `"qwen3-32b"` | `"bf16"` | `128` | `"vllm-none-hash"` | `ChunkTable #A` |
-| `"llama3-v1-b128-fp8"` | `"llama3-70b"` | `"fp8"` | `128` | `"0"` | `ChunkTable #B` |
-
-### 表 3：块状态表（`ChunkTable`）
-
-每个 `model_spec` 独享一张分桶平铺哈希表（默认 256 个分桶，每桶独立读写锁），占块索引主体内存。表内状态字段统一采用数字枚举编码：
-
-**`PoolState`（全池可用状态，`uint8_t` 枚举）**：
-
-| 枚举值 | 常量名 | 含义 |
-|---:|---|---|
-| `0` | `kUnknown` | 未收录或未知状态 |
-| `1` | `kAbsent` | 确认共享 DRAM 池无可用副本 |
-| `2` | `kPresent` | 确认共享 DRAM 池有可用副本 |
-
-**`MediaMask`（二级存储介质，`uint8_t` 位掩码枚举，可按位或组合，取值 `0..7`）**：
-
-| 枚举值 | 常量名 | 含义 |
-|---:|---|---|
-| `0` | `kMediaNone` | 无二级介质副本记录 |
-| `1` | `kMediaDisk` | 3FS / 共享磁盘（`1 << 0`） |
-| `2` | `kMediaLocalDisk` | 本机本地盘（`1 << 1`） |
-| `4` | `kMediaNof` | NoF 存储（`1 << 2`） |
-| 组合值（如 `5`） | `kMediaDisk \| kMediaNof` | 同时存在于多种二级介质时按位或叠加 |
-
-**Key / Value 精确内存布局**（编译期断言 `sizeof(ChunkRow) == 32` 且 `sizeof(std::pair<Digest32, ChunkRow>) == 64`，一对 `Key + Value` 恰好占满 1 条 64 B CPU 缓存行）：
-
-| 区域 | 字节偏移 | 字节宽 | 字段名与 C++ 类型 | 用途与对齐说明 |
+| 区域 | 字节偏移 | 宽度 | 字段 | 作用 |
 |---|---:|---:|---|---|
-| **Key（32 B）** | `0..31` | `32 B` | `Digest32`（`std::array<uint8_t, 32>`） | 逻辑块链式 SHA-256 哈希值：前 8 字节作桶内免二次散列哈希，次 8 字节（偏移 `8..15`）作分桶路由 |
-| **Value（32 B `ChunkRow`）** | `0..15` | `16 B` | `inline_ids[4]`（`uint32_t[4]`） | 行内内联副本槽位，直接存放最多 4 个活跃实例的 `inst_id`，绝大多数块（单/双副本）全程零堆分配 |
-| | `16..23` | `8 B` | `overflow`（`std::unique_ptr<std::vector<uint32_t>>`） | 溢出指针：当单块在线副本数超过 4 时，在堆上按升序存放全部在线 `inst_id`；副本数回落到 `<= 4` 时搬回 `inline_ids` 并立即释放堆内存 |
-| | `24..27` | `4 B` | `deadline_sec`（`uint32_t`） | **4 字节无符号整数单调秒级 TTL**（可覆盖约 136 年，绝非 4 bit）：`0` 表示永不过期，`>= 1` 表示到期单调秒（64 位饱和加法防溢出），同时用于保护未过期的全池缺失负缓存行 |
-| | `28` | `1 B` | `revision`（`uint8_t`） | 内部修订版本号：每次就绪写入、单实例失效或全池移除均递增，供后台清理与并发更新校验行版本 |
-| | `29` | `1 B` | `state_len`（`uint8_t`） | 低 4 bit 存 `inline_len`（内联有效槽数 `0..4`），高 4 bit 存 `pool_state`（`PoolState` 枚举 `0/1/2`） |
-| | `30` | `1 B` | `media`（`uint8_t`） | `MediaMask` 位掩码（`0..7`）；因 `ChunkRow` 含 8 B 指针需 8 字节对齐，末尾 4 个 1 字节字段刚好填满 `28..31` 凑齐 32 B，因此 `pool_state` 与 `media` 无需再跨字段位压缩，保留直接字节读写效率 |
-| | `31` | `1 B` | `referenced`（`ClockRef`，1 B `mutable std::atomic<uint8_t>`） | 分桶 Clock 淘汰访问标记位：读路径在共享锁内原子置 `1`，淘汰扫描时清 `0` 给予二次机会，零数据竞争 |
+| **Key（32 B）** | `0..31` | `32 B` | `Digest32` | 逻辑块 32 字节链式 SHA-256 哈希值（前 8 B 桶内直算、次 8 B 分桶路由） |
+| **Value（32 B `HbmRow`）** | `0..15` | `16 B` | `inline_slots[4]`（`uint32_t[4]`） | 最多内联 4 个确认持有该块 HBM 副本的 `hbm_slot_id`，零堆分配 |
+| | `16..23` | `8 B` | `overflow`（`unique_ptr<vector<uint32_t>>`） | 确认副本超 4 台时堆上按升序存放；副本回落至 `<= 4` 时搬回内联并立即释放堆内存 |
+| | `24..27` | `4 B` | `spec_slot_id`（`uint32_t`） | 最近一次在途派发记录的目标节点 `hbm_slot_id`（防并发踩踏） |
+| | `28..29` | `2 B` | `spec_deadline_mod`（`uint16_t`） | 推测态到期单调秒（对 65536 取模，默认 2 秒 TTL，环绕安全比较） |
+| | `30` | `1 B` | `flags`（`uint8_t`） | 低 4 bit 存内联有效槽数 `0..4`，`bit 4` 标记推测槽是否激活 |
+| | `31` | `1 B` | `referenced`（`ClockRef`） | 1 字节原子访问标记位，供分桶 Clock 淘汰零竞争使用 |
 
-样例记录（对应 `ChunkTable #A`）：
+### 3.4 L1/L2 共享池块表（`ChunkTable`，单行 32 字节）
 
-| Key：`chunk_hash`（32 B） | `pool_state` | `media` | `instances`（本地有副本的 `inst_id`） | 业务含义 |
-|---|---:|---:|---|---|
-| `dc7cd136...`（块 0） | `2` | `0` | `[1, 2]` | `prefill-0(1)` 与 `decode-0(2)` 本地都有副本 |
-| `6a2573c8...`（块 1） | `2` | `0` | `[1]` | 仅 `prefill-0(1)` 本地有；`decode-0(2)` 可从共享池拉取 |
-| `eb4d29dc...`（块 2） | `1` | `1` | `[]` | DRAM 池已无副本，3FS（`media=1`）上有副本 |
-| *未收录的块 3* | `0`（隐式） | `0` | `[]` | 索引未知该块 |
+每个 `model_spec` 独享一张 256 分桶平铺哈希表，记录逻辑块在 L1 本地 DRAM、L1 共享池与 L2 二级共享介质中的可用状态。编译期同样断言 `sizeof(ChunkRow) == 32` 且键值对共 64 字节：
 
-### 表 4：会话状态表（`SessionTable`）
+- **`PoolState`（`uint8_t`）**：`0 = kUnknown`（未知）、`1 = kAbsent`（确认共享 DRAM 池无副本）、`2 = kPresent`（确认共享 DRAM 池有副本）。
+- **`MediaMask`（`uint8_t` 位掩码，`0..7`）**：`1 << 0 = kMediaDisk`（3FS 共享磁盘）、`1 << 1 = kMediaLocalDisk`（Mooncake 冷层提示）、`1 << 2 = kMediaNof`（NoF 网络存储），支持按位或叠加。
+- **内存布局**：`inline_ids[4]`（16 B，最多内联 4 个本机 DRAM `inst_id`）+ `overflow`（8 B，超 4 副本自动溢出并支持回缩）+ `deadline_sec`（4 B 单调秒级 TTL，保护负缓存行）+ `revision`（1 B）+ `state_len`（1 B）+ `media`（1 B）+ `referenced`（1 B 原子 Clock 位）。
 
-与 `ChunkTable` 同级的独立分桶哈希表（默认 64 分桶，默认上限 `100,000` 条活跃会话），承接 [`D8-joint-scheduling.md`](D8-joint-scheduling.md) 的会话亲和选路与 L0/L1/L2 主动生命周期视图。表主键采用纯单键 **`session_id`**（透明 `string_view` 查找，零堆字符串分配），独立子会话直接对应独立 `session_id`；同 `session_id` 并发分叉通过 `POST /sessions/upsert` 可选布尔位 `merge_prefix=true` 做增量并集兜底。
+### 3.5 原生 ZMQ 订阅器（`ZmqKvEventSubscriber`，`libzmq >= 4.3.4`）
 
-**`SessionState`（会话生命周期状态，`uint8_t` 枚举，与 D8 §5.2 7 态逐项对应）**：
+服务内置单后台轮询线程直接通过标准 `<zmq.h>` C API（兼容 `libzmq >= 4.3.4`，不依赖 `4.3.5` 独有符号，无需引入 `cppzmq` 或新增第三方子模块）订阅 vLLM / SGLang 引擎的 ZMQ PUB 端口：
+- **协议解析零新增依赖**：复用已有 `nlohmann::json::from_msgpack` 解析标准 3 帧消息 `[topic, seq_big_endian_u64, msgpack_payload]`，同时兼容 vLLM tagged-array 与 tagged-map 两种 `EventBatch` 编码格式，自动过滤非 GPU 介质事件（仅接纳 `GPU` 或未声明介质字段的事件）。
+- **双键桥接 LRU（32 字节 SHA-256 与 64 位整数哈希值双路接入）**：若引擎直接下发 32 字节 `bin` SHA-256 块哈希值，直接写入 `HbmTable`；若上游旧版引擎下发 64 位整型 `block_hash`，订阅器利用 `token_ids` + `parent_block_hash` 结合每订阅点独立的双键有界 LRU 实时还原 32 字节链式 SHA-256，并在收到 `BlockRemoved` 时自动按 64 位键反查出 32 字节哈希值完成精准清除。
+- **序号跳变观测与 `publisher_id` 自动重启恢复**：按 `(endpoint, topic)` 追踪连续 `seq` 号，发现跳变自动累加 `seq_gaps` 指标；检测到 `publisher_id` 变更自动调用 `advance_hbm_epoch` O(1) 清空旧显存视图。
+- **动态热管理**：支持启动参数 `--zmq-sub` 静态配置，也支持运行时调用 `POST /hbm/subscriptions/add`、`POST /hbm/subscriptions/remove` 与 `GET /hbm/subscriptions` 零重启增删订阅。
 
-| 枚举值 | 常量名 | 含义 |
-|---:|---|---|
-| `0` | `kObserving` | 观察期（首轮或尚未满足驻留门槛） |
-| `1` | `kActive` | 活跃推理中 |
-| `2` | `kPaused` | 轮间停顿（工具调用 / 等待用户输入） |
-| `3` | `kRetained` | 明确保留（已固定驻留或预保留前缀） |
-| `4` | `kReleasing` | 正在释放或降层中 |
-| `5` | `kClosed` | 已结束（Clock 淘汰时优先回收） |
-| `6` | `kMigrating` | 迁移中（节点下线触发搬迁，完成后回切活跃） |
+### 3.6 节点实时遥测表（`InstanceTelemetryTable`，`< 64 KiB`）
 
-**`SessionTable` 定稿字段表（含写方、读方与串联业务流程）**：
+独立无锁写时复制快照表，以 `inst_id` 为键记录各推理节点上报的 `queued_tokens`、`est_queue_delay_ms`、`hbm_used_ratio`、`nic_egress_util` 与接收单调时间戳。查询热路径直接按本次已获取的实例目录无锁读取，超过 `telemetry_stale_ms`（默认 5000 ms）未更新自动置 `stale = true`，后台清理线程定期剔除已下线实例的遥测记录。整张表覆盖上千节点也仅占不到 `64 KiB`。
 
-| 区域 | 字段名 | 类型与上限 | 写方 | 读方 | 串联业务流程 |
-|---|---|---|---|---|---|
-| **Key** | `session_id` | `std::string`（`<= 256 B`） | Router / 会话编排器（`POST /sessions/upsert`） | Router（`POST /query*`）、D8 调度器（`/sessions/get`） | 单键唯一标识一条会话，支撑零堆分配透明查找与跨轮亲和关联 |
-| **核心 7 项** | `model_spec` | `std::string`（`<= 256 B`） | Router / 会话编排器（携带非空 `prefix_hashes` 时必填） | `BlockRefTable`、Router、控制面 | 绑定块引用计数命名空间作用域；`merge_prefix=true` 时禁止跨模型混并前缀（返回 `400`） |
-| | `prefix_hashes` | `std::vector<Digest32>`（保序去重，`<= 4096` 块） | Router / 会话编排器（`merge_prefix=false` 覆盖 diff；`merge_prefix=true` 并集追加） | `BlockRefTable`、控制面（`/sessions/get`） | 驱动 `BlockRefTable` 活跃引用计数增减；`/query*` 仅返回 `prefix_len` 零拷贝视图 |
-| | `last_instance_name` | `std::string`（`<= 256 B`） | Router（请求完成后回写最近执行实例名） | Router（L0 选路亲和）、D8 L2 迁移决策 | 为多轮连续请求提供上次执行实例亲和提示 |
-| | `last_inst_id` | `uint32_t`（4 B） | `IndexEngine` 写入时按 `InstanceDirectory` 自动解析（显式传入时校验一致） | `SessionTable::get_view`（按快照 O(1) 计算 `last_instance_live`） | 实例原地重启换号后瞬时将 `last_instance_live` 翻为 `false`，杜绝重启 ABA 误路由 |
-| | `expires_at_sec` / `ttl_sec` | `uint32_t` × 2（单调秒，默认 TTL `3600 s`） | Router / D8 L1 保留策略（`ttl_sec=0` 立即删除并释放引用） | 查询判活、Clock 淘汰、后台周期 GC | 防止会话表无限膨胀，并在会话长期静默到期时自动释放 `BlockRefTable` 引用并产出零引用 Hint |
-| | `updated_at_sec` | `uint32_t`（单调秒） | `SessionTable` 每次 `upsert` 自动写入 | D8 L1/L2 调度器、运维观测 | 衡量会话静默时长，辅助停顿超时判定与生命周期迁移 |
-| **D8 主动生命周期（共 9 B）** | `state` | `SessionState`（1 B，`0..6`） | Router / D8 L1 状态机 | Router、D8 L1/L2、Clock 淘汰器 | 对接 D8 §5.2 七态主循环；`kPaused(2)`/`kRetained(3)` 指导保活降层，`kMigrating(6)` 标记搬迁中，`kClosed(5)` 优先淘汰 |
-| | `eta_ms` | `uint32_t`（4 B，默认 `0`） | 会话编排器 / Agent 框架（工具调用或等待输入预估停顿毫秒） | D8 L1 主动预留/降层/预热调度器 | 评估轮间停顿窗口：停顿短则保持 DRAM 驻留，停顿长则提前降层至二级介质并在到期前预热回填 |
-| | `reuse_prob` | `float`（4 B，默认 `0.0f`，校验有限数且 `∈ [0.0, 1.0]`） | D8 L1 收益估计器 / 编排器 | D8 L1/L2 保留与搬迁优先级决策 | 量化后续轮次继续复用该会话前缀的概率，决定共享池紧张时的保活与下线搬迁优先级 |
-| **淘汰元数据** | `referenced` | `ClockRef`（1 B `std::atomic<uint8_t>`） | 读路径 `shared_lock` 原子置 `1`，淘汰扫描清 `0` | 分桶 Clock 淘汰器 | 满容时零写锁竞争记录访问热度，优先淘汰过期与 `kClosed(5)` 条目 |
+### 3.7 前缀热度草图（`HotnessSketch`，固定 `8 MiB`）
 
-样例记录：
+独立于 `ChunkTable` 的固定内存 4 行 × 4 位饱和计数器（`0..15`）Count-Min Sketch：
+- **零内存膨胀**：无论块表扩展到 100 万块还是 1,000 万块，热度草图恒定占用 `8 MiB`（可通过 `--hotness-bytes` 调整），与 `ChunkTable` 零内存耦合。
+- **读路径原子更新与周期半衰**：每次前缀查询对命中块执行无锁原子 CAS 自增（上限 15 不溢出）；后台清理线程每隔 `hotness_halflife_sec`（默认 300 秒）对全表字节执行一次右移减半（`>> 1`），自然淘汰历史旧热点。
+- **直接服务热复制决策**：单次查询在 `prefix_hotness` 中直接输出该前缀的 `max_score`、`avg_score`、`hottest_block_idx` 以及最热块当前在 DRAM 池里的存活副本数 `hottest_block_pool_replicas`，让控制面一眼识别「热度高且仅剩 1 份副本」的热点前缀。
 
-| Key：`session_id` | `model_spec` | `last_instance_name` / `last_inst_id` | `state` | `eta_ms` | `reuse_prob` | `prefix_hashes` |
-|---|---|---|---:|---:|---:|---|
-| `"agent-42"` | `"qwen3-v1-b128-bf16"` | `"decode-0"` / `2` | `2` (`kPaused`) | `250` | `0.90` | `[块0, 块1, 块2]` |
-| `"agent-42-sub1"` | `"qwen3-v1-b128-bf16"` | `"decode-0"` / `2` | `1` (`kActive`) | `0` | `0.80` | `[块0, 块1, 块3]` |
+### 3.8 会话状态表（`SessionTable`）与块引用计数表（`BlockRefTable`）
 
-- **零拷贝热路径视图**：`/query` 与 `/query_by_hash` 通过 `SessionTable::get_view` 只读出轻量 `SessionView`（`found`、`session_id`、`model_spec`、`last_instance_name`、`last_inst_id`、`last_instance_live`、`prefix_len`、`state`、`eta_ms`、`reuse_prob`、`updated_at_sec`、`expires_at_sec`、`ttl_sec`、`directory_epoch`），全程不拷贝 `prefix_hashes` 向量，并复用本次查询已取得的线程本地实例快照 O(1) 计算 `last_instance_live`。
-
-### 表 5：块引用计数表（`BlockRefTable`）
-
-与 `ChunkTable`、`SessionTable` 同级的独立分桶投影表（默认 64 分桶），专门追踪「当前有哪些逻辑块正被活跃会话引用」，并在引用归零时产出**可回收提示（Hint）**，同时保持 `ChunkRow` 32 B 零改动。
-
-| 子结构 | Key | Value | 作用与约束 |
-|---|---|---|---|
-| 模型名驻留表 | `model_spec`（字符串） | `model_id`（`uint32_t`） | 将变长 `model_spec` 驻留为 4 B 内部整数，避免每个块条目重复保存字符串 |
-| 分桶引用计数表（64 分桶） | `{chunk_hash (32 B), model_id (4 B)}` | `ref_count`（`uint32_t`） | 仅保存 `ref_count >= 1` 的活跃引用块，归零清计数（冷块 **0 B**）· 发回收 Hint |
-| 有界零引用 Hint 队列 | FIFO 环形双端队列 | `{model_spec, chunk_hash, released_at_sec}` | 收集 `upsert`（`merge_prefix=false`）/`delete`/`ttl_sec=0`/Clock 淘汰/后台 GC 触发的全部归零块及释放单调秒；默认容量上限 `65,536`（满时丢弃最旧条目并累加 `zero_ref_dropped_total` 防止 OOM） |
-
-**精确 diff、并行分叉兜底与 Hint 语义保障**：
-1. **单会话去重**：`SessionTable::upsert` 写入前对 `prefix_hashes` 保序去重，同一会话传入重复块哈希值只计 1 次引用，杜绝计数虚高。
-2. **覆盖/压缩精确 diff（`merge_prefix = false`，默认）**：计算 `added = new \ old`、`removed = old \ new`（多轮纯追加走 O(Δ) 快路径），仅对真正脱离该会话的块执行 `ref_count--`，仍在保留列表中的共享块（如 `块0`）引用计数保持平稳不抖动。
-3. **同 `session_id` 并行分叉兜底（`merge_prefix = true`）**：当旧记录存在且未逻辑过期、且 `model_spec` 一致时，仅对 `prefix_hashes` 执行保序去重并集追加（校验并集 `<= 4096` 块，超限抛错返回 HTTP `400`），仅对新增块执行 `ref_count++`，绝不扣减旧分叉块引用；其余标量字段（`last_instance_name`、`last_inst_id`、`state`、`eta_ms`、`reuse_prob`、`ttl_sec`）仍按全量 upsert 语义更新。若旧记录不存在或已逻辑过期，先清理过期旧引用后视为空集写入（绝不把过期旧块误并入新会话）；若旧记录存在、未过期且非空但请求切换了不同 `model_spec`，直接返回 HTTP `400` 禁止跨模型混并。
-4. **`zero_ref` 可回收 Hint 与消费端二次复核**：引用归零仅解除活跃会话保护，语义为**可回收提示（Hint）**；`POST /sessions/drain_zero_ref` 弹出前再次确认 `ref_count == 0` 并批内去重（若已被新会话重引用则自动抑制），控制面拿到 Hint 后可叠加公共前缀白名单（如无 `session_id` 流量共享的公共 System Prompt）或容量水位策略决定是否触发 Mooncake 主动删除。
+- **`SessionTable`（64 分桶，纯单键 `session_id`）**：保存会话所属 `model_spec`、最近执行实例（`last_instance_name` + `last_inst_id`）、保序去重后的 `prefix_hashes`、TTL、以及 D8 七态生命周期字段（`state ∈ [0..6]`、`eta_ms`、`reuse_prob`）。支持 `merge_prefix = false`（覆盖/压缩精确 diff）与 `merge_prefix = true`（并行分叉增量并集）双语义。
+- **`BlockRefTable`（64 分桶，纯事实实时计数）**：仅保存 `ref_count >= 1` 的活跃引用块，引用归零立即删除条目。已移除旧版异步事件队列与 `/sessions/drain_zero_ref` 接口，改为由控制面按需通过 `POST /blocks/ref_counts` 实时读取精确引用计数，彻底消除队列积压、消费者漏消费与状态漂移隐患。
 
 ---
 
-## 3. 核心操作流程
+## 4. 查询契约与三层计算语义
 
-下面通过 Mermaid 时序图与流程图展示 5 类核心路径，覆盖实例与模型规格注册、块与会话联合查询、`compact` 覆盖与 `merge_prefix` 并行分叉兜底、会话回收触发零引用 Hint，以及实例重启隔离与后台清理的完整闭环。
+`POST /query` 与 `POST /query_by_hash` 在一次请求内完成三层位置查表、缺段归类、节点遥测读取、热度评估与可选会话快照汇总：
 
-### 流程 1：实例注册、模型规格注册与逻辑块写入就绪
-
-```mermaid
-sequenceDiagram
-    participant Inst as 推理实例 / KVCM 控制面
-    participant API as 统一索引 HTTP 入口
-    participant Dir as 实例目录
-    participant Map as 模型规格映射
-    participant CT as 块状态表
-
-    Inst->>API: POST /models/register (model_spec, kv_dtype, block_size, hash_seed)
-    API->>Map: 幂等创建或校验逻辑模型规格（缺省继承启动 model_defaults），分配目标块表
-    Map-->>API: 返回规范化模型规格配置
-    API-->>Inst: 200 OK
-
-    Inst->>API: POST /instances/register (prefill-0, run-a1)
-    API->>Dir: 校验下线黑名单，分配单调 inst_id=1，原子发布新快照并落盘高水位
-    Dir-->>API: inst_id=1, directory_epoch
-    API-->>Inst: 200 OK (inst_id=1)
-
-    Inst->>API: POST /batch_mark_ready (model_spec, prefill-0, [块0, 块1])
-    API->>Dir: 解析 prefill-0 → inst_id=1 并校验在线
-    API->>CT: 按分桶升序加写锁，二次校验在线后写入 pool_state=2 与 inst_id=1
-    CT-->>API: applied=2, skipped_dead=0
-    API-->>Inst: 200 OK
-```
-
-### 流程 2：Router 块前缀与会话状态联合查询
-
-```mermaid
-sequenceDiagram
-    participant Router as Router (L0/L1)
-    participant API as 统一索引 HTTP 入口
-    participant Dir as 实例目录
-    participant CT as 块状态表
-    participant ST as 会话状态表
-
-    Router->>API: POST /query 或 /query_by_hash (model_spec, candidates, 块序列, 可选 session_id)
-    API->>Dir: 无锁读取线程本地快照，将候选实例名翻译为在线 inst_id
-    API->>CT: 按逻辑块顺序分桶读锁点查，聚合 pool_prefix / local_prefix / fillable_prefix / ranges
-    opt 请求携带 session_id
-        API->>ST: 单键透明查找 session_id 获取零拷贝轻量视图
-        ST->>Dir: 复用同一快照 O(1) 校验 last_inst_id 是否在线
-        ST-->>API: SessionView (state, eta_ms, reuse_prob, last_instance_live, prefix_len, directory_epoch)
-    end
-    API-->>Router: 200 OK (块命中视图 + 可选 session 快照；未传 session_id 时省略 session 字段)
-```
-
-### 流程 3：跨会话共享前缀、`compact` 精确 diff、`merge_prefix` 兜底与零引用 Hint 消费
-
-```mermaid
-sequenceDiagram
-    participant Router as Router / D8 调度器
-    participant ST as 会话状态表
-    participant BR as 块引用计数表
-    participant CP as KVCM 控制面
-    participant MC as Mooncake 共享池
-
-    Note over Router,BR: 1. 两条独立会话共享前缀 [块0, 块1]
-    Router->>ST: POST /sessions/upsert (s1, prefix=[块0, 块1, 块2])
-    ST->>BR: 去重增量 [块0, 块1, 块2] → ref: 块0=1, 块1=1, 块2=1
-    Router->>ST: POST /sessions/upsert (s2, prefix=[块0, 块1, 块3])
-    ST->>BR: 去重增量 [块0, 块1, 块3] → ref: 块0=2, 块1=2, 块2=1, 块3=1
-
-    Note over Router,BR: 2. s1 触发 compact 重写（默认 merge_prefix=false，前缀变为 [块0, 块5]）
-    Router->>ST: POST /sessions/upsert (s1, merge_prefix=false, prefix=[块0, 块5])
-    ST->>BR: 精确 diff: added=[块5], removed=[块1, 块2]（块0 保持不变）
-    BR-->>ST: 块1: 2→1（受 s2 保护）；块2: 1→0（擦除并入零引用 Hint 队列）
-    ST-->>Router: 200 OK (zero_ref_hashes=[块2], zero_ref_model_spec)
-
-    Note over Router,BR: 3. 同 session_id 并行分叉兜底（merge_prefix=true，增量并入 [块0, 块4]）
-    Router->>ST: POST /sessions/upsert (s1, merge_prefix=true, prefix=[块0, 块4])
-    ST->>BR: 校验同 model_spec 且并集 <= 4096；仅对新增块 块4 执行 +1，不扣减 块5
-    ST-->>Router: 200 OK (prefix_len=3, zero_ref_hashes=[])
-
-    Note over CP,MC: 4. 控制面消费可回收 Hint 并结合公共前缀策略裁决
-    CP->>BR: POST /sessions/drain_zero_ref (model_spec, max_items)
-    BR->>BR: 二次复核 ref_count == 0 并批内去重（重引用块自动抑制）
-    BR-->>CP: items=[{model_spec, 块2, released_at_sec}]
-    CP->>MC: 过滤公共前缀白名单后，按物理分片执行主动删除或降层
-```
-
-### 流程 4：会话删除、TTL 到期与满容淘汰产出零引用可回收 Hint
-
-```mermaid
-flowchart LR
-    T1["显式删除<br/>POST /sessions/delete"] --> Rel["扣减旧会话全部 prefix_hashes 引用计数"]
-    T2["立即失效<br/>upsert 传 ttl_sec = 0"] --> Rel
-    T3["满容淘汰<br/>分桶 Clock 优先回收过期 / kClosed"] --> Rel
-    T4["后台周期 GC<br/>读锁扫干净桶，脏桶写锁清理过期会话"] --> Rel
-
-    Rel --> Check{"块引用计数是否归零？"}
-    Check -->|"ref_count > 0<br/>（其他活跃会话仍在共享）"| Keep["保留引用条目，持续保护共享前缀"]
-    Check -->|"ref_count == 0"| Erase["从引用表立即擦除（冷块零内存）"]
-    Erase --> Out1["写/删接口同步返回 zero_ref_hashes（Hint）"]
-    Erase --> Out2["写入有界零引用 Hint 队列<br/>供控制面经 POST /sessions/drain_zero_ref 结合策略裁决"]
-```
-
-### 流程 5：推理进程原地重启隔离、迟到事件拦截与后台清理
-
-```mermaid
-sequenceDiagram
-    participant Old as 旧推理进程 decode-0 (run-b1)
-    participant New as 新推理进程 decode-0 (run-b2)
-    participant Dir as 实例目录
-    participant CT as 块状态表 / 会话表
-    participant GC as 后台周期清理线程
-
-    New->>Dir: POST /instances/register (decode-0, run-b2)
-    Dir->>Dir: 分配全新 inst_id=4，将旧 inst_id=2 移出在线集合并加入下线黑名单（300 s）
-    Dir-->>New: 200 OK (inst_id=4, replaced_inst_id=2)
-
-    Note over Dir,CT: O(1) 瞬时隔离：块表查询新编号 4 命中 0 块；会话表旧编号 2 立即返回 last_instance_live=false
-
-    Old->>Dir: 迟到写入 batch_mark_ready(inst_id=2) 或旧代次重注册(decode-0, run-b1)
-    Dir-->>Old: 在线判活失败 / 命中下线黑名单 → 立即忽略或拒绝，零 ABA 污染
-
-    GC->>CT: 低速轮转分桶，剔除已下线 inst_id=2、回缩溢出向量、删除过期空行与过期会话
-    GC->>Dir: 清理超过 300 s 保留期的下线黑名单条目
-```
+1. **三层命中口径（逐候选实例计算）**：
+   - `hbm_prefix_tokens`：从块 0 起，该候选实例在 `HbmTable` 中**已确认连续命中**的 token 数。
+   - `speculative_hbm_prefix_tokens`：从块 0 起，该候选实例在 `HbmTable` 中**已确认或 2 秒在途推测连续命中**的 token 数（恒满足 `>= hbm_prefix_tokens`）。
+   - `local_dram_prefix_tokens`（兼容别名 `local_prefix_tokens`）：从块 0 起，该候选实例在 `ChunkTable` 本地 DRAM 中连续命中的 token 数。
+   - `pool_prefix_tokens`（请求级全局值）：从块 0 起，L1 共享 DRAM 池中连续可用的 token 数。
+   - `fillable_prefix_tokens`：从块 0 起，综合 L0 确认 HBM + L1 共享 DRAM + L2 二级介质（3FS / NoF / Mooncake 冷层）连续无需重算的总 token 数。
+2. **缺段补拉清单（`fetch_segments`）**：
+   - 仅当 `include_ranges = true` 时生成；跳过已在本地 HBM 确认命中的块，其余块按连续相同来源合并为半开区间 `[start, end)`，来源按优先级确定：
+     1. 本机 DRAM 或共享 DRAM 池可用 → `remote_dram`（本机 DRAM 已由 `local_dram_prefix_tokens` 覆盖，需跨节点拉取或从池装入 HBM 时标为 `remote_dram`）；
+     2. 仅二级介质可用 → 按位优先标注 `3fs`（`kMediaDisk`）、`nof`（`kMediaNof`）、`local_disk`（`kMediaLocalDisk`）或混合 `secondary_media`；
+     3. 确认共享池与二级介质均无副本 → `missing`；
+     4. 未收录 → `unknown`。
+3. **响应不变量**：
+   - `0 <= hbm_prefix_tokens <= speculative_hbm_prefix_tokens <= num_full_blocks * block_size`
+   - `0 <= hbm_prefix_tokens <= fillable_prefix_tokens <= num_full_blocks * block_size`
+   - `0 <= local_dram_prefix_tokens <= pool_prefix_tokens <= fillable_prefix_tokens <= num_full_blocks * block_size`
 
 ---
 
-## 4. 数据结构选型与开源参考
+## 5. HTTP/1.1 JSON 接口全览
 
-### 4.1 关键技术选型论证
-
-1. **块状态表采用分桶平铺哈希表，不构建前缀树（Radix Tree）**：
-   - **中间块独立驱逐**：Mooncake 共享池按块级租约与容量淘汰，任意中间块都可能先于后缀块被单独驱逐，不满足前缀树「中间节点失效即可级联删整棵子树」的前提。
-   - **事件载荷与内存放大**：全局 `removed` 事件只携带单块哈希值，不含父块哈希值。维护前缀树需额外挂一张覆盖全量块哈希值的辅助映射（`chunk_hash → tree_node`）才能 O(1) 定位节点，带来约 2–3× 内存开销与路径锁竞争。
-   - **与前缀查询天然契合**：请求查询按前缀顺序生成链式块哈希值序列 `[B0, B1, ..., Bn]`，对 256 分桶平铺哈希逐块 O(1) 点查并在仅长度模式首次池 miss 时早停，既完整表达连续前缀命中语义，又将 100 万块净增内存控制在 `85–90 B/块`。
-2. **实例失效采用逻辑编号门控 + 异步清理，不维护「实例 → 块」反向索引**：
-   - **内存与写放大**：维护每台实例持有的全部块清单会为每份副本额外增加一条反向边（约 40–80 B/副本），并在每次 `READY` 写入或单块淘汰时争抢实例级写锁。
-   - **故障重启需 O(1) 瞬时隔离**：单台实例可关联数十万至上百万块；采用单调递增且永不复用的 `inst_id` 将实例生命周期状态收敛到几 KB 的实例目录，重启时 O(1) 换号立即在块表与会话表读路径屏蔽全部旧副本，死编号留待后续写覆盖与后台分桶 GC 低速回收。
-3. **`SessionTable` 单键极简建模 + 同级 `BlockRefTable` 严守 32 B `ChunkRow`**：
-   - 块表（百万至千万级）按内容哈希值寻址，会话表（万至十万级）按单键 `session_id` 寻址（精简至核心 7 项 + D8 主动生命周期 9 B），引用计数表仅容纳活跃会话持有的热块，归零清计数（冷块 0 B）· 发回收 Hint。三表物理隔离，既保证 `ChunkRow` 固定 32 B（1 条缓存行容纳 1 对 `Key + Value`），又通过 `merge_prefix` 兼顾覆盖压缩与同 ID 并行分叉兜底。
-
-### 4.2 相关开源项目与内部设计对照
-
-| 参考项目 | 源码符号 / 文档位置 | 借鉴点 | 差异与本服务取舍 |
-|---|---|---|---|
-| **SGLang `#29173`** | `mem_cache/unified_cache/session_ref_tracker.py::UnifiedSessionRefTracker`、`unified_tree_core.py::_session_lru_predicate`、`http_server.py::close_session` | 以单键 `session_id` 追踪块级活跃引用、保护共享前缀并支持会话关闭时主动释放引用 | SGLang 在单实例引擎内的前缀树节点上维护 `session_ref` 软保护；本服务面向管理面全局共享池平铺块表，采用同级独立 `BlockRefTable`（冷块零内存）对单键 `session_id` 做精确 diff / `merge_prefix` 并集，并产出有界零引用 Hint 队列供控制面结合公共前缀策略裁决 |
-| **vLLM `#48501` / `#51428`** | `docs/research/vllm/kv-session-roadmap.md`（`session_id`、`SessionPrefixIndex`、`v1/kv_hints/protocol.py`） | 将会话身份、生命周期提示与块级内容寻址解耦，由控制面掌握全局内存图与生命周期策略 | vLLM `#48501`/`#51428` 仍为单实例引擎侧坐标与 hint RFC；本服务直接在管理面统一索引落地跨实例单键 `SessionTable`（含 D8 `state`/`eta_ms`/`reuse_prob`）与同级 `BlockRefTable` 投影，供 Router 与控制面直接消费 |
-| **本仓 `D8`** | [`D8-joint-scheduling.md`](D8-joint-scheduling.md) §3.2、§5.2（L0/L1/L2 三环与 7 态会话生命周期） | 会话表承载 L0 亲和与 L1/L2 `state`/`eta_ms`/`reuse_prob` 主动生命周期信号，索引层仅维护派生块级引用投影 | 本服务将 `SessionTable` 收敛为纯单键 `session_id`，并通过 `merge_prefix` 兼容并行分叉回写，`ChunkTable` 零感知会话 |
-| **阿里 Tair KVCM** | `kv_cache_manager/meta/meta_local_backend.h::MetaLocalBackend`、`meta_indexer.h::MetaIndexer` | 分桶平铺哈希 + `std::shared_mutex`；小集合内联、大集合溢出堆分配并在回落后主动释放回缩；无反向索引，靠读门控 + 后台周期清理；`HOST_DOWN` 黑名单拦截迟到事件 | Tair KVCM 持有数据面物理元数据（含 `LocationSpec` 与物理 URI，每键约 320–400 B）；本服务只存逻辑块状态，每行 `ChunkRow` 固定 32 B（含 32 B Key 共 64 B） |
-| **NVIDIA Dynamo FlashIndexer** | `lib/router/kv-indexer/src/positional.rs::PositionalIndexer`、`registry.rs::IndexRegistry` | 路由索引只存逻辑块，按 `CacheSemanticsId`（对应 `model_spec`）分表隔离；小扇出内联 + 大扇出溢出 | Dynamo 默认前缀树依赖引擎连续事件流并维护每 worker 反向表；本服务面向共享池独立驱逐，采用分桶平铺哈希且无反向索引 |
-| **LMCache `mp_coordinator`** | `lmcache/v1/mp_coordinator/ingest/event_gate.py::EventGate` | 严格递增 `incarnation` 与 `_departed` 下线黑名单，防止同名实例原地重启产生 ABA | LMCache `KeyDirectory` 将 `kv_rank` 编入 `ObjectKey` 并维护按实例反向索引；本服务不记录 rank 分片，无反向索引 |
-
----
-
-## 5. 并发与资源防护设计
-
-### 5.1 实例目录（`include/kvcm_index/instance_directory.h`）
-
-- **只读快照与线程本地缓存**：低频注册、注销或清理下线黑名单时，在写互斥锁内复制新只读 `Snapshot`，通过 C++20 `std::atomic<std::shared_ptr<const Snapshot>>`（`memory_order_release`）原子发布并递增 64 B 对齐的 `epoch_`。热路径通过 `(dir_id_, epoch_)` 线程本地缓存复用快照，稳态查询只需一次 `epoch_.load(acquire)`，无跨核锁竞争与引用计数争抢。
-- **高水位持久化**：配置 `--high-water-path` 后，每次分配新 `inst_id` 通过 `.tmp` + `fsync` + `fclose` 检查 + `rename` + 父目录 `fsync` 原子落盘最大已分配编号与 `manager_epoch`；启动加载时仅在文件不存在（`ENOENT`）时从 `1` 初始化，遇到权限/I/O 错误或格式损坏直接拒绝启动。
-
-### 5.2 块状态表内联回缩与 Clock 淘汰（`include/kvcm_index/chunk_table.h`）
-
-- **分桶平铺哈希与免二次散列**：默认 `256` 桶（支持 `[1, 65536]` 内任意 2 的幂），每桶 64 B 对齐 `std::shared_mutex` + `ankerl::unordered_dense::map<Digest32, ChunkRow, Digest32Hash>`。`Digest32` 前 8 B 通过 `using is_avalanching = void;` 直接作桶内哈希，次 8 B（偏移 `8..15`）作分桶路由。
-- **内联与溢出自动回缩**：
-  - **内联态（`overflow == nullptr`，`inline_len <= 4`）**：写操作单趟扫描 4 槽，顺路剔除已下线 `inst_id` 并就地覆写空槽；仅当 4 槽全在线且写入第 5 个在线实例时才在堆上分配有序 `std::vector<uint32_t>`（初预留 8 槽）。
-  - **溢出回缩**：写时顺路压实、失效、全池移除或后台清理后，存活副本数 `<= 4` 时将元素搬回 `inline_ids[4]` 并调用 `overflow.reset()` 释放堆内存。
-- **分桶 Clock 淘汰与负缓存保护**：基于 `unordered_dense::map::values()` 连续数组实现，无额外链表指针；分桶达到容量上限时优先回收过期或无活副本且无有效负缓存的行，再按二次机会淘汰冷块。未过期的 `kAbsent` 负缓存行（`deadline_sec > now_sec`）受保护，到期后回收。
-
-### 5.3 会话表、块引用计数表与无死锁锁序（`session_table.h` / `block_ref_table.h`）
-
-- **严格无环跨表锁序**：全服务遵循单一固定加锁层次，彻底杜绝死锁：
-  1. `SessionTable::Shard::mu`（单次操作仅持单个会话分桶锁）；
-  2. `BlockRefTable::model_intern_mu_`（将 `model_spec` 解析或驻留为 `uint32_t model_id` 后立即释放，绝不跨分桶锁持有）；
-  3. `BlockRefTable::Shard::mu`（在锁外按分桶号升序分组排序，每次仅持一个引用分桶锁完成增减与零引用收集）；
-  4. `BlockRefTable::queue_mu_`（叶级互斥锁，仅用于有界零引用 Hint 队列入队与消费弹出，锁内不回调任何其他表）。
-- **原子游标干净桶零写锁 GC**：`SessionTable` 每桶的 `gc_cursor` 与 `gc_sweeps` 均为 `std::atomic`，后台 GC 在 `shared_lock` 下完成扫描与游标推进，干净分桶全程零写锁；仅对存在过期会话的脏桶加 `unique_lock` 复核删除，并在同一临界区内同步释放对应块引用计数。
-- **容量与输入防护**：强制校验所有字符串长度上限、枚举范围（`state ∈ [0, 6]`、`media <= 7`、`reuse_prob ∈ [0.0, 1.0]` 且有限数）、分桶数合法性（2 的幂）与列表长度上限（`prefix_hashes <= 4096`，含 `merge_prefix=true` 合并后的并集上限校验）；`SessionTable` 与零引用 Hint 队列均设硬容量上限，防止 DoS 或 OOM。
-- **块表批量写锁序与二次判活**：`batch_mark_ready` 与批量失效/移除均在锁外按分桶号排序分组，按升序逐桶加锁，并在拿到分桶写锁后检查 `dir.epoch()` 变更并二次判活。
-
----
-
-## 6. HTTP/1.1 JSON 接口
-
-服务基于 `cpp-httplib` 与 `nlohmann/json` 实现多线程 HTTP/1.1 接口，启用 `TCP_NODELAY`、Keep-Alive、请求体上限（默认 `16 MiB`）与线程池队列上限（默认 `4096`）。参数与 JSON 格式错误返回 HTTP `400`，目标会话不存在或已过期返回 HTTP `404`，服务端 I/O 或内部异常返回 HTTP `500`。
+所有接口均基于 `cpp-httplib` 与 `nlohmann/json`，启用 `TCP_NODELAY`、Keep-Alive、16 MiB 请求体上限与 4096 队列上限。参数或格式错误返回 HTTP `400`，未找到返回 HTTP `404`。
 
 | 分类 | 端点 | 核心入参 | 核心响应 |
 |---|---|---|---|
-| **联合查询** | `POST /query` | `decision_id?, model_spec, session_id?, candidates[{instance_name, incarnation?}], include_ranges?, token_ids[]` | `decision_id, model_spec, directory_epoch, block_size, pool_prefix_tokens, candidates[...]`；传入 `session_id` 时附加 `session` 快照（`found, session_id, model_spec, last_instance_name, last_inst_id, last_instance_live, prefix_len, state, eta_ms, reuse_prob, updated_at_sec, expires_at_sec, ttl_sec, directory_epoch`；未传 `session_id` 时省略 `session` 字段，100% 向后兼容） |
-| **联合查询** | `POST /query_by_hash` | 同上，将 `token_ids` 换为 64-hex `seq_hashes[]` | 同上 |
-| **写入就绪** | `POST /batch_mark_ready` | `model_spec, instance_name/inst_id, incarnation?, digests[], media?, ttl_sec?` | `applied, skipped_dead, inst_id, directory_epoch` |
-| **池状态对账** | `POST /batch_apply_pool_status` | `model_spec, items[{digest, pool_state, media?, ttl_sec?}]` | `applied` |
-| **单实例失效（目标态预留接口）** | `POST /batch_invalidate_instance` | `model_spec, instance_name/inst_id, incarnation?, digests[]` | `updated, not_found`（只清该 `inst_id` 本地副本，保留 `pool_state`；**目标态预留接口**：当前 KVCM 控制面尚未接通单实例读池失败上报通路，现状依赖全池 `removed` 事件、低频对账与 TTL 兜底） |
-| **全池移除** | `POST /batch_remove_pool` | `model_spec, digests[], ttl_sec?` | `removed, not_found`（置 `pool_state=absent`、清全实例槽、递增 `revision`） |
-| **会话写入 / 压缩 / 并集** | `POST /sessions/upsert` | `session_id, model_spec?, last_instance_name?, last_inst_id?, state?, eta_ms?, reuse_prob?, ttl_sec?, merge_prefix?（默认 false）, prefix_hashes?`（携带非空 `prefix_hashes` 时必填非空 `model_spec`，否则 `400`；`merge_prefix=false` 覆盖并做精确引用 diff；`merge_prefix=true` 仅对 `prefix_hashes` 增量并入并集且校验同 `model_spec` 及并集 `<= 4096`，其余标量字段按全量 upsert 语义更新，超限或跨模型返回 `400`） | `session_id, stored, created, expired_immediately, last_inst_id, last_instance_live, prefix_len, expires_at_sec, updated_at_sec, directory_epoch, zero_ref_hashes[], zero_ref_model_spec?`（`zero_ref_hashes` 为可回收 Hint，非空时附带 `zero_ref_model_spec`） |
-| **会话查询** | `POST /sessions/get` | `session_id` | 命中返回 `200` 及完整 `SessionRecord`、`last_instance_live`、`directory_epoch`；不存在或已过期返回 `404` |
-| **会话删除** | `POST /sessions/delete` | `session_id` | 成功返回 `200 {session_id, deleted:true, zero_ref_hashes[], zero_ref_model_spec?}`；不存在或已过期返回 `404` |
-| **消费零引用 Hint 队列** | `POST /sessions/drain_zero_ref` | `max_items?（默认 1024，上限 65536）, model_spec?（可选过滤）` | `items[{model_spec, digest, released_at_sec}], remaining, dropped_total`（弹出后二次复核 `ref_count == 0` 并批内去重，作为可回收 Hint 交由控制面策略裁决） |
-| **块引用计数查询** | `POST /blocks/ref_counts` | `model_spec, digests[]` | `model_spec, ref_counts[]`（与 `digests` 逐项对齐，未引用块返回 `0`） |
-| **实例注册 / 注销** | `POST /instances/register`、`POST /instances/unregister` | `instance_name, incarnation`（注销时 `incarnation` 可选） | 分配或注销结果、`inst_id`、`replaced_inst_id`、`directory_epoch` |
-| **模型规格注册** | `POST /models/register` | `model_spec, model_id?, kv_dtype?, block_size?, hash_seed?, num_shards?, max_chunks?`（未传可选属性默认继承服务启动参数 `model_defaults`） | 规范化后的模型规格配置（相同属性幂等，冲突返回 `400`） |
-| **运维观测** | `GET /healthz`、`GET /stats` | — | 健康状态 / 块表统计（`model_count`、`per_model`）、在线实例数与黑名单数、活跃会话数、引用块数（`referenced_blocks`）与零引用 Hint 队列统计、进程 RSS |
-
-**`ranges` 状态枚举与查询不变量**：
-- 本地命中块不写入 `ranges`；其余块按连续相同 `(state, media)` 合并为半开区间 `[start, end)`，其中 `state ∈ {"remote", "media_only", "missing", "unknown"}`，`media` 为 `MediaMask` 数字枚举（`0..7`）。
-- 仅长度模式（`include_ranges=false`）在首次池 miss 时早停；`/query` 在该模式下按 `8 → 16 → 32 → ... → 512` 块倍增批算 SHA-256，减少无效哈希计算。
-- `/query` 与 `/query_by_hash` 传入 `session_id` 时：命中返回 `session.found=true` 及轻量快照；未命中或已过期仍返回 HTTP `200`（附带块命中结果）且 `session={session_id, found:false, directory_epoch}`。
-- 响应恒满足 `0 <= local_prefix_tokens <= fillable_prefix_tokens <= pool_prefix_tokens <= num_full_blocks * block_size`。
+| **三层联合查询** | `POST /query`、`POST /query_by_hash` | `decision_id?, model_spec, session_id?, candidates[], include_ranges?, token_ids[]` 或 `seq_hashes[]` | `service_boot_id, directory_epoch, pool_prefix_tokens, prefix_hotness, candidates[{hbm_prefix_tokens, speculative_hbm_prefix_tokens, local_dram_prefix_tokens, fillable_prefix_tokens, fetch_segments?, telemetry}], session?` |
+| **L0 HBM 写入** | `POST /hbm/events` | `model_spec, instance_name, incarnation?, stored_hashes[], removed_hashes[], cleared?` | `applied_stored, applied_removed, cleared, hbm_slot_id, directory_epoch` |
+| **L0 HBM 快照** | `POST /hbm/snapshot` | `model_spec, instance_name, incarnation?, hashes[]` | 自动推进 `hbm_slot_id` 实现 O(1) 替换旧显存视图，返回 `applied, hbm_slot_id` |
+| **L0 在途推测** | `POST /hbm/speculative` | `model_spec, instance_name, hashes[], ttl_sec?（默认 2）` | `applied, hbm_slot_id, ttl_sec`（仅写推测槽，不污染确认槽） |
+| **ZMQ 订阅管理** | `POST /hbm/subscriptions/add`、`POST /hbm/subscriptions/remove`、`GET /hbm/subscriptions` | `endpoint, model_spec, instance_name, topic_prefix?` | 订阅增删状态、各订阅点收包数、解码块数、序号跳变与重启统计 |
+| **节点遥测上报** | `POST /instances/telemetry` | `instance_name, incarnation?, queued_tokens, est_queue_delay_ms, hbm_used_ratio, nic_egress_util` | `updated, inst_id, directory_epoch` |
+| **L1/L2 池写入与对账** | `POST /batch_mark_ready`、`POST /batch_apply_pool_status`、`POST /batch_invalidate_instance`、`POST /batch_remove_pool` | `model_spec, instance_name?, digests[], media?, clear_media?, ttl_sec?` | 仅操作 `ChunkTable`（支持 `clear_media` 精细清理二级介质位） |
+| **会话与块引用** | `POST /sessions/upsert`、`POST /sessions/get`、`POST /sessions/delete`、`POST /blocks/ref_counts` | `session_id, model_spec?, prefix_hashes?, merge_prefix?, state?, eta_ms?, reuse_prob?, ttl_sec?` | 会话视图与精确 `ref_counts[]`（已彻底移除异步零引用队列端点） |
+| **目录与规格管理** | `POST /instances/register`、`POST /instances/unregister`、`POST /models/register` | `instance_name, incarnation` / `model_spec, block_size, hash_seed, kv_dtype` | `inst_id, hbm_slot_id, service_boot_id, directory_epoch` |
+| **健康与统计** | `GET /healthz`、`GET /stats` | — | `service_boot_id`、各模型 `ChunkTable`/`HbmTable` 行数与溢出数、ZMQ 统计、热度草图内存与半衰次数、遥测数、会话与引用块数、进程 RSS |
 
 ---
 
-## 7. 协议兼容基线
+## 6. 仿真收益场景逐项对照验收表 + 实测成本账单
 
-1. **vLLM 0.30.0 链式 SHA-256 哈希**：
-   - `VllmChainHasher` 复刻 CPython `pickle protocol 5`（含 `PROTO 5`、`FRAME`、`SHORT_BINUNICODE`/`BINUNICODE(0x58)` 及 `>= 64 KiB` 独立字符串省略 `FRAME` 规则、`SHORT_BINBYTES`、`BININT1/BININT2/BININT/LONG1`、`EMPTY_TUPLE`/`TUPLE1..3`/`MARK..TUPLE`、`MEMOIZE`），结合 OpenSSL `EVP_MD_CTX` SHA-256（自动启用 x86_64 SHA-NI 与 aarch64 ARMv8 Crypto 硬件指令）；当前支持纯文本块（三元组 `(parent, tuple(chunk), extra_keys)` 中 `extra_keys` 固定为 `None`）。
-   - OpenSSL 3.0+ 环境下通过进程级 RAII 单例缓存 `EVP_MD_fetch(nullptr, "SHA256", nullptr)`（退出时 `EVP_MD_free` 释放；OpenSSL 1.1.x 回退 `EVP_sha256()`），避免高频哈希路径重复查询 provider。
-   - 默认 `hash_seed="vllm-none-hash"`（对应未设 `PYTHONHASHSEED`），同时支持 `"0"`（对应 `PYTHONHASHSEED=0`）。
-   - 对 `range(256)`、`block_size=128` 的两块哈希值与 vLLM 0.30.0 / vllm-ascend 0.30.0 逐字节一致（已纳入单元测试门禁）：
-     - `seed="vllm-none-hash"`：`dc7cd136530ed94867f8155cbea35a6fd7f4240f08c7ee68c48edabd824f7b02`、`6a2573c87c9a827916abee858d76f6aee9f4bfc09ac6a3c781610cf114ad6770`
-     - `seed="0"`：`de8d322384e7d7cf1e07eea83c78b6fe8df4c5e491e8914fe4529824dfc39301`、`e40edb5160060261090cb4f307285ca55c43cd92127b29bb6456e50d5142b678`
-2. **Mooncake `v0.3.13.post1` 兼容**：
-   - Admin `GET /batch_query_keys`（零副作用、不续租、不触发 SSD 晋升）与 `GET /get_segments_detail` 字段完整兼容，可供低频抽样对账写入 `POST /batch_apply_pool_status`。
-   - 若预编译 `mooncake_master` 未开启 ZMQ 发布器，安装 `libzmq` 开发包并以 `-DENABLE_KV_EVENTS=ON` 重编即可启用，无需修改 Mooncake 源码。
+### 6.1 仿真收益场景逐项对照验收表
+
+| 编号 | 仿真核心收益场景 | 所需管理面索引能力 | 本次 C++ 索引落地实现 | 验证状态 |
+|---|---|---|---|---|
+| **S1** | **三层位置感知的预测 TTFT 路由** | 一次查询区分 L0 HBM、L1 本地 DRAM、L1 共享池与 L2 二级介质，避免只看池命中导致选错高搬迁代价节点 | `HbmTable`（32 B）+ `ChunkTable`（32 B）联合评估，单次 `/query*` 返回 `hbm_prefix_tokens`、`local_dram_prefix_tokens`、`pool_prefix_tokens`、`fillable_prefix_tokens` | 已通过单测 + HTTP 全量压测 |
+| **S2** | **高并发同前缀请求防踩踏** | Router 派发尚未完成 Prefill 时，后续并发请求需感知在途占位，避免全部拥堵到同一节点 | `HbmRow` 内置单槽 2 秒在途推测位与 `POST /hbm/speculative`，查询返回 `speculative_hbm_prefix_tokens`，2 秒后自动失效且不污染确认态 | 已通过单测 + TSan 并发压测 |
+| **S3** | **缺段按来源精细补拉与代价估算** | 告知执行侧本地缺失块该从远端 DRAM、3FS 还是 NoF 拉取，减少无谓重算或跨源探测 | `include_ranges=true` 返回连续合并的 `fetch_segments[]`，逐段标注 `remote_dram` / `3fs` / `nof` / `local_disk` / `secondary_media` / `missing` / `unknown` | 已通过单测 + HTTP 压测 |
+| **S4** | **排队拥塞与网卡出口热避让** | 命中再高如果节点排队过长或网卡打满，TTFT 仍会劣化；选路需同步读取实时负载 | 独立无锁 `InstanceTelemetryTable` + `POST /instances/telemetry`，随路返回 `candidates[].telemetry` 及 5 秒自动 `stale` 标记 | 已通过单测 + 压测 |
+| **S5** | **热点前缀识别与跨节点热复制** | 识别频繁访问且全池副本数偏少的热前缀，驱动控制面主动多副本复制分散网卡读热点 | 固定 8 MiB `HotnessSketch`（4×4 位饱和计数 + 300 秒半衰），单次查询输出 `prefix_hotness`（最高/平均热度 + 最热块当前 DRAM 副本数） | 已通过单测 + 压测 |
+| **S6** | **原生对接 vLLM / SGLang HBM 实时事件流** | 无需外部消息中间件即可低延迟同步引擎 HBM 块增删与清空，并兼容 32 字节 SHA-256 与 64 位整数哈希值 | 内置 `ZmqKvEventSubscriber`（标准 `<zmq.h>` C API，兼容 `libzmq >= 4.3.4`，复用 `nlohmann::json::from_msgpack` + 双键 LRU + `publisher_id` 自动换号清空） | 已通过真实 `ZMQ_PUB -> SUB` 端到端测试与解码基准（209 万块/秒） |
+| **S7** | **多轮 Agent 会话亲和、上下文压缩与无队列引用核查** | 追踪会话最近执行节点、D8 七态信号与活跃前缀引用，防止压缩或并发分叉误删共享块 | 单键 `SessionTable`（`merge_prefix` 覆盖/并集双语义）+ `BlockRefTable` 实时计数（`POST /blocks/ref_counts`），彻底删除旧版异步零引用队列 | 已通过单测 + TSan 零竞争压测 |
+| **S8** | **实例重启隔离、HBM 清空隔离与网络短抖动自愈** | HBM 清空不误伤 DRAM 池；节点闪断注销后可原号重连；旧进程迟到写绝不污染新进程；服务重启可被上游立即可察 | 双单调编号（`inst_id` / `hbm_slot_id`）+ 仅顶替旧号进 300 秒黑名单 + 随机 `service_boot_id` + 零本地磁盘文件 | 已通过 Churn 41 万次混合压测（0 违规、4,096 溢出 100% 回缩） |
+
+### 6.2 实测成本账单
+
+测试环境：4 vCPU Intel Xeon `x86_64`（`g++ 13.3.0`，C++20 Release `-Wall -Wextra -Wpedantic -Werror`，`KVCM_ENABLE_ZMQ=ON`），同一进程内同时装载 **100 万条 `ChunkTable` + 10 万条 `HbmTable` + 10 万条 `SessionTable`（20 万活跃引用块）+ 8 MiB `HotnessSketch` + 节点遥测表 + ZMQ 订阅器**。三套构建门禁（Release `ZMQ=ON/OFF`、ASan+UBSan、TSan）全量 9/9 测试套件通过。
+
+#### 内存成本账单
+
+| 组件 | 测试规模 | 实测内存占用 | 单条均摊成本 | 放缩至 1,000 万池块 + 100 万 HBM + 10 万会话预估 |
+|---|---|---:|---:|---:|
+| `ChunkTable`（L1/L2，256 分桶） | 1,000,032 块 | `81.84 MiB` | `85.82 B/块` | `~818 MiB` |
+| `HbmTable`（L0 显存，256 分桶） | 100,032 块 | `7.23 MiB` | `75.79 B/块` | `~72 MiB` |
+| `HotnessSketch`（4×4 位） | 全集群固定 | `8.00 MiB` | 固定上限 | `8 MiB`（恒定） |
+| `InstanceTelemetryTable` | 8–1,000 实例 | `< 0.06 MiB` | `~64 B/实例` | `< 0.1 MiB` |
+| `SessionTable + BlockRefTable`（64 分桶） | 100,000 会话 / 200,002 引用块 | `40.43 MiB` | `423.98 B/会话` | `~40 MiB` |
+| **合计常驻内存（RSS）** | **100 万池 + 10 万 HBM + 10 万会话** | **`~137.5 MiB`** | — | **`~970 MiB`（< 1 GiB）** |
+
+#### 延迟与吞吐成本账单（32 块 = 4,096 token，8 候选实例，三层 + 遥测 + 热度全开，`Errs = 0`）
+
+| 测试项 | 并发度 | 实测吞吐 | P50 延迟 | P99 延迟 |
+|---|---:|---:|---:|---:|
+| 进程内 `query_by_hash`（三层 + 遥测 + 热度） | 1 / 4 | `160,127` / `196,767 QPS` | `0.006` / `0.021 ms` | `0.006` / `0.027 ms` |
+| 进程内 `query_by_hash`（三层 + `fetch_segments`） | 1 / 4 | `150,789` / `192,292 QPS` | `0.006` / `0.021 ms` | `0.010` / `0.028 ms` |
+| 进程内 `query_tokens`（含 SHA-256，三层全开） | 1 / 4 | `19,565` / `61,715 QPS` | `0.051` / `0.065 ms` | `0.056` / `0.072 ms` |
+| 进程内 `session_get` / `session_upsert` / `ref_counts(32)` | 16 / 1 / 1 | `643.6 万` / `268.3 万` / `123.0 万 QPS` | `0.001 ms` | `0.001 ms` |
+| HTTP `/query_by_hash`（三层 + 遥测 + 热度） | 1 / 4 / 8 | `7,388` / `26,441` / `27,064 QPS` | `0.133` / `0.150` / `0.295 ms` | `0.170` / `0.166` / `0.453 ms` |
+| HTTP `/query_by_hash`（三层 + `fetch_segments`） | 4 / 8 | `24,746` / `25,774 QPS` | `0.157` / `0.309 ms` | `0.295` / `0.558 ms` |
+| HTTP `/hbm/events`（32 块/批） | 4 | `57,172 req/s`（`183 万块/秒`） | `0.066 ms` | `0.113 ms` |
+| **ZMQ 事件解码 + `HbmTable` 写入（单线程，16 块/批）** | **1** | **`130,880 批/秒`（`209.4 万块/秒`）** | **`0.0076 ms/批`** | — |
+| 动态重启 + 扩缩 + 后台清理压测（`--mode churn`） | 混合 | `413,208` 查询、`45,528` 过期写拦截 | — | **`0` 违规，4,096 溢出 100% 回缩** |
+
+> 注：昇腾 Kunpeng 920 (`aarch64`, HCE 3.0) 192 核实机复测将随 `zeromq-devel 4.3.4` 安装后同口径补录。
 
 ---
 
-## 8. 实测性能与构建方式
+## 7. 协议兼容与开源实现对照
 
-### 8.1 Kunpeng 920 (`aarch64`) 100 万块 + 10 万单键会话纯 CPU 实机复测
+### 7.1 协议兼容基线
 
-测试环境：昇腾服务器纯 CPU 容器（Kunpeng 920 5250，192 核 / 8 NUMA，HCE 3.0 `aarch64`，`g++ 12.3.1`，OpenSSL `3.0.12`，Release C++20 `-Wall -Wextra -Wpedantic -Werror` 构建 0 告警，`ctest` 15/15 全通，耗时 `1.05 s`），真实 `vllm v0.30.0`（`POST /models/register` + `model_spec`）纯 CPU 哈希链对拍（默认 seed、`"0"`、`len=300`、`len=70000`）7/7 逐字节一致。
+- **vLLM 0.30.0 链式 SHA-256 哈希**：`VllmChainHasher` 严格复刻 CPython `pickle protocol 5`（含 `PROTO 5`、`FRAME`、`BINUNICODE` 阈值规则、`MEMOIZE`），结合 OpenSSL 3.0+ `EVP_MD_fetch` 硬件加速（x86_64 SHA-NI / aarch64 ARMv8 Crypto），与 `vllm 0.30.0` / `vllm-ascend 0.30.0` 逐字节一致。
+- **vLLM / SGLang ZMQ KV Events**：原生对接标准 3 帧 `[topic, seq_be64, msgpack]` 协议，兼容数组/字典双编码格式与 32 字节 SHA-256 / 64 位整数双键模式。
+- **Mooncake `v0.3.13.post1`**：零源码修改，完整兼容 Admin `GET /batch_query_keys` 低频抽样对账与二级介质标记。
 
-**`ChunkTable` 100 万块基准**（1,000,032 块 × 256 分桶 × 8 候选实例 × 32 块/请求 / 4,096 token，32 HTTP 线程，`Errs = 0`，`ChunkRow == 32 B`）：
+### 7.2 开源参考对照
 
-| 指标 | 测试条件 | 实测结果（Kunpeng 920） |
-|---|---|---|
-| **100 万块建表耗时** | 单进程，全内联（`overflow=0`） | `0.45 s` |
-| **100 万块进程内存（RSS）** | 单进程总计 / 净增（`sizeof(ChunkRow) == 32 B`） | `89.68 MiB` 总计 / `85.33 MiB` 净增（`89.47 B/块`） |
-| **进程内 `query_by_hash` (len / ranges)** | 16c / 32c，32 块/请求 | 16c `981.1k` / `884.4k QPS`（P99 `0.032` / `0.032 ms`）；32c `1,013.3k` / `1,079.2k QPS`（P99 `0.079` / `0.063 ms`） |
-| **进程内 `query_tokens` (len / ranges)** | 32 并发，4,096 token | `388.2k` / `381.8k QPS`（P99 `0.093` / `0.096 ms`） |
-| **进程内 `batch_mark_ready (32)`** | 16 并发 / 32 并发 | `1,690.9k req/s`（P99 `0.027 ms`）/ `1,612.7k req/s`（`5,161 万块/秒`，P99 `0.051 ms`） |
-| **HTTP `POST /query_by_hash` (len)** | 8 并发 / 32 并发 | `49,114 QPS`（P99 `0.180 ms`）/ `189,952 QPS`（P99 `0.207 ms`） |
-| **HTTP `POST /query_by_hash` (ranges)** | 8 并发 / 32 并发 | `43,797 QPS`（P99 `0.217 ms`）/ `173,660 QPS`（P99 `0.224 ms`） |
-| **HTTP `POST /query` (len / ranges, 4,096 tok)** | 8 并发 / 32 并发 | 8c `11,497` / `11,397 QPS`（P99 `0.756` / `0.770 ms`）；32c `45,832` / `44,696 QPS`（P99 `0.759` / `0.784 ms`） |
-| **HTTP `POST /batch_mark_ready (32)`** | 8 并发 / 32 并发 | `61,246 req/s`（P99 `0.151 ms`）/ `223,737 req/s`（`716 万块/秒`，P99 `0.185 ms`） |
-| **动态扩缩 + 重启 ABA + 后台清理压测** | `--mode churn` | `468,237` 次查询，`45,600` 次过期写拦截，`0` ABA 违规，`4,096` 溢出块 100% 自动回缩内联 |
+| 参考项目 | 源码符号 / 文档位置 | 借鉴内容 | 本服务的取舍与演进 |
+|---|---|---|---|
+| **阿里 Tair KVCM** | `kv_cache_manager/meta/meta_local_backend.h::MetaLocalBackend`、`meta_indexer.h::MetaIndexer` | 256 分桶平铺哈希、小集合内联 + 大集合溢出自动回缩、无反向索引、靠读门控与后台渐进清理 | 去掉物理 URI 与 `LocationSpec`（从 320–400 B/行压缩到 32 B/行），并拆分出同等紧凑的 L0 `HbmTable` |
+| **llm-d Router (EPP)** | `pkg/kvcache/kvblock/index.go`、推测索引（TTL 2 s）与 ZMQ 事件管线（见 `docs/research/llm-d/`） | 2 秒在途推测态防并发踩踏、`seq` 跳变观测与基于 ZMQ PUB/SUB 的事件订阅管线 | 将在途推测位直接折叠进 32 B `HbmRow` 零额外分表开销，同时结合共享 DRAM 池与 L2 二级介质形成统一三层返回 |
+| **NVIDIA Dynamo Router** | `lib/router/kv-indexer/src/positional.rs::PositionalIndexer`、`registry.rs::IndexRegistry` | 按逻辑模型命名空间隔离索引表、原生消费 vLLM msgpack ZMQ KV Events | 采用分桶平铺哈希适配共享池中间块独立淘汰，避免前缀树辅助映射 2–3× 内存开销 |
+| **SGLang `#29173` / vLLM `#48501`** | `UnifiedSessionRefTracker`、`docs/research/vllm/kv-session-roadmap.md` | 单键 `session_id` 活跃前缀引用追踪与 D8 会话状态信号 | 用独立 `SessionTable` + `BlockRefTable` 实时计数替代异步零引用队列，由控制面按需查询，零状态漂移 |
+| **LMCache `mp_coordinator`** | `lmcache/v1/mp_coordinator/ingest/event_gate.py::EventGate` | 运行代次 `incarnation` 与下线黑名单隔离原地重启 | 收窄黑名单仅拦截被新进程顶替的旧号，保留网络短抖动原号秒级重连能力，且用双单调编号分离 HBM 清空与 DRAM 池隔离 |
 
-**单键 `SessionTable` + `BlockRefTable` 10 万活跃会话实机基准**（独立进程，`100,000` 条独立 `session_id` × 64 分桶，每会话持有 2 块共享前缀 + 2 块独享块，共 `200,002` 个活跃引用块，32 HTTP 线程，`Errs = 0`）：
+---
 
-| 指标 | 测试条件 | 实测结果（Kunpeng 920） |
-|---|---|---|
-| **10 万会话建表与内存（RSS）** | 64 分桶，200,002 活跃引用块 | `fill = 0.15 s`，净增 RSS `46.33 MiB`（`485.83 B/会话`） |
-| **进程内 `session_get (O(1))`** | 8c / 16c / 32c | `4,868.7k`（P99 `0.002 ms`）/ `8,284.7k`（P99 `0.006 ms`）/ `6,378.2k QPS`（P99 `0.002 ms`） |
-| **进程内 `session_upsert (compact)`** | 8c / 16c / 32c | `1,939.2k`（P99 `0.016 ms`）/ `2,786.8k`（P99 `0.029 ms`）/ `1,795.3k QPS`（P99 `0.115 ms`） |
-| **进程内 `block_ref_counts (32)`** | 8c / 16c / 32c | `1,044.6k`（P99 `0.016 ms`）/ `1,425.9k`（P99 `0.024 ms`）/ `771.2k QPS`（P99 `0.087 ms`） |
-| **进程内 `query_by_hash+session (len)`** | 8c / 16c / 32c | `373.8k`（P99 `0.033 ms`）/ `726.1k`（P99 `0.035 ms`）/ `628.3k QPS`（P99 `0.112 ms`） |
-| **HTTP `POST /sessions/get`** | 8 并发 / 32 并发 | `108,689 QPS`（P99 `0.103 ms`）/ `404,958 QPS`（P99 `0.111 ms`） |
-| **HTTP `POST /sessions/upsert`** | 8 并发 / 32 并发 | `89,879 QPS`（P99 `0.121 ms`）/ `330,242 QPS`（P99 `0.142 ms`） |
-| **HTTP `POST /blocks/ref_counts (32)`** | 8 并发 / 32 并发 | `69,341 QPS`（P99 `0.145 ms`）/ `261,498 QPS`（P99 `0.160 ms`） |
-| **HTTP `POST /query_by_hash+session`** | 8 并发 / 32 并发 | `43,044 QPS`（P99 `0.221 ms`）/ `167,322 QPS`（P99 `0.239 ms`） |
+## 8. 参考链接
 
-### 8.2 x86_64 验证环境全量单测、Sanitizer 与基准（`g++ 13.3.0`，C++20）
-
-- **三套构建门禁**：Release、ASan+UBSan、TSan 三套 `-std=c++20 -Wall -Wextra -Wpedantic -Werror` 构建 0 告警，`ctest` 15/15 全通（覆盖跨会话共享前缀保护、`merge_prefix=false` 精确 diff、`merge_prefix=true` 并集兜底及跨模型/超 4096 块 400 校验、TTL/Clock/GC 回收、重引用抑制与高并发 TSan 零数据竞争、零引用泄漏）。
-- **100 万块 `ChunkTable` 内存基线**：`fill = 0.24 s`，`RSS` 总计 `89.77 MiB` / 净增 `84.55 MiB`（`88.66 B/块`，`sizeof(ChunkRow) == 32 B`，全内联 `overflow = 0`）。
-- **单键 `SessionTable` + `BlockRefTable` 10 万活跃会话实测**（`100,000` 条独立 `session_id` × 64 分桶，每会话持有 2 块共享前缀 + 2 块独享块，共 `200,002` 个活跃引用块，8 HTTP 线程，`Errs = 0`）：
-  - **建表与内存**：`fill = 0.09 s`，`RSS` 净增 `46.12 MiB`（约 `483.66 B/会话`，含 `BlockRefTable` 20 万活跃引用条目）。
-  - **进程内吞吐（8 并发）**：`session_get` `7,221.4k QPS`（P99 `0.001 ms`）；`session_upsert (compact diff)` `623.1k QPS`（P99 `0.077 ms`，1c `2,363.0k QPS`）；`block_ref_counts (32)` `612.9k QPS`（P99 `0.016 ms`）；`query_by_hash+session (len)` `387.1k QPS`（P99 `0.016 ms`）。
-  - **HTTP/1.1 Keep-Alive（8 线程 / 8 并发）**：`/sessions/get` `90,318 QPS`（P99 `0.180 ms`）；`/sessions/upsert` `79,251 QPS`（P99 `0.208 ms`）；`/blocks/ref_counts (32)` `66,469 QPS`（P99 `0.200 ms`）；`/query_by_hash+session` `40,039 QPS`（P99 `0.380 ms`）。
-
-### 8.3 构建与压测
-
-第三方单头依赖通过 `git submodule` 锁定在 `kvcm/cpp/index/third_party/`，完整依赖表与 sanitizer 构建命令见 [`../cpp/index/README.md`](../cpp/index/README.md)：
-
-```bash
-# 1. 按路径浅初始化 3 个 C++ 第三方依赖 submodule
-git submodule update --init --depth 1 \
-  kvcm/cpp/index/third_party/unordered_dense \
-  kvcm/cpp/index/third_party/cpp-httplib \
-  kvcm/cpp/index/third_party/json
-
-# 2. Release 构建并运行单元测试
-cmake -S kvcm/cpp/index -B /tmp/kvcm-index-release -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/kvcm-index-release -j"$(nproc)"
-ctest --test-dir /tmp/kvcm-index-release --output-on-failure
-
-# 3. 运行 100 万块 + 10 万会话全量基准测试
-/tmp/kvcm-index-release/kvcm_index_bench \
-  --chunks 1000000 --shards 256 --sessions 100000 --session-shards 64 \
-  --instances 8 --blocks-per-req 32 --http-threads 32 \
-  --duration-sec 4 --concurrencies 1,4,8,16,32 --mode all
-```
-
-## 参考
-
+- [`../cpp/index/README.md`](../cpp/index/README.md)（依赖安装、Ubuntu 与 openEuler/HCE 3.0 构建、启动参数与压测命令）
 - [`../../docs/research/tair-kvcache/overview.md`](../../docs/research/tair-kvcache/overview.md)（阿里 Tair KVCM 架构总览）
+- [`../../docs/research/llm-d/overview.md`](../../docs/research/llm-d/overview.md)（llm-d Router 精确块索引、推测索引与 ZMQ 事件管线）
 - [`../../docs/research/kvcm-vs-oss.md`](../../docs/research/kvcm-vs-oss.md)（KVCM 与开源方案对比）
-- [`../../docs/research/sglang/agentic-kv-roadmap.md`](../../docs/research/sglang/agentic-kv-roadmap.md)（SGLang `#29173` `UnifiedSessionRefTracker`）
-- [`../../docs/research/vllm/kv-session-roadmap.md`](../../docs/research/vllm/kv-session-roadmap.md)（vLLM `#48501`/`#51428` 会话坐标与 `SessionPrefixIndex`）
-- [`code-architecture.md`](code-architecture.md)（KVCM 控制面五层代码架构）
 - [`D1-router-scheduling.md`](D1-router-scheduling.md) / [`D8-joint-scheduling.md`](D8-joint-scheduling.md) / [`D9-kv-services.md`](D9-kv-services.md)（管理面与控制面边界）

@@ -1,6 +1,8 @@
 #include "kvcm_index/block_ref_table.h"
 
 #include <algorithm>
+#include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -26,9 +28,6 @@ BlockRefTable::BlockRefTable(Config cfg) : cfg_(cfg) {
       !is_power_of_two(cfg_.num_shards)) {
     throw std::invalid_argument(
         "BlockRefTable num_shards must be a power of 2 in [1, 4096]");
-  }
-  if (cfg_.max_zero_ref_queue == 0) {
-    throw std::invalid_argument("BlockRefTable max_zero_ref_queue must be >= 1");
   }
   shard_mask_ = cfg_.num_shards - 1;
   shards_ = std::vector<Shard>(cfg_.num_shards);
@@ -58,32 +57,11 @@ std::optional<uint32_t> BlockRefTable::find_model_id(
   return it->second;
 }
 
-void BlockRefTable::enqueue_zero_refs(std::string_view model_spec,
-                                      const std::vector<Digest32>& zero_hashes,
-                                      uint32_t now_sec) {
-  if (zero_hashes.empty()) return;
-  const uint32_t ts = (now_sec > 0) ? now_sec : monotonic_now_sec();
-  std::lock_guard<std::mutex> qlock(queue_mu_);
-  uint64_t dropped = 0;
-  for (const auto& d : zero_hashes) {
-    if (zero_ref_queue_.size() >= cfg_.max_zero_ref_queue) {
-      zero_ref_queue_.pop_front();
-      ++dropped;
-    }
-    zero_ref_queue_.push_back(ZeroRefEvent{std::string(model_spec), d, ts});
-  }
-  zero_ref_enqueued_.fetch_add(zero_hashes.size(), std::memory_order_relaxed);
-  if (dropped > 0) {
-    zero_ref_dropped_.fetch_add(dropped, std::memory_order_relaxed);
-  }
-}
-
-std::vector<Digest32> BlockRefTable::apply_diff(
-    std::string_view add_model_spec, const std::vector<Digest32>& added,
-    std::string_view remove_model_spec, const std::vector<Digest32>& removed,
-    uint32_t now_sec) {
-  std::vector<Digest32> zero_hashes;
-  if (added.empty() && removed.empty()) return zero_hashes;
+void BlockRefTable::apply_diff(std::string_view add_model_spec,
+                               const std::vector<Digest32>& added,
+                               std::string_view remove_model_spec,
+                               const std::vector<Digest32>& removed) {
+  if (added.empty() && removed.empty()) return;
 
   const uint32_t add_mid = added.empty() ? 0U : intern_model_spec(add_model_spec);
   std::optional<uint32_t> rem_mid_opt;
@@ -104,7 +82,7 @@ std::vector<Digest32> BlockRefTable::apply_diff(
       ops.push_back(RefOp{shard_for(rem_mid, d), rem_mid, d, -1});
     }
   }
-  if (ops.empty()) return zero_hashes;
+  if (ops.empty()) return;
 
   std::sort(ops.begin(), ops.end(), [](const RefOp& a, const RefOp& b) {
     if (a.shard != b.shard) return a.shard < b.shard;
@@ -131,7 +109,6 @@ std::vector<Digest32> BlockRefTable::apply_diff(
         if (it != shard.map.end()) {
           if (it->second <= 1U) {
             shard.map.erase(it);
-            zero_hashes.push_back(op.digest);
           } else {
             --it->second;
           }
@@ -140,16 +117,12 @@ std::vector<Digest32> BlockRefTable::apply_diff(
     }
     pos = end;
   }
-
-  enqueue_zero_refs(remove_model_spec, zero_hashes, now_sec);
-  return zero_hashes;
 }
 
-std::vector<Digest32> BlockRefTable::release_refs(
-    std::string_view model_spec, const std::vector<Digest32>& hashes,
-    uint32_t now_sec) {
+void BlockRefTable::release_refs(std::string_view model_spec,
+                                 const std::vector<Digest32>& hashes) {
   static const std::vector<Digest32> kEmpty;
-  return apply_diff({}, kEmpty, model_spec, hashes, now_sec);
+  apply_diff({}, kEmpty, model_spec, hashes);
 }
 
 std::vector<uint32_t> BlockRefTable::get_ref_counts(
@@ -196,76 +169,12 @@ uint32_t BlockRefTable::get_ref_count(std::string_view model_spec,
   return (it == shard.map.end()) ? 0U : it->second;
 }
 
-BlockRefTable::DrainResult BlockRefTable::drain_zero_ref(
-    size_t max_items, std::string_view model_spec_filter) {
-  DrainResult out;
-  if (max_items == 0) {
-    std::lock_guard<std::mutex> qlock(queue_mu_);
-    out.remaining = zero_ref_queue_.size();
-    out.dropped_total = zero_ref_dropped_.load(std::memory_order_relaxed);
-    return out;
-  }
-
-  std::vector<ZeroRefEvent> popped;
-  popped.reserve(std::min<size_t>(max_items, 256U));
-  {
-    std::lock_guard<std::mutex> qlock(queue_mu_);
-    if (model_spec_filter.empty()) {
-      while (!zero_ref_queue_.empty() && popped.size() < max_items) {
-        popped.push_back(std::move(zero_ref_queue_.front()));
-        zero_ref_queue_.pop_front();
-      }
-    } else {
-      std::deque<ZeroRefEvent> kept;
-      while (!zero_ref_queue_.empty()) {
-        auto ev = std::move(zero_ref_queue_.front());
-        zero_ref_queue_.pop_front();
-        if (popped.size() < max_items && ev.model_spec == model_spec_filter) {
-          popped.push_back(std::move(ev));
-        } else {
-          kept.push_back(std::move(ev));
-        }
-      }
-      zero_ref_queue_.swap(kept);
-    }
-    out.remaining = zero_ref_queue_.size();
-    out.dropped_total = zero_ref_dropped_.load(std::memory_order_relaxed);
-  }
-
-  // Re-verify ref_count == 0 (suppressing blocks re-referenced before drain)
-  // and deduplicate within this drained batch.
-  out.items.reserve(popped.size());
-  ankerl::unordered_dense::set<ModelDigestKey, ModelDigestKeyHash> seen;
-  seen.reserve(popped.size());
-  for (auto& ev : popped) {
-    const auto mid_opt = find_model_id(ev.model_spec);
-    const uint32_t mid = mid_opt.value_or(0U);
-    if (mid != 0U && get_ref_count(ev.model_spec, ev.digest) > 0U) {
-      continue;
-    }
-    if (seen.emplace(ModelDigestKey{ev.digest, mid, 0U}).second) {
-      out.items.push_back(std::move(ev));
-    }
-  }
-  if (!out.items.empty()) {
-    zero_ref_drained_.fetch_add(out.items.size(), std::memory_order_relaxed);
-  }
-  return out;
-}
-
 BlockRefStats BlockRefTable::stats() const {
   BlockRefStats st;
   for (const auto& shard : shards_) {
     std::shared_lock<std::shared_mutex> rlock(shard.mu);
     st.referenced_blocks += shard.map.size();
   }
-  {
-    std::lock_guard<std::mutex> qlock(queue_mu_);
-    st.zero_ref_queue_size = zero_ref_queue_.size();
-  }
-  st.zero_ref_enqueued_total = zero_ref_enqueued_.load(std::memory_order_relaxed);
-  st.zero_ref_drained_total = zero_ref_drained_.load(std::memory_order_relaxed);
-  st.zero_ref_dropped_total = zero_ref_dropped_.load(std::memory_order_relaxed);
   return st;
 }
 

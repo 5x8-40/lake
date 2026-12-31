@@ -245,6 +245,13 @@ ChunkTable::ProbeBlockResult ChunkTable::probe_block(
   res.media = row.media;
 
   if (row.instance_count() > 0 && res.pool_state == PoolState::kPresent) {
+    const uint32_t* p = row.overflow ? row.overflow->data() : row.inline_ids.data();
+    const size_t cnt = row.instance_count();
+    uint32_t live_cnt = 0;
+    for (size_t k = 0; k < cnt; ++k) {
+      if (snap.is_live(p[k])) ++live_cnt;
+    }
+    res.live_dram_replicas = live_cnt;
     for (size_t i = 0; i < num_cands; ++i) {
       const uint32_t cid = cand_ids[i];
       if (cid != kEmptyInstId && snap.is_live(cid) && row.contains_inst(cid)) {
@@ -401,7 +408,8 @@ ChunkTable::BatchInvalidateResult ChunkTable::batch_invalidate_instance(
 }
 
 ChunkTable::BatchRemoveResult ChunkTable::batch_remove_pool(
-    const std::vector<Digest32>& digests, uint32_t ttl_sec, uint32_t now_sec) {
+    const std::vector<Digest32>& digests, uint32_t ttl_sec, uint32_t now_sec,
+    uint8_t clear_media) {
   BatchRemoveResult res;
   if (digests.empty()) return res;
   for_each_shard_group(
@@ -418,7 +426,7 @@ ChunkTable::BatchRemoveResult ChunkTable::batch_remove_pool(
           ChunkRow& row = it->second;
           clear_row_instances_locked(shard, row);
           row.set_pool_state(PoolState::kAbsent);
-          row.media = kMediaNone;
+          row.media = static_cast<uint8_t>(row.media & static_cast<uint8_t>(~clear_media));
           row.deadline_sec = (ttl_sec > 0) ? saturating_add_u32(now_sec, ttl_sec) : 0;
           ++row.revision;
           row.referenced.mark();

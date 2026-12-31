@@ -17,11 +17,9 @@
 
 namespace kvcm::index {
 
-// Sharded peer table inside the unified KVT management-plane index storing
-// per-session_id affinity, D8 active lifecycle signals (state, eta_ms, reuse_prob),
-// TTL, and deduplicated prefix block hashes. Synchronizes block-level active
-// reference-count deltas into the peer BlockRefTable without enlarging the 32-byte
-// ChunkRow, emitting zero-ref reclaimable hints when blocks lose all active sessions.
+// Sharded peer table storing per-session_id affinity, D8 lifecycle signals
+// (state, eta_ms, reuse_prob), TTL, and deduplicated prefix block hashes.
+// Synchronizes factual active-session reference counts into BlockRefTable.
 class SessionTable {
  public:
   struct Config {
@@ -51,21 +49,16 @@ class SessionTable {
     uint32_t expires_at_sec = 0;
     uint32_t updated_at_sec = 0;
     size_t prefix_len = 0;
-    std::vector<Digest32> zero_ref_hashes;
-    std::string zero_ref_model_spec;
   };
 
   struct EraseResult {
     bool deleted = false;
-    std::vector<Digest32> zero_ref_hashes;
-    std::string zero_ref_model_spec;
   };
 
   struct GcStepResult {
     size_t shard_idx = 0;
     size_t scanned = 0;
     size_t evicted_sessions = 0;
-    size_t zero_ref_blocks = 0;
   };
 
   SessionTable();

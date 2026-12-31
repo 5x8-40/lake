@@ -10,6 +10,7 @@ option(ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(KVCM_BUILD_TESTS "Build unit and integration tests" ON)
 option(KVCM_BUILD_BENCH "Build standalone benchmark binary" ON)
 option(KVCM_USE_SYSTEM_DEPS "Prefer system nlohmann/json over submodule header" OFF)
+option(KVCM_ENABLE_ZMQ "Enable native libzmq SUB ingestion for vLLM/SGLang KV Events" ON)
 option(KVCM_WERROR "Treat compiler warnings as errors" ON)
 
 if(ENABLE_ASAN AND ENABLE_TSAN)
@@ -42,12 +43,39 @@ endif()
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 
+set(KVCM_ZMQ_FOUND OFF)
+if(KVCM_ENABLE_ZMQ)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(ZMQ QUIET libzmq>=4.3.4)
+  endif()
+  if(ZMQ_FOUND)
+    set(KVCM_ZMQ_FOUND ON)
+  else()
+    find_path(ZMQ_MANUAL_INCLUDE_DIR NAMES zmq.h)
+    find_library(ZMQ_MANUAL_LIBRARY NAMES zmq)
+    if(ZMQ_MANUAL_INCLUDE_DIR AND ZMQ_MANUAL_LIBRARY)
+      set(KVCM_ZMQ_FOUND ON)
+    else()
+      message(FATAL_ERROR
+        "KVCM_ENABLE_ZMQ=ON requires libzmq (>= 4.3.4). Install via:\n"
+        "  Ubuntu/Debian:   sudo apt-get install -y libzmq3-dev pkg-config\n"
+        "  openEuler/HCE:   dnf install -y --disablerepo='*' --enablerepo='openEuler-everything' zeromq-devel\n"
+        "Or disable native ZMQ ingestion with -DKVCM_ENABLE_ZMQ=OFF.")
+    endif()
+  endif()
+endif()
+
 add_library(kvcm_index_core STATIC
   src/hasher.cpp
   src/instance_directory.cpp
   src/chunk_table.cpp
+  src/hbm_table.cpp
   src/block_ref_table.cpp
   src/session_table.cpp
+  src/telemetry_table.cpp
+  src/hotness_sketch.cpp
+  src/zmq_subscriber.cpp
   src/index_engine.cpp
   src/http_server.cpp
 )
@@ -72,6 +100,18 @@ else()
     PUBLIC
       $<BUILD_INTERFACE:${KVCM_TP_JSON}>
   )
+endif()
+
+if(KVCM_ZMQ_FOUND)
+  target_compile_definitions(kvcm_index_core PUBLIC KVCM_HAS_ZMQ=1)
+  if(ZMQ_FOUND)
+    target_include_directories(kvcm_index_core SYSTEM PUBLIC ${ZMQ_INCLUDE_DIRS})
+    target_link_directories(kvcm_index_core PUBLIC ${ZMQ_LIBRARY_DIRS})
+    target_link_libraries(kvcm_index_core PUBLIC ${ZMQ_LIBRARIES})
+  else()
+    target_include_directories(kvcm_index_core SYSTEM PUBLIC ${ZMQ_MANUAL_INCLUDE_DIR})
+    target_link_libraries(kvcm_index_core PUBLIC ${ZMQ_MANUAL_LIBRARY})
+  endif()
 endif()
 
 target_link_libraries(kvcm_index_core
@@ -119,6 +159,11 @@ if(KVCM_BUILD_TESTS)
   target_link_libraries(kvcm_index_tests PRIVATE kvcm_index_core)
   kvcm_apply_flags(kvcm_index_tests)
   add_test(NAME kvcm_index_tests COMMAND kvcm_index_tests)
+  if(ENABLE_TSAN)
+    set_tests_properties(kvcm_index_tests PROPERTIES
+      ENVIRONMENT "TSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan.supp"
+    )
+  endif()
 endif()
 
 if(KVCM_BUILD_BENCH)

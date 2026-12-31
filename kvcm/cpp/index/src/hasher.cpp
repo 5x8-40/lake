@@ -2,11 +2,13 @@
 
 #include <openssl/evp.h>
 #include <openssl/opensslv.h>
+#include <openssl/rand.h>
 
 #include <chrono>
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <unistd.h>
 
@@ -198,6 +200,33 @@ uint32_t monotonic_now_sec() noexcept {
       1);
 }
 
+uint64_t monotonic_now_ms() noexcept {
+  static const auto kEpoch = std::chrono::steady_clock::now();
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - kEpoch)
+          .count() +
+      1);
+}
+
+std::string generate_service_boot_id() {
+  std::array<uint8_t, 16> raw{};
+  if (RAND_bytes(raw.data(), static_cast<int>(raw.size())) != 1) {
+    std::random_device rd;
+    const uint64_t t = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    for (size_t i = 0; i < raw.size(); ++i) {
+      raw[i] = static_cast<uint8_t>((rd() ^ (t >> ((i % 8) * 8))) & 0xFFU);
+    }
+  }
+  std::string out(32, '0');
+  for (size_t i = 0; i < raw.size(); ++i) {
+    out[i * 2] = kHexChars[(raw[i] >> 4) & 0x0FU];
+    out[i * 2 + 1] = kHexChars[raw[i] & 0x0FU];
+  }
+  return out;
+}
+
 void read_process_memory_bytes(uint64_t& rss_bytes, uint64_t& vm_size_bytes) noexcept {
   rss_bytes = vm_size_bytes = 0;
   FILE* fp = std::fopen("/proc/self/statm", "r");
@@ -216,6 +245,11 @@ void read_process_memory_bytes(uint64_t& rss_bytes, uint64_t& vm_size_bytes) noe
 VllmChainHasher::VllmChainHasher(std::string_view hash_seed) {
   scratch_.reserve(1024);
   parent_ = seed_digest(hash_seed);
+}
+
+VllmChainHasher::VllmChainHasher(const Digest32& parent_digest)
+    : parent_(parent_digest) {
+  scratch_.reserve(1024);
 }
 
 Digest32 VllmChainHasher::seed_digest(std::string_view hash_seed) {
